@@ -362,6 +362,13 @@ Override the location by setting `YT2MD_DATA=/some/path` before launch.
 
 ---
 
+## A Mac app
+
+`desktop/` holds a native Mac app for the same library, with a reader, a
+video player and background subscription checks from the menu bar. Build it
+with `desktop/package.sh`; [desktop/README.md](desktop/README.md) has the
+details. The web reader, the command line and MCP keep working beside it.
+
 ## Build from source (developers)
 
 If you want to modify the source instead of just running yt2md:

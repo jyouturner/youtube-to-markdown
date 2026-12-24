@@ -51,7 +51,7 @@ def extract_scene_frames(video: Path, out_dir: Path, threshold: float = 0.2) -> 
     out_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
-        "ffmpeg", "-hide_banner", "-y",
+        tool_path("ffmpeg"), "-hide_banner", "-y",
         "-i", str(video),
         "-vf", f"select='eq(n,0)+gt(scene,{threshold})',showinfo",
         "-vsync", "vfr",
@@ -87,7 +87,7 @@ def extract_interval_frames(video: Path, out_dir: Path, interval: float, duratio
 
     fps = 1.0 / interval
     cmd = [
-        "ffmpeg", "-hide_banner", "-y",
+        tool_path("ffmpeg"), "-hide_banner", "-y",
         "-i", str(video),
         "-vf", f"fps={fps}",
         "-q:v", "3",
@@ -108,7 +108,7 @@ def has_video_stream(path: Path) -> bool:
     only "video" stream is embedded cover art. A failed probe returns True so
     a broken file surfaces its real error in the pipeline."""
     result = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v",
+        [tool_path("ffprobe"), "-v", "error", "-select_streams", "v",
          "-show_entries", "stream_disposition=attached_pic",
          "-of", "csv=p=0", str(path)],
         capture_output=True, text=True,
@@ -147,6 +147,10 @@ def extract_scene_and_interval_frames(
     # `showinfo` writes per-frame metadata to stderr — we parse `pts_time`
     # from there to get scene timestamps.
     fps = 1.0 / interval if interval > 0 else 0.0
+    # The fps filter places its first frame half an interval in. A clip shorter
+    # than that gets none, and ffmpeg fails the whole run over an empty output.
+    if duration < interval * 0.6:
+        fps = 0.0
     if fps > 0:
         filter_complex = (
             "[0:v]split=2[s][i];"
@@ -154,7 +158,7 @@ def extract_scene_and_interval_frames(
             f"[i]fps={fps}[interval_out]"
         )
         cmd = [
-            "ffmpeg", "-hide_banner", "-y",
+            tool_path("ffmpeg"), "-hide_banner", "-y",
             "-i", str(video),
             "-filter_complex", filter_complex,
             "-fps_mode", "vfr", "-q:v", "3",
@@ -165,7 +169,7 @@ def extract_scene_and_interval_frames(
     else:
         # Interval sampling disabled — single chain for scene only.
         cmd = [
-            "ffmpeg", "-hide_banner", "-y",
+            tool_path("ffmpeg"), "-hide_banner", "-y",
             "-i", str(video),
             "-vf", f"select='eq(n,0)+gt(scene,{scene_threshold})',showinfo",
             "-fps_mode", "vfr", "-q:v", "3",
@@ -174,7 +178,9 @@ def extract_scene_and_interval_frames(
 
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg single-pass extraction failed:\n{proc.stderr}")
+        print(proc.stderr, file=sys.stderr)
+        raise RuntimeError("ffmpeg couldn't read frames from this video: "
+                           + " ".join(proc.stderr.strip().splitlines()[-3:]))
 
     # Scene timestamps come from showinfo's pts_time in stderr.
     scene_ts = [float(m) for m in re.findall(r"pts_time:([\d.]+)", proc.stderr)]
@@ -606,10 +612,70 @@ def assign_transcript_to_frames(
 
 def get_video_duration(video: Path) -> float:
     out = subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        tool_path("ffprobe"), "-v", "error", "-show_entries", "format=duration",
         "-of", "json", str(video),
     ])
     return float(json.loads(out)["format"]["duration"])
+
+
+def probe_media(path: Path) -> dict:
+    """The first real video and audio streams, as {"video": {...}|None,
+    "audio": {...}|None}. A song's cover art doesn't count as video."""
+    out = json.loads(subprocess.check_output([
+        tool_path("ffprobe"), "-v", "error", "-show_streams", "-of", "json", str(path),
+    ]))
+    found: dict = {"video": None, "audio": None}
+    for s in out.get("streams", []):
+        kind = s.get("codec_type")
+        if kind in found and not found[kind] and not (
+                s.get("disposition") or {}).get("attached_pic"):
+            found[kind] = s
+    return found
+
+
+def make_playable_copy(source: Path, output: Path) -> None:
+    """Rewrite a recording so macOS's own player can open it (it can't read
+    WebM, MKV, VP9 or AV1). Streams it already understands are copied as they
+    are; the rest are converted, on the video chip when there is one."""
+    streams = probe_media(source)
+    video, audio = streams["video"], streams["audio"]
+    if not video and not audio:
+        raise RuntimeError("There is no picture or sound in this file")
+    head = [tool_path("ffmpeg"), "-nostdin", "-y", "-v", "error", "-i", str(source)]
+    sound: List[str] = []
+    if audio:
+        sound = ["-map", f"0:{audio['index']}",
+                 *(["-c:a", "copy"] if audio.get("codec_name") == "aac"
+                   else ["-c:a", "aac", "-b:a", "160k"])]
+    pictures: List[List[str]] = [[]]
+    if video:
+        pick = ["-map", f"0:{video['index']}"]
+        codec, pixels = video.get("codec_name"), video.get("pix_fmt")
+        # H.264 needs even dimensions; screen recordings often have odd ones.
+        convert = [*pick, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p"]
+        pictures = [
+            [*convert, "-c:v", "h264_videotoolbox", "-q:v", "60"],
+            [*convert, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22"],
+        ]
+        if (codec, pixels) == ("h264", "yuv420p"):
+            pictures.insert(0, [*pick, "-c:v", "copy"])
+        elif codec == "hevc" and pixels in ("yuv420p", "yuv420p10le"):
+            pictures.insert(0, [*pick, "-c:v", "copy", "-tag:v", "hvc1"])
+    # Written beside the target and renamed, so a stopped job leaves no half file.
+    part = output.with_name(f".{output.name}.part")
+    error = ""
+    try:
+        for picture in pictures:
+            run = subprocess.run(
+                [*head, *picture, *sound, "-movflags", "+faststart", "-f", "mp4", str(part)],
+                capture_output=True, text=True)
+            if run.returncode == 0:
+                part.replace(output)
+                return
+            error = run.stderr.strip().splitlines()[-1] if run.stderr.strip() else ""
+        raise RuntimeError(f"ffmpeg couldn't convert this file: {error}")
+    finally:
+        part.unlink(missing_ok=True)
 
 
 # ---------- Step 5: Build the .pptx ----------
@@ -701,6 +767,180 @@ if sys.platform == "win32":
     }
 else:
     _DETACH_KWARGS = {"start_new_session": True}
+
+
+# ---- finding the programs we run ----
+#
+# A process started from the Dock or Finder gets PATH=/usr/bin:/bin:/usr/sbin:/sbin,
+# so anything Homebrew, uv, nvm or npm installed is invisible to a bare
+# shutil.which(). Every external program is therefore resolved here.
+
+_TOOL_CACHE: dict = {}
+
+
+def _common_tool_dirs() -> List[Path]:
+    """Where package managers put programs, for when PATH doesn't say."""
+    home = Path.home()
+    if sys.platform == "win32":
+        return [home / ".deno" / "bin", home / ".local" / "bin"]
+    return [
+        Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/opt/local/bin"),
+        home / ".local" / "bin", home / ".deno" / "bin", home / ".bun" / "bin",
+        home / ".claude" / "local", Path("/usr/bin"),
+    ]
+
+
+def _tool_candidates(name: str) -> List[str]:
+    """Every installed copy of `name`, most preferred first: an explicit
+    YT2MD_<NAME> override, the app bundle's own tools (YT2MD_TOOLS_DIR), PATH,
+    then the usual install locations."""
+    override = os.environ.get("YT2MD_" + name.upper().replace("-", "_"))
+    if override:
+        return [override]
+    dirs: List[str] = []
+    if os.environ.get("YT2MD_TOOLS_DIR"):
+        dirs.append(os.environ["YT2MD_TOOLS_DIR"])
+    dirs += [d for d in (os.environ.get("PATH") or "").split(os.pathsep) if d]
+    dirs += [str(d) for d in _common_tool_dirs()]
+    if name in ("node", "npm"):
+        home = Path.home()
+        for root, pattern in (
+            (home / ".nvm" / "versions" / "node", "*/bin"),
+            (home / ".local" / "share" / "fnm" / "node-versions", "*/installation/bin"),
+            (home / ".asdf" / "installs" / "nodejs", "*/bin"),
+        ):
+            dirs += [str(p) for p in sorted(root.glob(pattern), reverse=True)]
+        dirs.append(str(home / ".volta" / "bin"))
+    if name == "claude":
+        dirs.append(str(claude_binary_path().parent))
+    found: List[str] = []
+    seen: set = set()
+    for d in dirs:
+        hit = shutil.which(name, path=d)
+        if hit and os.path.realpath(hit) not in seen:
+            seen.add(os.path.realpath(hit))
+            found.append(hit)
+    return found
+
+
+def _node_version(node: str) -> Tuple[int, ...]:
+    try:
+        out = subprocess.run(
+            [node, "--version"], capture_output=True, text=True, timeout=5,
+        ).stdout
+        return tuple(int(p) for p in out.strip().lstrip("v").split(".")[:3])
+    except Exception:
+        return ()
+
+
+def find_tool(name: str) -> List[str]:
+    """The command prefix that runs `name`, or [] when it isn't installed.
+
+    The single place this module looks up a program. Names: "yt2md", "yt-dlp",
+    "ffmpeg", "ffprobe", "deno", "node", "claude", "npm", "uv", and "js" for
+    whichever JavaScript runtime yt-dlp should use (Deno, else Bun, else the
+    newest Node).
+
+    yt2md and yt-dlp always resolve to *this* interpreter and *this* file, so
+    a child runs the same code as its parent instead of whichever copy happens
+    to be first on PATH.
+    """
+    if name == "yt2md":
+        return [sys.executable, str(Path(__file__).resolve())]
+    if name == "yt-dlp":
+        return [sys.executable, "-m", "yt_dlp"]
+    if name == "js":
+        return find_tool("deno") or find_tool("bun") or find_tool("node")
+    key = (name, os.environ.get("PATH"), os.environ.get("YT2MD_TOOLS_DIR"),
+           os.environ.get("YT2MD_" + name.upper().replace("-", "_")))
+    hit = _TOOL_CACHE.get(key)
+    if hit and os.path.exists(hit):
+        return [hit]
+    candidates = _tool_candidates(name)
+    if name == "node" and len(candidates) > 1:
+        # yt-dlp needs Node 20+, and PATH order says nothing about versions.
+        candidates.sort(key=_node_version, reverse=True)
+    if not candidates:
+        return []
+    _TOOL_CACHE[key] = candidates[0]
+    return [candidates[0]]
+
+
+def tool_path(name: str) -> str:
+    """argv[0] for a single-binary tool; the bare name when it's missing, so
+    the failure is the ordinary FileNotFoundError naming the program."""
+    return (find_tool(name) or [name])[0]
+
+
+def _prepare_tool_path() -> None:
+    """Give libraries that look programs up on PATH themselves (yt-dlp wants
+    ffmpeg, npm's shebang wants node) the same view find_tool() has."""
+    dirs = [d for d in (os.environ.get("PATH") or "").split(os.pathsep) if d]
+    bundled = os.environ.get("YT2MD_TOOLS_DIR")
+    if bundled and bundled not in dirs:
+        dirs.insert(0, bundled)
+    dirs += [str(d) for d in _common_tool_dirs()
+             if os.path.isdir(d) and str(d) not in dirs]
+    os.environ["PATH"] = os.pathsep.join(dirs)
+
+
+# ---- one-at-a-time locks across processes ----
+
+class ProcessLock:
+    """An advisory lock file in the data directory, held until released or
+    until the process dies (the OS drops it, so there is no stale-lock case).
+
+    "scheduler" is held by the one process whose scheduler loop is live;
+    "poll" by the one `watch run` allowed to touch state.json.
+    """
+
+    def __init__(self, name: str):
+        self.path = get_data_dir() / f"{name}.lock"
+        self._fh = None
+
+    @property
+    def held(self) -> bool:
+        return self._fh is not None
+
+    def acquire(self, wait: float = 0.0) -> bool:
+        import time as _t
+        if self._fh is not None:
+            return True
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+")
+        deadline = _t.monotonic() + wait
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._fh = fh
+                return True
+            except OSError:
+                if _t.monotonic() >= deadline:
+                    fh.close()
+                    return False
+                _t.sleep(0.1)
+
+    def release(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+
+def _lock_is_held(name: str) -> bool:
+    """True when some process (this one included) holds the named lock."""
+    if not (get_data_dir() / f"{name}.lock").exists():
+        return False
+    probe = ProcessLock(name)
+    if probe.acquire():
+        probe.release()
+        return False
+    return True
 
 
 def get_data_dir() -> Path:
@@ -795,6 +1035,12 @@ def ensure_api_key() -> None:
     """Make sure ANTHROPIC_API_KEY is set, prompting + saving on first run if interactive."""
     if os.environ.get("ANTHROPIC_API_KEY"):
         return
+    try:
+        claude_probe_login_state()
+        if select_backend().name != "api":
+            return  # set up through Claude Code; no key needed
+    except RuntimeError:
+        pass
 
     e = env_file()
     msg = (
@@ -874,7 +1120,7 @@ def detect_node() -> Optional[Tuple[int, str]]:
     """Returns (major_version, full_version_string) if Node ≥ 18 is available,
     else None. We need npm to install the sandbox; npm requires Node.
     """
-    node = shutil.which("node")
+    node = (find_tool("node") or [None])[0]
     if not node:
         return None
     try:
@@ -905,7 +1151,7 @@ def install_claude_code(stream_to: Optional[Path] = None) -> Tuple[int, str]:
     sandbox.mkdir(parents=True, exist_ok=True)
     claude_config_dir().mkdir(parents=True, exist_ok=True)
 
-    npm = shutil.which("npm")
+    npm = (find_tool("npm") or [None])[0]
     if npm is None:
         return 127, "npm not found on PATH (install Node.js 18+ first)."
 
@@ -1044,7 +1290,7 @@ def start_install_job() -> Optional[str]:
     claude_config_dir().mkdir(parents=True, exist_ok=True)
     log_path = _claude_setup_log("install")
     log_path.write_text("")  # truncate prior run
-    npm = shutil.which("npm") or "npm"
+    npm = tool_path("npm")
     cmd = [npm, "install", "--prefix", str(sandbox),
            "--no-fund", "--no-audit",
            CLAUDE_CODE_NPM_PACKAGE]
@@ -1247,75 +1493,32 @@ def _ensure_js_runtime_available() -> Optional[str]:
 
     yt-dlp accepts deno / node / bun. As of 2026, it marks Node <20 as
     'unsupported' — silently failing the n-challenge and producing only
-    storyboard formats. So for Node we collect all candidates (PATH match +
-    common version-manager locations: nvm, fnm, asdf, volta), version-rank
-    them, and prepend the dir of the highest version to os.environ['PATH']
-    so yt-dlp's internal lookups pick the right one.
+    storyboard formats. find_tool("js") picks Deno, Bun or the newest Node;
+    its directory is then prepended to os.environ['PATH'] so yt-dlp's
+    internal lookups pick the same one.
     """
-    # deno / bun: trust the first PATH match (no version-rank needed).
-    for rt in ("deno", "bun"):
-        if shutil.which(rt):
-            return rt
-
-    home = Path.home()
-    seen: set = set()
-    node_candidates: List[Path] = []
-
-    def _add(p: Optional[Path]):
-        if p and p.is_file() and str(p) not in seen:
-            seen.add(str(p))
-            node_candidates.append(p)
-
-    path_node = shutil.which("node")
-    if path_node:
-        _add(Path(path_node))
-    for p in sorted((home / ".nvm" / "versions" / "node").glob("*/bin/node"), reverse=True):
-        _add(p)
-    for p in sorted(
-        (home / ".local" / "share" / "fnm" / "node-versions").glob("*/installation/bin/node"),
-        reverse=True,
-    ):
-        _add(p)
-    for p in sorted((home / ".asdf" / "installs" / "nodejs").glob("*/bin/node"), reverse=True):
-        _add(p)
-    _add(home / ".volta" / "bin" / "node")
-
-    best_path: Optional[Path] = None
-    best_version: Tuple[int, ...] = (0, 0, 0)
-    for c in node_candidates:
-        try:
-            r = subprocess.run(
-                [str(c), "--version"], capture_output=True, text=True, timeout=5
-            )
-            v = tuple(int(p) for p in r.stdout.strip().lstrip("v").split(".")[:3])
-        except Exception:
-            continue
-        if v > best_version:
-            best_version = v
-            best_path = c
-
-    if best_path is None:
+    found = find_tool("js")
+    if not found:
         return None
+    binary = Path(found[0])
+    runtime = binary.stem
 
-    # Prepend its dir so yt-dlp's shutil.which lookups pick this one.
-    bin_dir = str(best_path.parent)
-    current = shutil.which("node")
-    if current != str(best_path):
-        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
-        print(
-            f"[yt2md] using node v{'.'.join(map(str, best_version))} at "
-            f"{best_path} for yt-dlp"
-        )
+    # yt-dlp looks the runtime up on PATH itself, so make sure it finds this one.
+    if shutil.which(runtime) != str(binary):
+        os.environ["PATH"] = (
+            f"{binary.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+        print(f"[yt2md] using {runtime} at {binary} for yt-dlp")
 
-    if best_version < (20, 0, 0):
-        print(
-            f"[yt2md] warning: node v{'.'.join(map(str, best_version))} is below "
-            "yt-dlp's required v20+ for YouTube JS challenges. Install a newer "
-            "node (`nvm install 20`) or deno (`brew install deno`).",
-            file=sys.stderr,
-        )
-
-    return "node"
+    if runtime == "node":
+        version = _node_version(str(binary))
+        if version < (20, 0, 0):
+            print(
+                f"[yt2md] warning: node v{'.'.join(map(str, version))} is below "
+                "yt-dlp's required v20+ for YouTube JS challenges. Install a newer "
+                "node (`nvm install 20`) or deno (`brew install deno`).",
+                file=sys.stderr,
+            )
+    return runtime
 
 
 def _pick_caption_lang(info: dict) -> Optional[Tuple[str, bool]]:
@@ -1429,7 +1632,7 @@ def _tts_macos(text: str, mp3_path: Path,
         )
     if shutil.which("say") is None:
         raise RuntimeError("`say` not on PATH (expected on macOS).")
-    if shutil.which("ffmpeg") is None:
+    if not find_tool("ffmpeg"):
         raise RuntimeError("ffmpeg not on PATH — install with `brew install ffmpeg`.")
 
     workdir = Path(tempfile.mkdtemp(prefix="yt2md_audio_"))
@@ -1458,7 +1661,7 @@ def _tts_macos(text: str, mp3_path: Path,
         mp3_path.parent.mkdir(parents=True, exist_ok=True)
         mp3_tmp = mp3_path.with_suffix(".mp3.tmp")
         proc = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-y",
+            [tool_path("ffmpeg"), "-hide_banner", "-y",
              "-i", str(aiff_path),
              "-codec:a", "libmp3lame", "-b:a", "64k",
              "-f", "mp3", str(mp3_tmp)],
@@ -1531,8 +1734,8 @@ def _tts_elevenlabs(text: str, mp3_path: Path,
     api_key = _elevenlabs_api_key()
     if not api_key:
         raise RuntimeError(
-            "ELEVENLABS_API_KEY not set. Add it to ~/yt2md/.env and "
-            "restart yt2md serve."
+            "ELEVENLABS_API_KEY not set. Add it to ~/yt2md/.env, "
+            "then try again."
         )
 
     chunks = _chunk_text_for_tts(text, max_chars=4500)
@@ -2030,6 +2233,24 @@ def record_llm_usage(
     except OSError:
         pass  # Audit log must never break the digest pipeline.
     return entry
+
+
+def usage_totals(entries: List[dict]) -> Tuple[List[dict], dict]:
+    """Spend and call counts over the last day / week / month / ever, and
+    calls per backend."""
+    import time as _t
+    now = _t.time()
+    windows = [{"label": label, "days": days, "usd": 0.0, "calls": 0}
+               for label, days in (("today", 1), ("7d", 7), ("30d", 30), ("all", None))]
+    backends: dict = {}
+    for e in entries:
+        backend = e.get("backend", "?")
+        backends[backend] = backends.get(backend, 0) + 1
+        for w in windows:
+            if w["days"] is None or now - float(e.get("ts") or 0) <= w["days"] * 86400:
+                w["usd"] += float(e.get("cost_usd") or 0)
+                w["calls"] += 1
+    return windows, backends
 
 
 def read_llm_usage_log() -> List[dict]:
@@ -2663,16 +2884,12 @@ def _resolve_claude_binary_for_pty() -> Tuple[Optional[str], Optional[str]]:
     backend needs (--tools, --system-prompt, --disable-slash-commands). Older
     npm-installed 1.x lacks --tools entirely; modern 2.x has it. Returns
     (binary_path, None) on success, or (None, error_message) on failure."""
+    sandboxed = os.path.realpath(claude_binary_path())
     seen: list = []
-    for entry in (os.environ.get("PATH") or "").split(os.pathsep):
-        if not entry:
-            continue
-        candidate = os.path.join(entry, "claude")
-        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
-            continue
+    for candidate in _tool_candidates("claude"):
         real = os.path.realpath(candidate)
-        if real in seen:
-            continue
+        if real == sandboxed:
+            continue  # its login is ours, not the user's Pro/Max session
         seen.append(real)
         try:
             help_out = subprocess.run(
@@ -3861,7 +4078,7 @@ def _flat_playlist_cookie_args() -> List[str]:
 
 def _list_channel_videos(url: str, limit: int = LATEST_LIMIT) -> List[str]:
     out = subprocess.check_output(
-        ["yt-dlp", "--flat-playlist", "--playlist-end", str(limit),
+        [*find_tool("yt-dlp"), "--flat-playlist", "--playlist-end", str(limit),
          *_flat_playlist_cookie_args(), "--print", "%(id)s", url],
         text=True,
     )
@@ -3898,7 +4115,7 @@ def _list_playlist_entries(
     a dry-run can show what it's about to spend money on.
     """
     out = subprocess.check_output(
-        ["yt-dlp", "--flat-playlist", "--playlist-end", str(limit),
+        [*find_tool("yt-dlp"), "--flat-playlist", "--playlist-end", str(limit),
          *_flat_playlist_cookie_args(),
          "--print", "%(id)s\t%(title)s", url],
         text=True,
@@ -3913,6 +4130,21 @@ def _list_playlist_entries(
         if vid:
             entries.append((vid, title.strip() or vid))
     return entries
+
+
+def estimate_stage_cost_usd(kind: str) -> float:
+    """Median cost of one panel / takeaway / slides deck in this library."""
+    kinds = _SLIDE_KINDS if kind == "slides" else (kind,)
+    per_video: dict = {}
+    for e in read_llm_usage_log():
+        if e.get("kind") in kinds and e.get("cost_usd"):
+            # A batched call billed half; a button press won't.
+            cost = e["cost_usd"] * (2 if e.get("batch") else 1)
+            per_video[e.get("video_id")] = per_video.get(e.get("video_id"), 0) + cost
+    if not per_video:
+        return {"panel": 0.30, "takeaway": 0.09, "slides": 0.10}.get(kind, 0.0)
+    import statistics
+    return statistics.median(per_video.values())
 
 
 def estimate_video_cost_usd(*, batched: bool = True, slides: bool = False) -> float:
@@ -4019,6 +4251,43 @@ def plan_playlist_backfill(
     }
 
 
+def plan_subscription_backfill(url: str) -> dict:
+    """plan_playlist_backfill for a subscribed source, knowing which of its
+    videos `watch add` marked as seen."""
+    if url not in read_channels():
+        raise ValueError("Unknown source")
+    seen = set(load_state().get("channels", {}).get(url, {}).get("seen", []))
+    try:
+        return plan_playlist_backfill(url, seen=seen)
+    except (subprocess.CalledProcessError, OSError) as e:
+        raise ValueError(f"Couldn't list the videos: {type(e).__name__}")
+
+
+def start_backfill(url: str, confirm_count: str) -> dict:
+    """Start digesting everything in a subscribed source that isn't yet.
+
+    The only bulk spend any UI can trigger, so it re-plans here rather than
+    trusting what the page showed, and the typed count must match that plan.
+    Runs `yt2md playlist --confirm`, the same path as the CLI. Raises
+    ValueError with the reason when it doesn't start.
+    """
+    plan = plan_subscription_backfill(url)
+    n = len(plan["todo_ids"])
+    if n == 0:
+        raise ValueError("Nothing to backfill")
+    if str(confirm_count).strip() != str(n):
+        raise ValueError(f"Confirmation didn't match ({n} to digest now)")
+    blocked = check_budget(action=f"backfill {n} video(s)")
+    if blocked:
+        raise ValueError(f"Budget gate: {blocked}")
+    result = spawn_job(["playlist", url, "--confirm"], kind="backfill",
+                       video_id="", url=url, title=f"Backfill of {n} video{'' if n == 1 else 's'}",
+                       source="playlist")
+    if result["status"] == "already_running":
+        raise ValueError("A backfill is already running")
+    return {**result, "count": n, "est_usd": plan["est_usd"]}
+
+
 def run_playlist_backfill(
     video_ids,
     *,
@@ -4102,25 +4371,34 @@ def _digest_video(
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     digest_path = output_dir / "digest.md"
-    yt2md = shutil.which("yt2md") or sys.argv[0]
-    cmd = [yt2md, f"https://youtu.be/{video_id}", "-o", str(digest_path),
-           "--source", source]
+    url = f"https://youtu.be/{video_id}"
+    args = [url, "-o", str(digest_path), "--source", source]
     if defer_panel:
-        cmd += ["--no-panel", "--no-takeaway"]
+        args += ["--no-panel", "--no-takeaway"]
+    job = _create_job(kind="digest", video_id=video_id, args=args,
+                      cwd=output_dir, url=url, source=source)
+    if job is None:
+        return 1, f"{video_id} is already being digested by another job"
     proc = subprocess.Popen(
-        cmd,
+        [*find_tool("yt2md"), *args],
         cwd=output_dir,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=_job_env(),
     )
+    _update_job(job["id"], pid=proc.pid)
     chunks: list = []
     assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        chunks.append(line)
+    with open(job["log_path"], "a") as log_fd:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            log_fd.write(line)
+            log_fd.flush()
+            chunks.append(line)
     proc.wait()
+    finish_job(job["id"], proc.returncode)
     return proc.returncode, "".join(chunks)
 
 
@@ -4147,6 +4425,27 @@ def _is_permanent_failure(output: str) -> bool:
 
 
 def cmd_watch_run(args) -> int:
+    """Poll every subscription once. Only one poll runs at a time across the
+    app, `serve` and the shell: two would race on state.json and pay twice for
+    the same new video."""
+    import time as _t
+    lock = ProcessLock("poll")
+    # A brief wait, because status checks probe the lock by taking it.
+    if not lock.acquire(wait=1.0):
+        print("Another poll is already running; nothing to do.")
+        return 0
+    rc = 1
+    try:
+        _note_poll(last_started_at=_t.time(), last_pid=os.getpid(),
+                   last_exit_code=None, last_finished_at=None)
+        rc = _poll_subscriptions()
+        return rc
+    finally:
+        _note_poll(last_finished_at=_t.time(), last_exit_code=rc)
+        lock.release()
+
+
+def _poll_subscriptions() -> int:
     ensure_api_key()
     channels = read_channels()
     if not channels:
@@ -4175,6 +4474,11 @@ def cmd_watch_run(args) -> int:
             state["channels"][channel_url] = {"seen": sorted(latest_ids)}
             continue
 
+        # Someone already digested it by hand: nothing left to pay for.
+        seen |= {vid for vid in latest_ids if vid not in seen and _job_query(
+            "SELECT 1 FROM jobs WHERE video_id = ? AND kind = 'digest' "
+            "AND phase = 'done' LIMIT 1", (vid,))}
+        state["channels"][channel_url] = {"seen": sorted(seen)}
         new_ids = [vid for vid in latest_ids if vid not in seen][:MAX_NEW_PER_RUN]
         if not new_ids:
             print("  no new videos")
@@ -4323,6 +4627,10 @@ _SCHED_TICK_SECS = 30
 _scheduler_jobs: dict = {}
 _scheduler_thread = None
 _scheduler_lock_obj = None
+# Held while this process's scheduler loop is the live one. Any number of
+# `serve` / `engine` processes may run; only the holder ticks, and another
+# takes over within one tick if the holder exits.
+_scheduler_lease: Optional[ProcessLock] = None
 
 
 def _schedule_lock():
@@ -4374,7 +4682,9 @@ def _load_schedule_state() -> dict:
 def _save_schedule_state(state: dict) -> None:
     p = _schedule_state_file()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
+    # Both the poll child and its parent write here; a shared temp name would
+    # let one rename the other's file away.
+    tmp = p.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(state, indent=2) + "\n")
     tmp.replace(p)
 
@@ -4475,6 +4785,75 @@ def save_settings(s: dict) -> None:
     tmp.replace(_settings_file())
 
 
+# Settings a person may change from a settings page.
+USER_SETTING_KEYS = (
+    "digest_model", "panel_model", "whisper_model", "cookies_from_browser",
+    "digest_language", "llm_backend", "tts_provider", "tts_voice", "tts_rate",
+    "elevenlabs_voice_id", "elevenlabs_model",
+)
+SETTING_CHOICES = {
+    "whisper_model": ("tiny", "base", "small", "medium", "large-v2", "large-v3"),
+    "cookies_from_browser": ("", "chrome", "firefox", "safari", "brave", "edge",
+                             "chromium", "opera", "vivaldi"),
+    "digest_language": ("auto", "en"),
+    "llm_backend": ("auto", "api", "claude-code", "claude-code-pty"),
+    "tts_provider": ("macos", "elevenlabs"),
+}
+
+
+def effective_settings() -> dict:
+    """settings.json with the .env fallbacks the pipeline would apply."""
+    s = load_settings()
+    for key, env_name in (
+        ("digest_model", "YT2MD_DIGEST_MODEL"),
+        ("panel_model", "YT2MD_PANEL_MODEL"),
+        ("whisper_model", "YT2MD_WHISPER_MODEL"),
+        ("cookies_from_browser", "YT2MD_COOKIES_FROM_BROWSER"),
+        ("digest_language", "YT2MD_DIGEST_LANGUAGE"),
+    ):
+        if not s.get(key) and os.environ.get(env_name):
+            s[key] = os.environ[env_name]
+    return s
+
+
+def update_settings(changes: dict) -> dict:
+    """Validate and save user-editable settings; unknown keys are an error."""
+    s = load_settings()
+    for key, value in changes.items():
+        if key == "claude_code_vision":
+            s[key] = bool(value)
+            continue
+        if key not in USER_SETTING_KEYS:
+            raise ValueError(f"Unknown setting: {key}")
+        value = str(value).strip()
+        if key in SETTING_CHOICES and value not in SETTING_CHOICES[key]:
+            raise ValueError(f"{value!r} isn't a choice for {key}")
+        s[key] = value
+    save_settings(s)
+    return s
+
+
+def save_api_key(key: str) -> Optional[str]:
+    """Check an Anthropic key with one tiny call, then store it. Returns why
+    it was refused, or None."""
+    key = key.strip()
+    if not key:
+        return "Paste a key first."
+    err = validate_api_key(key)
+    if err is None:
+        set_env_var("ANTHROPIC_API_KEY", key)
+    return err
+
+
+def set_poll_interval(hours: float) -> None:
+    hours = float(hours)
+    if not 0.25 <= hours <= 24 * 30:  # also refuses NaN
+        raise ValueError("Check between every 15 minutes and every 30 days")
+    cfg = load_schedule_config()
+    cfg["poll_interval_hours"] = hours
+    save_schedule_config(cfg)
+
+
 def _settings_to_env(settings: dict) -> dict:
     """Map settings to YT2MD_* env vars for subprocess invocation. Empty values
     are dropped so the subprocess sees only meaningful overrides."""
@@ -4514,19 +4893,18 @@ def _compute_next_poll(cfg: dict, last_started_at: Optional[float]) -> float:
     return last_started_at + interval
 
 
+def poll_is_running() -> bool:
+    """True while any process on this machine is polling subscriptions."""
+    proc = _scheduler_jobs.get("poll")
+    return (proc is not None and proc.poll() is None) or _lock_is_held("poll")
+
+
 def _fire_scheduled_job(kind: str) -> Optional[subprocess.Popen]:
     """Spawn yt2md as a subprocess for the given kind. Returns the running
-    Popen or None if already running / yt2md not on PATH. Caller holds lock."""
-    if kind != "poll":
+    Popen, or None when it is already running. Caller holds lock."""
+    if kind != "poll" or poll_is_running():
         return None
-    existing = _scheduler_jobs.get(kind)
-    if existing is not None and existing.poll() is None:
-        return existing
-    yt2md_path = shutil.which("yt2md")
-    if not yt2md_path:
-        print(f"[scheduler] yt2md not on PATH; cannot fire {kind}", file=sys.stderr)
-        return None
-    args = [yt2md_path, "watch", "run"]
+    args = [*find_tool("yt2md"), "watch", "run"]
     log_path = get_data_dir() / "logs" / f"{kind}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     import time as _t
@@ -4537,26 +4915,29 @@ def _fire_scheduled_job(kind: str) -> Optional[subprocess.Popen]:
         args,
         stdout=log_fd,
         stderr=subprocess.STDOUT,
-        env={**os.environ, **_settings_to_env(load_settings()), "PYTHONUNBUFFERED": "1"},
+        env={**os.environ, **_settings_to_env(load_settings()),
+             "PYTHONUNBUFFERED": "1"},
         **_DETACH_KWARGS,
     )
     log_fd.close()
     _scheduler_jobs[kind] = proc
-
-    state = _load_schedule_state()
-    state[kind] = {
-        **(state.get(kind) or {}),
-        "last_started_at": _t.time(),
-        "last_pid": proc.pid,
-        "last_exit_code": None,
-        "last_finished_at": None,
-    }
-    _save_schedule_state(state)
     return proc
 
 
+def _note_poll(**fields) -> None:
+    """Merge fields into the poll's entry in schedule_state.json."""
+    state = _load_schedule_state()
+    state["poll"] = {**(state.get("poll") or {}), **fields}
+    _save_schedule_state(state)
+
+
 def _reap_scheduled_job(kind: str) -> None:
-    """Capture exit code if the kind's subprocess has exited. Caller holds lock."""
+    """Forget the kind's subprocess once it has exited. Caller holds lock.
+
+    `watch run` records its own start and finish (so they're right even when
+    the process that fired it is gone); this only fills in for a child that
+    died before it could.
+    """
     proc = _scheduler_jobs.get(kind)
     if proc is None:
         return
@@ -4564,33 +4945,43 @@ def _reap_scheduled_job(kind: str) -> None:
     if rc is None:
         return
     import time as _t
-    state = _load_schedule_state()
-    state[kind] = {
-        **(state.get(kind) or {}),
-        "last_finished_at": _t.time(),
-        "last_exit_code": rc,
-    }
-    _save_schedule_state(state)
+    poll = _load_schedule_state().get("poll") or {}
+    if rc != 0 and poll.get("last_exit_code") is None:
+        _note_poll(
+            last_started_at=poll.get("last_started_at") or _t.time(),
+            last_finished_at=_t.time(), last_exit_code=rc)
     del _scheduler_jobs[kind]
 
 
 def _scheduler_tick() -> None:
     with _schedule_lock():
         _reap_scheduled_job("poll")
+        # Nothing subscribed means nothing to poll; firing anyway would only
+        # start an interpreter to print "No channels configured".
+        if poll_is_running() or not read_channels():
+            return
         cfg = load_schedule_config()
         state = _load_schedule_state()
         import time as _t
-        now = _t.time()
-        if "poll" not in _scheduler_jobs:
-            if now >= _compute_next_poll(cfg, (state.get("poll") or {}).get("last_started_at")):
-                _fire_scheduled_job("poll")
+        if _t.time() >= _compute_next_poll(
+                cfg, (state.get("poll") or {}).get("last_started_at")):
+            _fire_scheduled_job("poll")
 
 
 def _scheduler_loop() -> None:
+    global _scheduler_lease
     import time as _t
+    lease = ProcessLock("scheduler")
+    waiting = False
     while True:
         try:
-            _scheduler_tick()
+            if lease.acquire():
+                _scheduler_lease = lease
+                _scheduler_tick()
+            elif not waiting:
+                waiting = True
+                print("[scheduler] another yt2md process is scheduling; "
+                      "standing by")
         except Exception as e:
             print(f"[scheduler] tick error: {e}", file=sys.stderr)
         _t.sleep(_SCHED_TICK_SECS)
@@ -4636,13 +5027,15 @@ def _cleanup_legacy_launchd() -> None:
 def _scheduler_status_summary(kind: str, state: dict) -> Tuple[str, str]:
     """English summary + dot class for /schedule and /channels surfaces."""
     s = state.get(kind) or {}
-    if kind in _scheduler_jobs:
+    if poll_is_running():
         return ("Running now.", "dot-on")
     last_started = s.get("last_started_at")
     last_exit = s.get("last_exit_code")
     if last_started is None:
         return ("Set up — first run hasn't happened yet.", "dot-warn")
-    if last_exit not in (0, None):
+    if last_exit is None:
+        return ("Last run stopped before it finished. Check the log.", "dot-warn")
+    if last_exit != 0:
         return (f"Last run failed (exit code {last_exit}). Check the log.", "dot-warn")
     import datetime as dt
     age = dt.datetime.now() - dt.datetime.fromtimestamp(last_started)
@@ -4686,19 +5079,6 @@ def _tail_log(path: Path, n: int = 20) -> str:
     return "\n".join(lines[-n:]) if lines else "(empty)"
 
 
-
-
-# ---- one-off digest jobs (in-memory tracking; cheap) ----
-
-# Module-level dict: PID -> {"video_id": str, "started": float, "url": str, "proc": Popen}.
-# Lost on server restart, which is fine — the digest still completes (detached
-# subprocess) and shows up in the sidebar when done.
-_oneoff_jobs: dict = {}
-
-# Recent failures, most-recent-first, capped at _ONEOFF_FAILURE_CAP.
-# Lost on server restart (matches _oneoff_jobs lifecycle).
-_oneoff_failures: list = []
-_ONEOFF_FAILURE_CAP = 20
 
 
 _VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})")
@@ -4814,7 +5194,7 @@ def title_from_filename(path: Path) -> str:
 
 
 def _extract_last_error(log_path: Path, video_id: str) -> str:
-    """Pull the most relevant error line from oneoff.log for a given video_id.
+    """Pull the most relevant error line from a job log for a given video_id.
 
     The log uses '===== {ts} starting {video_id} ({url}) =====' as section
     markers. We bound the section, then prefer 'RuntimeError: ...' / similar
@@ -4856,10 +5236,13 @@ _ONEOFF_STAGE_MARKERS: list = [
     ("deduping frames",     "[2/5] Deduping"),
     ("parsing transcript",  "[3/5] Parsing SRT"),
     ("aligning",            "[4/5] Aligning"),
-    ("building deck",       "[5/5] Building deck"),
+    ("building slides",     "[5/5] Building slides"),
     ("digesting",           "[+] Generating digest"),
     ("vision pass",         "[+] Vision-picking"),
     ("writing digest",      "Digest written"),
+    ("tagging",             "[+] Tagging topics"),
+    ("writing panel",       "[+] Generating panel"),
+    ("writing takeaway",    "[+] Generating takeaway"),
 ]
 
 
@@ -4963,22 +5346,22 @@ def _recent_runs(limit: int = 100) -> list:
         return []
 
 
-def _build_run_row(info: dict, exit_code: int, log_text: str) -> dict:
+def _build_run_row(job: dict, exit_code: int, log_text: str) -> dict:
     """Translate a finished job + its log into a row dict suitable for runs table."""
     import time as _t
-    video_id = info["video_id"]
-    started = info["started"]
+    video_id = job["video_id"]
+    started = job["started_at"]
     ended = _t.time()
     summary = _extract_run_summary(log_text, video_id)
     success = exit_code == 0 and summary is not None
-    error = "" if success else _extract_last_error(_oneoff_log_path(), video_id)
+    error = "" if success else job.get("error")
     stage = _describe_job_stage(log_text, video_id)
     timings = (summary or {}).get("timings") or {}
     tokens = (summary or {}).get("tokens") or {}
     return {
         "video_id": video_id,
-        "url": info.get("url"),
-        "source": "oneoff",
+        "url": job.get("url"),
+        "source": job.get("source") or "oneoff",
         "started_at": started,
         "ended_at": ended,
         "duration_secs": ended - started,
@@ -5002,63 +5385,319 @@ def _build_run_row(info: dict, exit_code: int, log_text: str) -> dict:
     }
 
 
-def _oneoff_log_path() -> Path:
-    return get_data_dir() / "logs" / "oneoff.log"
+# ---- background jobs ----
+#
+# Everything slow (a digest, a panel, audio, a playlist backfill) is a child
+# `yt2md` process with a row in library.db's `jobs` table and a log of its
+# own. The table, not any process's memory, is the record of what is running:
+# the web reader, the desktop app's engine, the MCP server and the CLI all
+# see the same jobs, and restarting any of them loses nothing.
+
+_JOB_LOG_KEEP = 300
+_job_procs: dict = {}   # job id -> Popen, for children of this process
 
 
-def _record_oneoff_failure(info: dict, exit_code: int) -> None:
+def _job_env() -> dict:
+    """Environment for a child yt2md process."""
+    return {
+        **os.environ, **_settings_to_env(load_settings()),
+        # Absolute, because the child runs in a different directory.
+        "YT2MD_DATA": str(get_data_dir().resolve()),
+        # Unbuffered, or stage markers reach the log minutes late.
+        "PYTHONUNBUFFERED": "1",
+    }
+
+
+def _job_query(sql: str, params=()) -> List[dict]:
+    import sqlite3
+    conn = _library_connect()
+    try:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def _update_job(job_id: int, **fields) -> None:
+    with _library_connect() as conn:
+        conn.execute(
+            f"UPDATE jobs SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+            (*fields.values(), job_id))
+
+
+def _create_job(
+    *, kind: str, video_id: str, args: List[str], cwd: Path,
+    url: str = "", title: str = "", source: str = "oneoff",
+) -> Optional[dict]:
+    """Claim a jobs row and start its log. None when the same work is already
+    running, in this process or any other."""
     import time as _t
-    log_path = _oneoff_log_path()
-    last_error = _extract_last_error(log_path, info["video_id"]) if log_path.exists() else ""
-    _oneoff_failures.insert(0, {
-        "video_id": info["video_id"],
-        "url": info["url"],
-        "exit_code": exit_code,
-        "started": info["started"],
-        "ended": _t.time(),
-        "error": last_error,
-    })
-    del _oneoff_failures[_ONEOFF_FAILURE_CAP:]
+    reconcile_jobs()
+    log_dir = get_data_dir().resolve() / "logs" / "jobs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    conn = _library_connect()
+    conn.isolation_level = None
+    try:
+        # One write transaction around look-then-insert, so two surfaces
+        # starting the same video at once can't both win and both pay.
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "SELECT 1 FROM jobs WHERE video_id = ? AND kind = ? AND phase = 'running'",
+            (video_id, kind),
+        ).fetchone():
+            conn.execute("ROLLBACK")
+            return None
+        job_id = conn.execute(
+            "INSERT INTO jobs (video_id, kind, title, url, source, args, cwd, "
+            "started_at, phase) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running')",
+            (video_id, kind, title, url, source, json.dumps(args), str(cwd), _t.time()),
+        ).lastrowid
+        log_path = log_dir / f"{job_id}.log"
+        conn.execute("UPDATE jobs SET log_path = ? WHERE id = ?",
+                     (str(log_path), job_id))
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    log_path.write_text(
+        f"\n===== {_t.strftime('%Y-%m-%d %H:%M:%S')} starting "
+        f"{video_id or kind} ({url or title or kind}) =====\n")
+    (log_dir / f"{job_id - _JOB_LOG_KEEP}.log").unlink(missing_ok=True)
+    return get_job(job_id)
+
+
+def spawn_job(
+    args: List[str], *, kind: str, video_id: str, url: str = "", title: str = "",
+    source: str = "oneoff", cwd: Optional[Path] = None, blocking: bool = False,
+) -> dict:
+    """Run `yt2md <args>` as a tracked job.
+
+    Returns {status, job, job_id, log_path}; status is "started", "done",
+    "error" (blocking only) or "already_running". `job` is the row id and
+    `job_id` the child's pid, the name callers have always known it by.
+    """
+    cwd = Path(cwd or get_data_dir())
+    cwd.mkdir(parents=True, exist_ok=True)
+    job = _create_job(kind=kind, video_id=video_id, args=args, cwd=cwd,
+                      url=url, title=title, source=source)
+    if job is None:
+        return {"status": "already_running"}
+    with open(job["log_path"], "a") as log_fd:
+        try:
+            proc = subprocess.Popen(
+                [*find_tool("yt2md"), *args],
+                cwd=cwd, stdin=subprocess.DEVNULL, stdout=log_fd,
+                stderr=subprocess.STDOUT,
+                env={**_job_env(), "YT2MD_JOB_ID": str(job["id"])},
+                **({} if blocking else _DETACH_KWARGS),
+            )
+        except OSError as e:
+            finish_job(job["id"], 1, f"Couldn't start yt2md: {e}")
+            raise
+    _job_procs[job["id"]] = proc
+    _update_job(job["id"], pid=proc.pid)
+    status = "started"
+    if blocking:
+        rc = proc.wait()
+        _job_procs.pop(job["id"], None)
+        finish_job(job["id"], rc)
+        status = "done" if get_job(job["id"])["phase"] == "done" else "error"
+    return {"status": status, "job": job["id"], "job_id": proc.pid,
+            "log_path": job["log_path"]}
+
+
+def finish_job(job_id: int, exit_code: int, error: str = "") -> bool:
+    """Record how a job ended. The child reports itself as it exits and its
+    parent (or whoever notices it's gone) reports too; the first one wins, so
+    a digest gets exactly one row in `runs`."""
+    import time as _t
+    job = get_job(job_id)
+    if job is None or job["phase"] != "running":
+        return False
+    log_path = Path(job["log_path"] or "")
+    try:
+        log_text = log_path.read_text(errors="replace")
+    except OSError:
+        log_text = ""
+    ok = exit_code == 0
+    if ok and job["kind"] == "digest":
+        digest = get_data_dir() / "digests" / job["video_id"] / "digest.md"
+        if not digest.exists():
+            ok, error = False, "Finished without writing a digest"
+    if not ok:
+        error = (error or _extract_last_error(log_path, job["video_id"])
+                 or f"Stopped with exit code {exit_code}")
+        error = re.sub(r"^(RuntimeError|ValueError): ", "", error.strip())
+        if len(error) > 400:  # a tool's whole output; the log keeps all of it
+            error = f"{error[:180].strip()} … {error[-200:].strip()}"
+    with _library_connect() as conn:
+        won = conn.execute(
+            "UPDATE jobs SET phase = ?, exit_code = ?, error = ?, ended_at = ? "
+            "WHERE id = ? AND phase = 'running'",
+            ("done" if ok else "error", exit_code, None if ok else error,
+             _t.time(), job_id),
+        ).rowcount == 1
+    if won and job["kind"] == "digest":
+        _record_run(_build_run_row({**job, "error": error}, exit_code, log_text))
+    return won
+
+
+def _pid_is_yt2md(pid: int) -> bool:
+    """True when `pid` is alive and still one of ours. The command check
+    guards against the OS having handed a dead job's pid to something else."""
+    if sys.platform == "win32":
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
+                             capture_output=True, text=True).stdout
+        return str(pid) in out
+    out = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
+                         capture_output=True, text=True).stdout
+    return "yt2md" in out or "youtube_to_markdown" in out
+
+
+def reconcile_jobs() -> None:
+    """Close out rows whose process has gone without saying so (killed,
+    crashed, or the Mac restarted)."""
+    import time as _t
+    for job in _job_query("SELECT * FROM jobs WHERE phase = 'running'"):
+        proc = _job_procs.get(job["id"])
+        if proc is not None:
+            rc = proc.poll()
+            if rc is not None:
+                _job_procs.pop(job["id"], None)
+                finish_job(job["id"], rc,
+                           "Stopped before it finished" if rc < 0 else "")
+        elif job["pid"] is None:
+            # Between claiming the row and starting the child.
+            if _t.time() - job["started_at"] > 30:
+                finish_job(job["id"], 1, "Stopped before it started")
+        elif not _pid_is_yt2md(job["pid"]):
+            finish_job(job["id"], 1, "Stopped before it finished")
+
+
+def get_job(job_id: int) -> Optional[dict]:
+    rows = _job_query("SELECT * FROM jobs WHERE id = ?", (job_id,))
+    return rows[0] if rows else None
+
+
+def _with_stage(job: dict) -> dict:
+    """Add the current pipeline stage, read off the job's log."""
+    if job["phase"] != "running" or job["kind"] != "digest":
+        return {**job, "stage": ""}
+    try:
+        text = Path(job["log_path"]).read_text(errors="replace")
+    except OSError:
+        text = ""
+    return {**job, "stage": _describe_job_stage(text, job["video_id"])}
+
+
+def list_jobs(*, phase: Optional[str] = None, limit: int = 50) -> List[dict]:
+    """Jobs, newest first, each with its current `stage`."""
+    reconcile_jobs()
+    where, params = ("WHERE phase = ? ", [phase]) if phase else ("", [])
+    return [_with_stage(j) for j in _job_query(
+        f"SELECT * FROM jobs {where}ORDER BY id DESC LIMIT ?", (*params, limit))]
+
+
+def _owns_process_group(pid: Optional[int]) -> bool:
+    if not pid or sys.platform == "win32":
+        return False
+    try:
+        return os.getpgid(pid) == pid
+    except OSError:
+        return False
+
+
+def cancel_job(job_id: int) -> dict:
+    """Stop a running job and everything it started (ffmpeg, Whisper)."""
+    import signal
+    reconcile_jobs()
+    job = get_job(job_id)
+    if job is None:
+        raise ValueError(f"No job {job_id}")
+    if job["phase"] != "running":
+        return {"job": job_id, "status": job["phase"]}
+    # A video being digested by a poll or backfill shares that run's process
+    # group; signalling it would stop the whole run.
+    if not _owns_process_group(job["pid"]):
+        raise ValueError("This video is part of a larger run; stop that instead.")
+    finish_job(job_id, 1, "Cancelled")
+    try:
+        os.killpg(job["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    return {"job": job_id, "status": "cancelled"}
+
+
+def retry_job(job_id: int) -> dict:
+    """Run a finished job again with the same arguments."""
+    job = get_job(job_id)
+    if job is None:
+        raise ValueError(f"No job {job_id}")
+    if job["kind"] == "backfill":
+        # Its go-ahead was for the videos counted at the time.
+        raise ValueError("Start the backfill again to confirm what it will cost.")
+    if (job["kind"] == "digest" and
+            (get_data_dir() / "digests" / job["video_id"] / "digest.md").exists()):
+        return {"status": "exists", "video_id": job["video_id"]}
+    # Audio and playable copies never spend Anthropic credit.
+    if not job["kind"].startswith(("audio_", "playback")):
+        blocked = check_budget(action=f"retry {job['video_id'] or job['kind']}")
+        if blocked:
+            return {"status": "blocked", "reason": blocked}
+    return spawn_job(json.loads(job["args"]), kind=job["kind"],
+                     video_id=job["video_id"], url=job["url"] or "",
+                     title=job["title"] or "", source=job["source"],
+                     cwd=Path(job["cwd"]))
+
+
+def local_job_status(key: str) -> dict:
+    """Latest state of the "<video_id>:<kind>" job, as {phase, elapsed,
+    started, error?}; phase is 'idle' / 'running' / 'done' / 'error'."""
+    import time as _t
+    reconcile_jobs()
+    video_id, _, kind = key.partition(":")
+    rows = _job_query(
+        "SELECT * FROM jobs WHERE video_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+        (video_id, kind))
+    # A day-old failure is history (it's on the Activity page), not status.
+    if not rows or (rows[0]["phase"] == "error"
+                    and _t.time() - rows[0]["ended_at"] > 86400):
+        return {"phase": "idle"}
+    job = rows[0]
+    out = {"phase": job["phase"], "started": job["started_at"],
+           "elapsed": int(_t.time() - job["started_at"])}
+    if job["phase"] == "error":
+        out["error"] = job["error"]
+    return out
+
+
+# Digests a poll or backfill is working through belong to those pages; the
+# one-off page lists only what somebody asked for by hand.
+_BULK_SOURCES = ("subscription", "playlist")
 
 
 def _list_active_oneoff_jobs() -> list:
-    """Return one-off jobs whose subprocesses are still alive.
-
-    Side effect: jobs that have exited are removed from _oneoff_jobs;
-    non-zero exits are appended to _oneoff_failures.
-    """
-    active = []
-    for pid in list(_oneoff_jobs.keys()):
-        info = _oneoff_jobs[pid]
-        proc = info.get("proc")
-        if proc is None:
-            # legacy entries with no Popen handle — fall back to kill probe
-            try:
-                os.kill(pid, 0)
-                active.append({"pid": pid, **{k: v for k, v in info.items() if k != "proc"}})
-            except (ProcessLookupError, PermissionError):
-                del _oneoff_jobs[pid]
-            continue
-        rc = proc.poll()
-        if rc is None:
-            active.append({"pid": pid, **{k: v for k, v in info.items() if k != "proc"}})
-            continue
-        del _oneoff_jobs[pid]
-        # Treat any non-zero exit, or zero-exit-with-no-digest, as a failure.
-        digest_path = get_data_dir() / "digests" / info["video_id"] / "digest.md"
-        try:
-            log_text = _oneoff_log_path().read_text(errors="replace")
-        except OSError:
-            log_text = ""
-        if rc != 0 or not digest_path.exists():
-            _record_oneoff_failure(info, rc)
-        _record_run(_build_run_row(info, rc, log_text))
-    return active
+    return [
+        {"pid": j["pid"], "video_id": j["video_id"], "started": j["started_at"],
+         "url": j["url"], "stage": j["stage"]}
+        for j in list_jobs(phase="running")
+        if j["kind"] == "digest" and j["source"] not in _BULK_SOURCES
+    ]
 
 
 def _list_recent_oneoff_failures() -> list:
-    """Return a copy of recent failures (most recent first)."""
-    return list(_oneoff_failures)
+    """Failures from the last week whose video hasn't been digested since."""
+    import time as _t
+    out, seen = [], set()
+    for j in list_jobs(limit=200):
+        if j["kind"] != "digest" or j["video_id"] in seen:
+            continue
+        seen.add(j["video_id"])  # newest attempt per video decides
+        if (j["phase"] == "error" and j["source"] not in _BULK_SOURCES
+                and _t.time() - j["ended_at"] < 7 * 86400):
+            out.append({"video_id": j["video_id"], "url": j["url"],
+                        "exit_code": j["exit_code"], "started": j["started_at"],
+                        "ended": j["ended_at"], "error": j["error"]})
+    return out[:20]
 
 
 # ---- read-state library (SQLite-backed) ----
@@ -5071,7 +5710,7 @@ def _library_connect():
     """Open (and lazily migrate) the read-state SQLite database."""
     import sqlite3
     get_data_dir().mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(_library_path())
+    conn = sqlite3.connect(_library_path(), timeout=15)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS digest_reads (
             digest_id TEXT PRIMARY KEY,
@@ -5128,6 +5767,27 @@ def _library_connect():
             digest_path TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at DESC);
+        -- Background work, running and finished. `runs` keeps the detailed
+        -- per-digest history; this is what is happening and how to redo it.
+        CREATE TABLE IF NOT EXISTS jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            video_id   TEXT NOT NULL,       -- '' for a backfill
+            kind       TEXT NOT NULL,       -- 'digest' | 'panel' | 'takeaway' |
+                                            -- 'slides' | 'audio_*' | 'backfill'
+            title      TEXT,
+            url        TEXT,
+            source     TEXT NOT NULL,
+            args       TEXT NOT NULL,       -- JSON argv, for retry
+            cwd        TEXT NOT NULL,
+            pid        INTEGER,
+            log_path   TEXT,
+            started_at REAL NOT NULL,
+            ended_at   REAL,
+            phase      TEXT NOT NULL,       -- 'running' | 'done' | 'error'
+            exit_code  INTEGER,
+            error      TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_jobs_phase ON jobs(phase);
     """)
     return conn
 
@@ -5699,6 +6359,7 @@ def list_digests(
     saved: Optional[bool] = None,
     dismissed: Optional[bool] = None,
     limit: int = 20,
+    only: Optional[str] = None,
     digests_dir: Optional[Path] = None,
 ) -> list:
     """Agent-facing index of the local digest library. Returns lightweight
@@ -5719,13 +6380,14 @@ def list_digests(
                   Defaults None for both → don't filter on the flag.
       limit     : max results returned. The list is sorted most-recent
                   first; limit caps the head of that list.
+      only      : just this digest ID.
     """
     if digests_dir is None:
         digests_dir = get_data_dir() / "digests"
     if not digests_dir.exists():
         return []
 
-    read_ids = _read_digest_ids() if unread else set()
+    read_ids = _read_digest_ids()
 
     needle_channel = (channel or "").strip().lower() or None
     needle_q = (q or "").strip().lower() or None
@@ -5758,7 +6420,8 @@ def list_digests(
 
     dirs = sorted(
         (d for d in digests_dir.iterdir()
-         if d.is_dir() and (d / "digest.md").exists()),
+         if only in (None, d.name) and d.is_dir()
+         and (d / "digest.md").exists()),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
@@ -5821,7 +6484,7 @@ def list_digests(
             "channel_url": meta.get("channel_url") or "",
             "published_at": published,
             "mtime": d.stat().st_mtime,
-            "read": d.name in read_ids if unread else (d.name in _read_digest_ids()),
+            "read": d.name in read_ids,
             "topics": all_topics,
             "topics_split": topics_split,
             "source": meta.get("source") or {"kind": meta_row.get("source_kind")},
@@ -7032,9 +7695,9 @@ def digest_video(
     """Kick off the full digest pipeline for a YouTube URL.
 
     blocking=False (default): spawns `yt2md <url>` as a detached child
-        and returns {"video_id", "job_id" (pid), "status": "started",
-        "log_path"} immediately. Mirrors the /one-off route's pattern
-        so it survives a parent crash.
+        and returns {"video_id", "job" (jobs row), "job_id" (pid),
+        "status": "started", "log_path"} immediately, or status
+        "already_running" if that video is being digested right now.
 
     blocking=True: runs the pipeline synchronously, returns
         {"video_id", "status": "done", "digest": <full digest JSON>}
@@ -7044,7 +7707,6 @@ def digest_video(
         {"video_id", "status": "exists", "digest": <full digest JSON>}
         without re-running the pipeline.
     """
-    import time as _t
     if digests_dir is None:
         digests_dir = get_data_dir() / "digests"
     video_id = extract_video_id(url)
@@ -7067,59 +7729,27 @@ def digest_video(
         return {"video_id": video_id, "status": "blocked", "reason": _blocked}
 
     digest_path = digests_dir / video_id / "digest.md"
-    digest_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path = get_data_dir() / "logs" / "oneoff.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    return _run_digest_job(
+        [url, "-o", str(digest_path.resolve()), "--source", source],
+        video_id=video_id, url=url, source=source, title="",
+        blocking=blocking, digests_dir=digests_dir)
 
-    yt2md_path = shutil.which("yt2md")
-    if not yt2md_path:
-        raise RuntimeError("yt2md not on PATH — install with `uv tool install`.")
 
-    if blocking:
-        with open(log_path, "a") as log_fd:
-            log_fd.write(
-                f"\n===== {_t.strftime('%Y-%m-%d %H:%M:%S')} (blocking) "
-                f"starting {video_id} ({url}) =====\n"
-            )
-            result = subprocess.run(
-                [yt2md_path, url, "-o", str(digest_path),
-                 "--source", source],
-                cwd=digest_path.parent,
-                stdout=log_fd,
-                stderr=subprocess.STDOUT,
-                env={**os.environ, **_settings_to_env(load_settings())},
-            )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"yt2md exited {result.returncode}; see {log_path}"
-            )
-        return {
-            "video_id": video_id, "status": "done",
-            "digest": load_digest_json(video_id, digests_dir=digests_dir),
-        }
-
-    log_fd = open(log_path, "a")
-    log_fd.write(
-        f"\n===== {_t.strftime('%Y-%m-%d %H:%M:%S')} starting {video_id} "
-        f"({url}) =====\n"
-    )
-    log_fd.flush()
-    try:
-        proc = subprocess.Popen(
-            [yt2md_path, url, "-o", str(digest_path),
-             "--source", source],
-            cwd=digest_path.parent,
-            stdout=log_fd,
-            stderr=subprocess.STDOUT,
-            env={**os.environ, **_settings_to_env(load_settings())},
-            **_DETACH_KWARGS,
-        )
-    finally:
-        log_fd.close()
-    return {
-        "video_id": video_id, "job_id": proc.pid, "status": "started",
-        "log_path": str(log_path),
-    }
+def _run_digest_job(
+    args: List[str], *, video_id: str, url: str, title: str, source: str,
+    blocking: bool, digests_dir: Path,
+) -> dict:
+    """Shared tail of digest_video / digest_local_recording."""
+    result = spawn_job(args, kind="digest", video_id=video_id, url=url,
+                       title=title, source=source, cwd=digests_dir / video_id,
+                       blocking=blocking)
+    if result["status"] == "error":
+        raise RuntimeError(
+            f"{get_job(result['job'])['error']} (log: {result['log_path']})")
+    if result["status"] == "done":
+        return {"video_id": video_id, "status": "done",
+                "digest": load_digest_json(video_id, digests_dir=digests_dir)}
+    return {"video_id": video_id, **result}
 
 
 MEDIA_EXTS = (".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mp3", ".m4a", ".wav")
@@ -7217,7 +7847,6 @@ def digest_local_recording(
     child by default. Transcription is the child's job (Whisper when no SRT
     is supplied), so this returns as soon as the file is staged.
     """
-    import time as _t
     if digests_dir is None:
         digests_dir = get_data_dir() / "digests"
 
@@ -7233,62 +7862,21 @@ def digest_local_recording(
     if _blocked:
         return {"video_id": video_id, "status": "blocked", "reason": _blocked}
 
-    digest_path = staged["digest_path"]
-    digest_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path = get_data_dir() / "logs" / "oneoff.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    yt2md_path = shutil.which("yt2md")
-    if not yt2md_path:
-        raise RuntimeError("yt2md not on PATH — install with `uv tool install`.")
-
-    cmd = [yt2md_path, str(staged["mp4"])]
+    title = title or staged["title"]
+    args = [str(staged["mp4"].resolve())]
     if staged["srt"] is not None:
-        cmd.append(str(staged["srt"]))
-    cmd += [
-        "-o", str(digest_path),
+        args.append(str(staged["srt"].resolve()))
+    args += [
+        "-o", str(staged["digest_path"].resolve()),
         "--source", source,
-        "--title", title or staged["title"],
+        "--title", title,
         "--upload-date", staged["upload_date"],
     ]
     if slides:
-        cmd.append("--slides")
-
-    header = (
-        f"\n===== {_t.strftime('%Y-%m-%d %H:%M:%S')} starting {video_id} "
-        f"({staged['source_path']}) =====\n"
-    )
-    env = {**os.environ, **_settings_to_env(load_settings())}
-
-    if blocking:
-        with open(log_path, "a") as log_fd:
-            log_fd.write(header)
-            result = subprocess.run(
-                cmd, cwd=digest_path.parent, stdout=log_fd,
-                stderr=subprocess.STDOUT, env=env,
-            )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"yt2md exited {result.returncode}; see {log_path}"
-            )
-        return {
-            "video_id": video_id, "status": "done",
-            "digest": load_digest_json(video_id, digests_dir=digests_dir),
-        }
-
-    log_fd = open(log_path, "a")
-    log_fd.write(header)
-    try:
-        proc = subprocess.Popen(
-            cmd, cwd=digest_path.parent, stdout=log_fd,
-            stderr=subprocess.STDOUT, env=env, **_DETACH_KWARGS,
-        )
-    finally:
-        log_fd.close()
-    return {
-        "video_id": video_id, "job_id": proc.pid, "status": "started",
-        "log_path": str(log_path),
-    }
+        args.append("--slides")
+    return _run_digest_job(
+        args, video_id=video_id, url=staged["source_path"], title=title,
+        source=source, blocking=blocking, digests_dir=digests_dir)
 
 
 _LOCAL_PLAYER_JS = """
@@ -7332,16 +7920,27 @@ def _local_player(video_id: str, digests_dir: Path) -> str:
     )
 
 
-def _start_generation(video_id: str, kind: str, build_fn) -> dict:
-    """Shared shape for generate_{panel,takeaway,slides}. Uses
-    start_local_job for in-process daemon-thread execution so a poll
-    against local_job_status(f"{id}:{kind}") sees the running phase."""
-    started = start_local_job(f"{video_id}:{kind}", build_fn, video_id)
+def _start_generation(video_id: str, kind: str) -> dict:
+    """Shared shape for generate_{panel,takeaway,slides,audio}: run
+    `yt2md generate` as a tracked job, whose progress anyone can read with
+    local_job_status(f"{id}:{kind}")."""
+    result = spawn_job(["generate", video_id, kind], kind=kind,
+                       video_id=video_id,
+                       title=_digest_title(video_id))
     return {
         "video_id": video_id, "kind": kind,
-        "status": "started" if started else "already_running",
-        "job_key": f"{video_id}:{kind}",
+        "job_key": f"{video_id}:{kind}", **result,
     }
+
+
+def _digest_title(video_id: str) -> str:
+    """The digest's heading, or '' when it can't be read."""
+    try:
+        text = (get_data_dir() / "digests" / video_id / "digest.md").read_text()
+    except OSError:
+        return ""
+    m = re.search(r"^# (.+)$", text, re.MULTILINE)
+    return m.group(1).strip() if m else ""
 
 
 def generate_panel(
@@ -7350,18 +7949,15 @@ def generate_panel(
 ) -> dict:
     """Generate the panel discussion for an already-digested video. If
     blocking=True, runs synchronously and returns the panel JSON on
-    completion; otherwise dispatches to a background thread and returns
-    a job key the caller can poll via local_job_status()."""
+    completion; otherwise starts a background job and returns a job key the
+    caller can poll via local_job_status()."""
     if blocking:
         build_panel_for_video(video_id, digests_dir=digests_dir)
         return {
             "video_id": video_id, "kind": "panel", "status": "done",
             "panel": load_panel_json(video_id, digests_dir=digests_dir),
         }
-    return _start_generation(
-        video_id, "panel",
-        lambda vid: build_panel_for_video(vid, digests_dir=digests_dir),
-    )
+    return _start_generation(video_id, "panel")
 
 
 def generate_takeaway(
@@ -7376,10 +7972,7 @@ def generate_takeaway(
             "video_id": video_id, "kind": "takeaway", "status": "done",
             "takeaway": load_takeaway_json(video_id, digests_dir=digests_dir),
         }
-    return _start_generation(
-        video_id, "takeaway",
-        lambda vid: build_takeaway_for_video(vid, digests_dir=digests_dir),
-    )
+    return _start_generation(video_id, "takeaway")
 
 
 def generate_slides(
@@ -7395,10 +7988,7 @@ def generate_slides(
             "video_id": video_id, "kind": "slides", "status": "done",
             "slides_path": str(out),
         }
-    return _start_generation(
-        video_id, "slides",
-        lambda vid: build_slides_for_video(vid, digests_dir=digests_dir),
-    )
+    return _start_generation(video_id, "slides")
 
 
 def generate_audio(
@@ -7411,7 +8001,7 @@ def generate_audio(
     """Render a digest/panel/takeaway markdown file to MP3 using the
     configured TTS provider. kind ∈ {"digest","panel","takeaway"}.
 
-    blocking=False (default): dispatches to a background thread; poll
+    blocking=False (default): starts a background job; poll
         via local_job_status(f"{id}:audio_{kind}").
     blocking=True: runs synchronously, returns the mp3 path.
 
@@ -7434,10 +8024,33 @@ def generate_audio(
             "video_id": video_id, "kind": kind, "status": "done",
             "mp3_path": str(out),
         }
-    return _start_generation(
-        video_id, f"audio_{kind}",
-        lambda vid: build_audio_for_artifact(vid, kind, digests_dir=digests_dir),
-    )
+    return _start_generation(video_id, f"audio_{kind}")
+
+
+def generate_playback(video_id: str, *, blocking: bool = False) -> dict:
+    """Make `playback.mp4`, a copy of the cached video that macOS can play.
+    Free: it only uses ffmpeg. See generate_panel for blocking semantics."""
+    d = get_data_dir() / "digests" / video_id
+    output = d / "playback.mp4"
+    if output.exists():
+        return {"video_id": video_id, "kind": "playback", "status": "exists"}
+    source = d / "downloads" / video_id / f"{video_id}.mp4"
+    if not source.exists():
+        raise ValueError("The saved video is no longer in the library")
+    if not blocking:
+        return _start_generation(video_id, "playback")
+    make_playable_copy(source, output)
+    return {"video_id": video_id, "kind": "playback", "status": "done"}
+
+
+def delete_digest_files(digest_id: str) -> None:
+    """Remove a digest, its artifacts and its cached source, for good."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", digest_id):
+        raise ValueError("Not a digest ID")
+    shutil.rmtree(get_data_dir() / "digests" / digest_id, ignore_errors=True)
+    with _library_connect() as conn:
+        for table in ("digest_reads", "digest_topics", "digest_meta"):
+            conn.execute(f"DELETE FROM {table} WHERE digest_id = ?", (digest_id,))
 
 
 def mark_digest_read(digest_id: str) -> dict:
@@ -7760,69 +8373,6 @@ _COPY_BUTTON_JS = """
 })();
 </script>
 """
-
-
-# ---- shared async job tracker for in-process work surfaced via the web UI ----
-#
-# In-process daemon threads keyed by "<video_id>:<kind>" — currently used for
-# slides generation; designed to also serve panel + takeaway retrofits later.
-# Threads die with the Flask process; the work is idempotent so a lost job
-# just means the user clicks Generate again. State lives in a module dict
-# (single-process Flask, single-writer assumption holds).
-
-_local_jobs: dict = {}
-
-
-def start_local_job(key: str, fn, *args, **kwargs) -> bool:
-    """Start a daemon-thread job under `key` if one isn't already running.
-    Returns True if a new job was started, False if one was already in flight.
-    Idempotent: a second click while running is a no-op (not an error).
-    """
-    import threading
-    import time as _t
-
-    existing = _local_jobs.get(key)
-    if existing and existing["thread"].is_alive():
-        return False
-
-    job = {
-        "started": _t.time(),
-        "kind": key.split(":", 1)[-1],
-        "error": None,
-        "thread": None,
-    }
-
-    def _wrapper():
-        try:
-            fn(*args, **kwargs)
-        except Exception as e:
-            job["error"] = f"{type(e).__name__}: {e}"
-
-    t = threading.Thread(target=_wrapper, daemon=True)
-    job["thread"] = t
-    _local_jobs[key] = job
-    t.start()
-    return True
-
-
-def local_job_status(key: str) -> dict:
-    """Snapshot of a job's state. Includes a simple 'phase' string the UI can
-    render directly: 'idle' (no job ever ran or completed long ago) /
-    'running' / 'done' / 'error'.
-    """
-    import time as _t
-    job = _local_jobs.get(key)
-    if not job:
-        return {"phase": "idle"}
-    running = job["thread"].is_alive()
-    elapsed = int(_t.time() - job["started"])
-    if running:
-        return {"phase": "running", "elapsed": elapsed,
-                "started": job["started"]}
-    if job.get("error"):
-        return {"phase": "error", "elapsed": elapsed,
-                "error": job["error"]}
-    return {"phase": "done", "elapsed": elapsed}
 
 
 # Job-status polling JS shared by any toolbar element with
@@ -9141,7 +9691,6 @@ def cmd_serve(args) -> int:
         literally the same code path.
         """
         from flask import redirect, request
-        import time as _t
 
         gate = _require_llm_or_redirect()
         if gate is not None:
@@ -9152,47 +9701,13 @@ def cmd_serve(args) -> int:
         if not url or url not in read_channels():
             return redirect("/channels?msg=Unknown+source")
 
-        # Re-plan rather than trusting the form: the source may have changed
-        # between render and submit, and the typed count must match reality.
-        state = load_state()
-        seen = set(state.get("channels", {}).get(url, {}).get("seen", []))
+        from urllib.parse import quote_plus
         try:
-            plan = plan_playlist_backfill(url, digests_dir=digests_dir, seen=seen)
-        except Exception as e:
-            return redirect(f"/channels?msg=Couldn%27t+plan+backfill:+{type(e).__name__}")
-
-        n = len(plan["todo_ids"])
-        if n == 0:
-            return redirect("/channels?msg=Nothing+to+backfill")
-        if typed != str(n):
-            return redirect(
-                f"/channels?msg=Confirmation+didn%27t+match+({n}+to+digest+now)"
-            )
-
-        blocked = check_budget(action=f"backfill {n} video(s)")
-        if blocked:
-            return redirect(f"/channels?msg=Budget+gate:+{blocked[:80]}")
-
-        yt2md_path = shutil.which("yt2md")
-        if not yt2md_path:
-            return redirect("/channels?msg=yt2md+not+on+PATH")
-
-        log_path = data_dir / "logs" / "backfill.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_fd = open(log_path, "a")
-        log_fd.write(
-            f"\n===== {_t.strftime('%Y-%m-%d %H:%M:%S')} backfill {url} "
-            f"({n} videos, est ${plan['est_usd']:.2f}) =====\n"
-        )
-        log_fd.flush()
-        subprocess.Popen(
-            [yt2md_path, "playlist", url, "--confirm"],
-            stdout=log_fd, stderr=subprocess.STDOUT,
-            start_new_session=True,
-            env={**os.environ, **_settings_to_env(load_settings())},
-        )
+            result = start_backfill(url, typed)
+        except ValueError as e:
+            return redirect(f"/channels?msg={quote_plus(str(e))}")
         return redirect(
-            f"/channels?msg=Backfill+started+for+{n}+video(s)+—+see+logs/backfill.log"
+            f"/channels?msg=Backfill+started+for+{result['count']}+video(s)"
         )
 
     @app.route("/schedule")
@@ -9237,7 +9752,7 @@ def cmd_serve(args) -> int:
             body += f'<p class="job-summary">{sentence}</p>'
             body += (f'<p class="meta-info">Next run: {h(_format_next_run(next_at))} '
                      f'({h(_t.strftime("%Y-%m-%d %H:%M", _t.localtime(next_at)))}).</p>')
-            running = kind in _scheduler_jobs
+            running = poll_is_running()
             disabled = " disabled" if running else ""
             running_label = " (already running)" if running else ""
             body += (
@@ -9270,13 +9785,11 @@ def cmd_serve(args) -> int:
     @app.route("/schedule/save", methods=["POST"])
     def schedule_save():
         from flask import redirect, request
-        cfg = load_schedule_config()
         try:
             if request.form.get("poll_hours"):
-                cfg["poll_interval_hours"] = float(request.form["poll_hours"])
-        except Exception as e:
+                set_poll_interval(request.form["poll_hours"])
+        except ValueError as e:
             return redirect(f"/schedule?msg=Invalid+input:+{e}")
-        save_schedule_config(cfg)
         return redirect("/schedule?msg=Saved+(scheduler+picks+up+within+30s)")
 
     @app.route("/schedule/run/<job>", methods=["POST"])
@@ -9288,12 +9801,9 @@ def cmd_serve(args) -> int:
         if job != "poll":
             abort(404)
         with _schedule_lock():
-            existing = _scheduler_jobs.get(job)
-            if existing is not None and existing.poll() is None:
-                return redirect(f"/schedule?msg={job}+is+already+running")
             proc = _fire_scheduled_job(job)
         if proc is None:
-            return redirect(f"/schedule?msg=Failed+to+fire+{job}+(yt2md+not+on+PATH)")
+            return redirect(f"/schedule?msg={job}+is+already+running")
         return redirect(
             f"/schedule?msg=Started+{job}+(pid+{proc.pid}).+Refresh+for+status."
         )
@@ -9303,23 +9813,11 @@ def cmd_serve(args) -> int:
         from flask import request
         from html import escape as h
         flash = request.args.get("msg", "")
-        s = load_settings()
-        # Show the EFFECTIVE value (settings.json with .env fallback) so the
-        # form matches what the system is actually using. On Save we persist
-        # whatever the user submits, which becomes the new canonical value.
-        for key, env_name in (
-            ("digest_model", "YT2MD_DIGEST_MODEL"),
-            ("panel_model", "YT2MD_PANEL_MODEL"),
-            ("whisper_model", "YT2MD_WHISPER_MODEL"),
-            ("cookies_from_browser", "YT2MD_COOKIES_FROM_BROWSER"),
-            ("digest_language", "YT2MD_DIGEST_LANGUAGE"),
-        ):
-            if not s.get(key) and os.environ.get(env_name):
-                s[key] = os.environ[env_name]
-
-        whisper_choices = ("tiny", "base", "small", "medium", "large-v2", "large-v3")
-        cookie_choices = ("", "chrome", "firefox", "safari", "brave", "edge",
-                          "chromium", "opera", "vivaldi")
+        # The effective values, so the form matches what the system is using.
+        # On Save whatever the user submits becomes the canonical value.
+        s = effective_settings()
+        whisper_choices = SETTING_CHOICES["whisper_model"]
+        cookie_choices = SETTING_CHOICES["cookies_from_browser"]
 
         body = "<h1>Settings</h1>"
         if flash:
@@ -9622,10 +10120,7 @@ def cmd_serve(args) -> int:
         from flask import redirect, request
         from urllib.parse import quote_plus
         s = load_settings()
-        for key in ("digest_model", "panel_model", "whisper_model",
-                    "cookies_from_browser", "digest_language", "llm_backend",
-                    "tts_provider", "tts_voice", "tts_rate",
-                    "elevenlabs_voice_id", "elevenlabs_model"):
+        for key in USER_SETTING_KEYS:
             v = request.form.get(key)
             if v is not None:
                 s[key] = v.strip()
@@ -9919,13 +10414,9 @@ def cmd_serve(args) -> int:
     def setup_save_api_key():
         from flask import redirect, request
         from urllib.parse import quote_plus
-        new_key = (request.form.get("anthropic_api_key") or "").strip()
-        if not new_key:
-            return redirect("/setup?msg=Paste+a+key+first.")
-        err = validate_api_key(new_key)
+        err = save_api_key(request.form.get("anthropic_api_key") or "")
         if err:
             return redirect(f"/setup?msg=Key+rejected:+{quote_plus(err)}")
-        set_env_var("ANTHROPIC_API_KEY", new_key)
         return redirect("/?msg=API+key+saved.+You+can+now+generate+digests.")
 
     # Legacy route name retained for back-compat with bookmarks/redirects.
@@ -9992,12 +10483,6 @@ def cmd_serve(args) -> int:
         )
 
         import time as _t
-        # Read the log once so per-job stage lookups don't hit disk repeatedly.
-        log_path = data_dir / "logs" / "oneoff.log"
-        try:
-            log_text = log_path.read_text(errors="replace")
-        except OSError:
-            log_text = ""
 
         # Always render the section containers so the polling JS can target them
         # (display:none hides them when empty).
@@ -10007,7 +10492,7 @@ def cmd_serve(args) -> int:
         body += "<ul id='oneoff-active-list' class='channel-list'>"
         for j in active:
             elapsed = int(_t.time() - j["started"])
-            stage = _describe_job_stage(log_text, j["video_id"])
+            stage = j["stage"]
             body += (
                 '<li>'
                 f'<span class="url"><strong>{h(j["video_id"])}</strong> · '
@@ -10042,7 +10527,7 @@ def cmd_serve(args) -> int:
         body += "</ul>"
         body += (
             "<p class='meta-info'>"
-            f"Full output: <code>{h(str(log_path))}</code>"
+            f"Full output: <code>{h(str(get_data_dir() / 'logs' / 'jobs'))}</code>"
             "</p>"
         )
         body += "</section>"
@@ -10124,11 +10609,6 @@ def cmd_serve(args) -> int:
         import time as _t
         active = _list_active_oneoff_jobs()  # also reaps any just-exited subprocesses
         failures = _list_recent_oneoff_failures()
-        log_path = data_dir / "logs" / "oneoff.log"
-        try:
-            log_text = log_path.read_text(errors="replace")
-        except OSError:
-            log_text = ""
         now = _t.time()
         return jsonify({
             "active": [
@@ -10137,7 +10617,7 @@ def cmd_serve(args) -> int:
                     "url": j["url"],
                     "started": j["started"],
                     "elapsed_secs": int(now - j["started"]),
-                    "stage": _describe_job_stage(log_text, j["video_id"]),
+                    "stage": j["stage"],
                 }
                 for j in active
             ],
@@ -10158,7 +10638,6 @@ def cmd_serve(args) -> int:
     @app.route("/one-off", methods=["POST"])
     def one_off_submit():
         from flask import redirect, request
-        import time as _t
         gate = _require_llm_or_redirect()
         if gate is not None:
             return gate
@@ -10177,46 +10656,12 @@ def cmd_serve(args) -> int:
         if existing.exists():
             return redirect(f"/digests/{video_id}/")
 
-        # Already in progress? Show the page with a message rather than re-firing.
-        for active in _list_active_oneoff_jobs():
-            if active["video_id"] == video_id:
-                return redirect(f"/one-off?msg=Already+digesting+{video_id}")
-
-        # Fire and forget. start_new_session=True detaches the child so it survives
-        # if the web server is killed. stdout/stderr go to oneoff.log.
-        digest_path = digests_dir / video_id / "digest.md"
-        digest_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path = data_dir / "logs" / "oneoff.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_fd = open(log_path, "a")
-        log_fd.write(f"\n===== {_t.strftime('%Y-%m-%d %H:%M:%S')} starting {video_id} ({url}) =====\n")
-        log_fd.flush()
-
-        yt2md_path = shutil.which("yt2md")
-        if not yt2md_path:
-            log_fd.close()
-            return redirect("/one-off?msg=yt2md+not+on+PATH")
-
-        try:
-            proc = subprocess.Popen(
-                [yt2md_path, url, "-o", str(digest_path),
-                 "--source", "oneoff"],
-                cwd=digest_path.parent,
-                stdout=log_fd,
-                stderr=subprocess.STDOUT,
-                env={**os.environ, **_settings_to_env(load_settings())},
-                **_DETACH_KWARGS,
-            )
-        finally:
-            # Subprocess holds its own copy of the fd; safe for us to close.
-            log_fd.close()
-
-        _oneoff_jobs[proc.pid] = {
-            "video_id": video_id,
-            "started": _t.time(),
-            "url": url,
-            "proc": proc,
-        }
+        result = digest_video(url, digests_dir=digests_dir)
+        if result["status"] == "blocked":
+            from urllib.parse import quote_plus
+            return redirect(f"/one-off?msg={quote_plus(result['reason'])}")
+        if result["status"] == "already_running":
+            return redirect(f"/one-off?msg=Already+digesting+{video_id}")
         return redirect(
             f"/one-off?msg=Started+digesting+{video_id}+(check+sidebar+in+a+few+minutes)"
         )
@@ -10234,7 +10679,7 @@ def cmd_serve(args) -> int:
             rows = [r for r in rows if not r.get("success")]
 
         body = "<h1>Activity</h1>"
-        body += '<p class="meta-info">Every completed one-off digest, success or failure. Persists across server restarts.</p>'
+        body += '<p class="meta-info">Every completed digest, success or failure. Persists across server restarts.</p>'
 
         # Budget gate status: this workspace's month-to-date spend vs the
         # warn/block thresholds. Defensive — never break Activity if the Admin
@@ -10260,26 +10705,7 @@ def cmd_serve(args) -> int:
         # and bucket-totals — cheap, runs in a few ms even with thousands
         # of entries.
         usage_entries = read_llm_usage_log()
-        now_ts = _t.time()
-        WINDOWS = [
-            ("today", 24 * 3600),
-            ("7d", 7 * 24 * 3600),
-            ("30d", 30 * 24 * 3600),
-            ("all", None),
-        ]
-        window_totals: dict = {label: 0.0 for label, _ in WINDOWS}
-        window_counts: dict = {label: 0 for label, _ in WINDOWS}
-        backend_counts: dict = {}
-        for e in usage_entries:
-            cost = float(e.get("cost_usd", 0.0) or 0.0)
-            ts = float(e.get("ts", 0) or 0)
-            backend_counts[e.get("backend", "?")] = (
-                backend_counts.get(e.get("backend", "?"), 0) + 1
-            )
-            for label, window in WINDOWS:
-                if window is None or (now_ts - ts) <= window:
-                    window_totals[label] += cost
-                    window_counts[label] += 1
+        windows, backend_counts = usage_totals(usage_entries)
         backend_summary = ", ".join(
             f"{n} {b}" for b, n in sorted(backend_counts.items(), key=lambda kv: -kv[1])
         ) if backend_counts else ""
@@ -10288,14 +10714,14 @@ def cmd_serve(args) -> int:
             "grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); "
             "gap: 12px 20px;'>"
         )
-        for label, _ in WINDOWS:
+        for w in windows:
             body += (
                 f"<div><div style='color: var(--muted); font-size: 12px;'>"
-                f"{h(label)}</div>"
+                f"{h(w['label'])}</div>"
                 f"<div style='font-size: 22px; font-weight: 600;'>"
-                f"${window_totals[label]:.2f}</div>"
+                f"${w['usd']:.2f}</div>"
                 f"<div style='color: var(--muted); font-size: 11px;'>"
-                f"{window_counts[label]} call(s)</div></div>"
+                f"{w['calls']} call(s)</div></div>"
             )
         body += "</div>"
         if backend_summary:
@@ -10308,18 +10734,13 @@ def cmd_serve(args) -> int:
         # In-progress section — live one-off jobs the reaper hasn't logged yet.
         # Hidden by default; populated by the polling JS at the bottom of the page.
         active_now = _list_active_oneoff_jobs()
-        log_path = data_dir / "logs" / "oneoff.log"
-        try:
-            log_text = log_path.read_text(errors="replace")
-        except OSError:
-            log_text = ""
         active_hidden = "" if active_now else " style='display:none'"
         body += f"<section id='activity-active-section'{active_hidden}>"
         body += "<h2>In progress</h2>"
         body += "<ul id='activity-active-list' class='channel-list'>"
         for j in active_now:
             elapsed = int(_t.time() - j["started"])
-            stage = _describe_job_stage(log_text, j["video_id"])
+            stage = j["stage"]
             body += (
                 '<li>'
                 f'<span class="url"><strong>{h(j["video_id"])}</strong> · '
@@ -10504,7 +10925,7 @@ def cmd_serve(args) -> int:
         body += "</tbody></table>"
         body += (
             "<p class='meta-info' style='margin-top: 24px;'>"
-            f"Raw log: <code>{h(str(_oneoff_log_path()))}</code><br>"
+            f"Raw logs: <code>{h(str(data_dir / 'logs' / 'jobs'))}</code><br>"
             f"JSONL: <code>{h(str(_runs_jsonl_path()))}</code>"
             "</p>"
         )
@@ -10586,15 +11007,6 @@ def cmd_serve(args) -> int:
         return page(body, title=video_id, current=f"digest:{video_id}",
                     base_href=f"/digests/{video_id}/")
 
-    def _build_panel_for_digest(video_id: str) -> None:
-        """Background worker for panel generation. Delegates to the
-        module-level builder so the agent API can call the same path."""
-        build_panel_for_video(video_id, digests_dir=digests_dir)
-
-    def _build_takeaway_for_digest(video_id: str) -> None:
-        """Background worker for takeaway generation. Delegates."""
-        build_takeaway_for_video(video_id, digests_dir=digests_dir)
-
     @app.route("/digests/<video_id>/discuss", methods=["POST"])
     def generate_panel_route(video_id):
         from flask import redirect
@@ -10607,7 +11019,7 @@ def cmd_serve(args) -> int:
             return redirect(f"/digests/{video_id}/?msg=Panel+already+exists.")
         # Spawn in the background; the digest viewer's running-state
         # placeholder polls /job-status?kind=panel and reloads when done.
-        start_local_job(f"{video_id}:panel", _build_panel_for_digest, video_id)
+        generate_panel(video_id)
         return redirect(f"/digests/{video_id}/")
 
     @app.route("/digests/<video_id>/takeaway", methods=["POST"])
@@ -10620,9 +11032,7 @@ def cmd_serve(args) -> int:
             abort(404)
         if (digests_dir / video_id / "takeaway.md").exists():
             return redirect(f"/digests/{video_id}/?msg=Takeaway+already+exists.")
-        start_local_job(
-            f"{video_id}:takeaway", _build_takeaway_for_digest, video_id,
-        )
+        generate_takeaway(video_id)
         return redirect(f"/digests/{video_id}/")
 
     @app.route("/digests/<video_id>/takeaway/")
@@ -11064,17 +11474,9 @@ def cmd_serve(args) -> int:
     @app.route("/digests/<video_id>/delete", methods=["POST"])
     def delete_digest(video_id):
         from flask import redirect
-        target = digests_dir / video_id
-        if not target.exists():
+        if not (digests_dir / video_id).exists():
             abort(404)
-        # Wipe artifacts + cached source media. shutil handles missing children.
-        shutil.rmtree(target, ignore_errors=True)
-        # Clear read-state row.
-        try:
-            with _library_connect() as conn:
-                conn.execute("DELETE FROM digest_reads WHERE digest_id = ?", (video_id,))
-        except Exception:
-            pass
+        delete_digest_files(video_id)
         return redirect("/?msg=Deleted+" + video_id)
 
     @app.route("/digests/<video_id>/digest_images/<path:filename>")
@@ -11130,11 +11532,6 @@ def cmd_serve(args) -> int:
             as_attachment=True, download_name=f"{video_id}.pptx",
         )
 
-    def _build_slides_for_digest(video_id: str) -> None:
-        """Background worker for slides generation. Delegates to the
-        module-level builder so the agent API shares this code path."""
-        build_slides_for_video(video_id, digests_dir=digests_dir)
-
     @app.route("/digests/<video_id>/slides", methods=["POST"])
     def generate_slides_route(video_id):
         from flask import redirect
@@ -11143,13 +11540,8 @@ def cmd_serve(args) -> int:
             return redirect(f"/digests/{video_id}/?msg=Slides+already+exist.")
         # Spawn the job and return immediately. The UI polls
         # /job-status?kind=slides for progress and reloads when done.
-        start_local_job(f"{video_id}:slides", _build_slides_for_digest, video_id)
+        generate_slides(video_id)
         return redirect(f"/digests/{video_id}/")
-
-    def _build_audio_for_artifact(video_id: str, kind: str) -> None:
-        """Background worker — delegates to module-level builder so the
-        agent API can share this code path."""
-        build_audio_for_artifact(video_id, kind, digests_dir=digests_dir)
 
     @app.route("/digests/<video_id>/audio/<kind>", methods=["POST"])
     def generate_audio_route(video_id, kind):
@@ -11166,10 +11558,7 @@ def cmd_serve(args) -> int:
                 f"/digests/{video_id}/?msg="
                 f"{quote_plus(f'{src_name} missing — generate it first.')}"
             )
-        start_local_job(
-            f"{video_id}:audio_{kind}",
-            _build_audio_for_artifact, video_id, kind,
-        )
+        generate_audio(video_id, kind)
         # Bounce back to the kind-specific viewer the user clicked from
         # (digest / panel / takeaway). Going to the wrong tab would
         # leave them staring at a different page with no visible sign
@@ -11547,17 +11936,17 @@ def cmd_doctor(args) -> int:
 
     print("System tools:")
     for tool in ("ffmpeg", "ffprobe"):
-        if shutil.which(tool):
-            ok(f"{tool} on PATH")
+        if find_tool(tool):
+            ok(f"{tool} ({tool_path(tool)})")
         else:
             fail(f"{tool} not found",
                  "macOS: `brew install ffmpeg` · "
                  "Windows: `winget install Gyan.FFmpeg` · "
                  "Linux: `apt install ffmpeg`")
 
-    if shutil.which("uv"):
+    if find_tool("uv"):
         try:
-            v = subprocess.run(["uv", "--version"], capture_output=True, text=True,
+            v = subprocess.run([tool_path("uv"), "--version"], capture_output=True, text=True,
                                timeout=5).stdout.strip()
             ok(f"uv ({v})")
         except Exception:
@@ -11875,6 +12264,7 @@ def cmd_local(args) -> int:
             status = result["status"]
             note = {
                 "exists": "already digested",
+                "already_running": "already being digested",
                 "blocked": result.get("reason", "blocked"),
                 "started": f"started (pid {result.get('job_id')})",
                 "done": "done",
@@ -12358,6 +12748,574 @@ def cmd_mcp(args) -> int:
     return 0
 
 
+def cmd_generate(args) -> int:
+    """yt2md generate <id> <kind>: what every Generate button runs."""
+    if args.kind.startswith("audio_"):
+        result = generate_audio(args.id, args.kind[len("audio_"):], blocking=True)
+    else:
+        result = {"panel": generate_panel, "takeaway": generate_takeaway,
+                  "slides": generate_slides,
+                  "playback": generate_playback}[args.kind](args.id, blocking=True)
+    print(f"{args.kind}: {result['status']}")
+    return 0
+
+
+# ---- engine: the desktop app's local service ----
+#
+# `yt2md engine` serves the library functions above as JSON to one client on
+# this machine. It holds no logic of its own: anything about digests, costs or
+# jobs belongs in the shared functions, so the app, the web reader, the CLI and
+# the MCP server can't disagree.
+
+_ENGINE_SEEK = "yt2md:seek/"
+
+
+def app_markdown(text: str) -> str:
+    """A digest / panel / takeaway file as plain Markdown for the app's reader:
+    no HTML, no title or source line (the app shows those itself), and every
+    timestamp a `yt2md:seek/<seconds>` link whatever the video's source."""
+    text = re.sub(r"\A\s*# .+\n", "", text)
+    text = re.sub(_SOURCE_LINK_RE, "", text, flags=re.MULTILINE)
+    text = re.sub(r"\]\((?:[^()\s]*?(?:#t=|[?&]t=))(\d+)s?\)",
+                  rf"]({_ENGINE_SEEK}\1)", text)
+    # A heading's timestamp goes on its own line, at body size.
+    text = re.sub(r"[ \t]*<sub>\*?(.+?)\*?</sub>", r"\n\n\1", text)
+
+    def image(m) -> str:
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(0)))
+        alt = attrs.get("alt", "").replace("[", "(").replace("]", ")")
+        return f"![{alt}]({attrs.get('src', '')})"
+
+    text = re.sub(r"<img\b[^>]*>", image, text)
+    text = re.sub(r"<br\s*/?>", "\n", text)
+    return text.strip() + "\n"
+
+
+def _engine_digest(digest_id: str) -> dict:
+    """Everything the app's reader needs for one digest, bar the transcript."""
+    d = get_data_dir().resolve() / "digests" / digest_id
+    rows = list_digests(only=digest_id, limit=1)
+    if not rows:
+        raise LookupError("That digest isn't in the library")
+    documents = {}
+    for name in ("digest", "panel", "takeaway"):
+        path = d / f"{name}.md"
+        if path.exists():
+            # A picture that's gone (an export, a cleanup) is left out.
+            documents[name] = re.sub(
+                r"!\[[^\]]*\]\(([^)]*)\)",
+                lambda m: m.group(0) if (d / m.group(1)).is_file() else "",
+                app_markdown(path.read_text()))
+    copy = d / "playback.mp4"
+    media = copy if copy.exists() else (
+        d / "downloads" / digest_id / f"{digest_id}.mp4")
+    try:
+        has_picture = not media.exists() or probe_media(media)["video"] is not None
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+        has_picture = True   # let the player say what's wrong with it
+    slides = d / "slides.pptx"
+    segments, _ = load_transcript_segments(digest_id)
+    return {
+        **rows[0],
+        "documents": documents,
+        "base_dir": str(d),   # image paths in the documents are relative to it
+        "media_path": str(media) if media.exists() else None,
+        "media_has_picture": has_picture,
+        "media_is_copy": copy.exists(),
+        "slides_path": str(slides) if slides.exists() else None,
+        "audio_paths": {
+            k: str(d / f"{k}.mp3") for k, on in rows[0]["has_audio"].items() if on},
+        "has_transcript": bool(segments),
+        "jobs": {k: local_job_status(f"{digest_id}:{k}") for k in (
+            "panel", "takeaway", "slides",
+            "audio_digest", "audio_panel", "audio_takeaway")},
+        "estimates": {
+            k: estimate_stage_cost_usd(k) for k in ("panel", "takeaway", "slides")},
+    }
+
+
+def _engine_transcript(digest_id: str, window: float = 30.0) -> List[dict]:
+    """The transcript as readable paragraphs of about `window` seconds."""
+    blocks: List[dict] = []
+    segments, _ = load_transcript_segments(digest_id)
+    for seg in segments:
+        if not blocks or seg.start - blocks[-1]["start"] >= window:
+            blocks.append({"start": seg.start, "end": seg.end, "text": seg.text.strip()})
+        else:
+            blocks[-1]["text"] += " " + seg.text.strip()
+            blocks[-1]["end"] = seg.end
+    return blocks
+
+
+def _llm_state() -> dict:
+    """Which Claude connection a digest would use, and whether it costs money."""
+    try:
+        name = select_backend().name
+    except RuntimeError as e:
+        return {"ready": False, "backend": "", "metered": True, "reason": str(e)}
+    return {"ready": True, "backend": name, "metered": name == "api", "reason": ""}
+
+
+def _budget_message(action: str) -> str:
+    try:
+        return check_budget(action=action) or ""
+    except Exception as e:  # an unreachable billing API never blocks work
+        print(f"[engine] budget check failed: {e}", file=sys.stderr)
+        return ""
+
+
+def estimate_new_digest(*, url: str = "", path: str = "", slides: bool = False) -> dict:
+    """What adding this link or recording would do and cost. Spends nothing
+    and stages nothing."""
+    out: dict = {"title": "", "duration_secs": None}
+    if path:
+        p = Path(path).expanduser()
+        if not p.is_file():
+            raise ValueError(f"Recording not found: {p}")
+        if p.suffix.lower() not in MEDIA_EXTS:
+            raise ValueError(f"{p.name} isn't an audio or video file yt2md can read")
+        out.update(video_id=local_video_id(p), title=title_from_filename(p))
+        try:
+            out["duration_secs"] = get_video_duration(p)
+        except Exception:
+            raise ValueError(f"Couldn't read {p.name} as a recording")
+    else:
+        out["video_id"] = extract_video_id(url)
+        if not out["video_id"]:
+            raise ValueError("That isn't a link to a YouTube video")
+    vid = out["video_id"]
+    llm = _llm_state()
+    has_history = any(e.get("cost_usd") for e in read_llm_usage_log())
+    out.update(
+        exists=(get_data_dir() / "digests" / vid / "digest.md").exists(),
+        running=local_job_status(f"{vid}:digest")["phase"] == "running",
+        est_usd=(estimate_video_cost_usd(batched=False, slides=slides)
+                 if llm["metered"] else 0.0),
+        basis="your past videos" if has_history else "a typical video",
+        llm=llm,
+        blocked=_budget_message(f"digest {vid}"),
+    )
+    return out
+
+
+def _engine_activity(status: str = "all") -> dict:
+    import datetime as _dt
+    entries = read_llm_usage_log()
+    windows, backends = usage_totals(entries)
+    by_video: dict = {}
+    for e in entries:
+        by_video.setdefault(e.get("video_id"), []).append(e)
+    runs = []
+    for r in _recent_runs(limit=200):
+        if status != "all" and bool(r["success"]) != (status == "success"):
+            continue
+        r["cost_usd"] = sum(
+            float(e.get("cost_usd") or 0) for e in by_video.get(r["video_id"], ())
+            if r["started_at"] <= float(e.get("ts") or 0) <= r["ended_at"])
+        r["day"] = _dt.date.fromtimestamp(r["started_at"]).isoformat()
+        # A failed or deleted recording has no digest to name it; its file does.
+        title = _digest_title(r["video_id"])
+        if title in ("", r["video_id"]) and is_local_video_id(r["video_id"]) and r.get("url"):
+            title = Path(r["url"]).stem
+        r["title"] = title
+        runs.append(r)
+    daily: dict = {}
+    for e in entries:
+        day = _dt.date.fromtimestamp(float(e.get("ts") or 0)).isoformat()
+        daily[day] = daily.get(day, 0.0) + float(e.get("cost_usd") or 0)
+    today = _dt.date.today()
+    days = [(today - _dt.timedelta(days=n)).isoformat() for n in range(29, -1, -1)]
+    return {"windows": windows, "backends": backends, "runs": runs,
+            "daily": [{"day": d, "usd": daily.get(d, 0.0)} for d in days]}
+
+
+def _engine_schedule() -> dict:
+    cfg, state = load_schedule_config(), _load_schedule_state()
+    sentence, dot = _scheduler_status_summary("poll", state)
+    poll = state.get("poll") or {}
+    return {
+        "poll_interval_hours": cfg["poll_interval_hours"],
+        "running": poll_is_running(),
+        "summary": sentence, "healthy": dot == "dot-on",
+        "last_started_at": poll.get("last_started_at"),
+        "last_exit_code": poll.get("last_exit_code"),
+        "next_run_at": (_compute_next_poll(cfg, poll.get("last_started_at"))
+                        if read_channels() else None),
+        "is_scheduler": bool(_scheduler_lease and _scheduler_lease.held),
+        "log": _tail_log(get_data_dir() / "logs" / "poll.log", 60),
+    }
+
+
+def _engine_settings() -> dict:
+    key = os.environ.get("ANTHROPIC_API_KEY") or ""
+    s = effective_settings()
+    return {
+        "values": {k: s.get(k) for k in (*USER_SETTING_KEYS, "claude_code_vision")},
+        "choices": SETTING_CHOICES,
+        "api_key": f"{key[:7]}…{key[-4:]}" if len(key) > 20 else ("set" if key else ""),
+        "data_dir": str(get_data_dir()),
+        "llm": _llm_state(),
+    }
+
+
+def _engine_setup() -> dict:
+    # The Claude rows come from the setup page's own snapshot.
+    js = find_tool("js")
+    return {
+        "claude": claude_setup_snapshot(),
+        "llm": _llm_state(),
+        "tools": [
+            {"name": n, "path": (find_tool(n) or [""])[0], "needed_for": why}
+            for n, why in (("ffmpeg", "reading video"), ("ffprobe", "reading video"))
+        ] + [{"name": Path(js[0]).stem if js else "deno or node",
+              "path": js[0] if js else "", "needed_for": "downloading from YouTube"}],
+    }
+
+
+def _engine_snapshot() -> dict:
+    """What changes while the app is open. `rev` covers all of it and
+    `library_rev` just the library, so the app refetches only what moved."""
+    import hashlib
+
+    def digest(value) -> str:
+        return hashlib.sha256(
+            json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+    root = get_data_dir() / "digests"
+    dirs = []
+    if root.is_dir():
+        for d in sorted(root.iterdir()):
+            try:
+                if (d / "digest.md").exists():
+                    dirs.append((d.name, d.stat().st_mtime,
+                                 (d / "digest.md").stat().st_mtime))
+            except OSError:
+                pass  # deleted while we looked
+    marks = _job_query(
+        "SELECT (SELECT COUNT(*) FROM digest_reads) AS reads, "
+        "(SELECT MAX(opened_at) FROM digest_reads) AS read_at, "
+        "(SELECT COUNT(*) FROM digest_topics) AS topics, "
+        "(SELECT MAX(added_at) FROM digest_topics) AS topic_at, "
+        "(SELECT TOTAL(user_saved) FROM digest_meta) AS saved, "
+        "(SELECT TOTAL(user_dismissed) FROM digest_meta) AS dismissed")
+    read = _read_digest_ids()
+    hidden = {r["digest_id"] for r in _job_query(
+        "SELECT digest_id FROM digest_meta WHERE user_dismissed = 1")}
+    shown = [name for name, *_ in dirs if name not in hidden]
+    jobs = list_jobs(limit=30)
+    for j in jobs:
+        j["title"] = j["title"] or _digest_title(j["video_id"]) or j["url"] or j["kind"]
+        j["can_cancel"] = j["phase"] == "running" and _owns_process_group(j["pid"])
+        for private in ("args", "cwd"):
+            del j[private]
+    out = {
+        "library_rev": digest([dirs, marks]),
+        "total": len(shown),
+        "unread": sum(1 for name in shown if name not in read),
+        "jobs": jobs,
+        "polling": poll_is_running(),
+    }
+    return {"rev": digest(out), **out}
+
+
+def create_engine_app(token: str):
+    """The engine's Flask app. Every request must carry the launch token."""
+    import secrets
+    import time as _t
+    from flask import Flask, jsonify, request
+    from werkzeug.exceptions import HTTPException
+
+    app = Flask("yt2md-engine")
+
+    @app.before_request
+    def _authorise():
+        given = request.headers.get("Authorization", "")
+        # The Host check stops a web page from reaching us by DNS rebinding;
+        # the token stops everything else.
+        if (request.host.rsplit(":", 1)[0] != "127.0.0.1" or not
+                secrets.compare_digest(given.encode(), f"Bearer {token}".encode())):
+            return jsonify(error="Not authorised"), 401
+        digest_id = (request.view_args or {}).get("digest_id")
+        if digest_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", digest_id):
+            return jsonify(error="Not a digest ID"), 404
+
+    @app.errorhandler(Exception)
+    def _error(e):
+        if isinstance(e, HTTPException):
+            return jsonify(error=e.description), e.code
+        if isinstance(e, LookupError) and not isinstance(e, (KeyError, IndexError)):
+            return jsonify(error=str(e)), 404
+        if isinstance(e, (ValueError, RuntimeError)):
+            return jsonify(error=str(e)), 400
+        import traceback
+        traceback.print_exception(type(e), e, e.__traceback__)
+        return jsonify(error=f"{type(e).__name__}: {e}"), 500
+
+    def body() -> dict:
+        data = request.get_json(silent=True)
+        return data if isinstance(data, dict) else {}
+
+    def need_llm():
+        llm = _llm_state()
+        if not llm["ready"]:
+            raise ValueError(llm["reason"])
+
+    # ---- library ----
+
+    @app.get("/health")
+    def health():
+        return jsonify(ok=True, pid=os.getpid(), data_dir=str(get_data_dir()))
+
+    @app.get("/status")
+    def status():
+        """Long poll: answers when anything changed from ?rev=, or after ?wait=s."""
+        rev = request.args.get("rev", "")
+        deadline = _t.monotonic() + min(25.0, request.args.get("wait", 0, float))
+        while True:
+            snap = _engine_snapshot()
+            if snap["rev"] != rev or _t.monotonic() >= deadline:
+                return jsonify(snap)
+            _t.sleep(0.5)
+
+    @app.get("/library")
+    def library():
+        q = request.args
+        flag = lambda name: {"1": True, "0": False}.get(q.get(name, ""))
+        return jsonify(digests=list_digests(
+            topic=q.get("topic") or None, q=q.get("q") or None,
+            channel=q.get("channel") or None, unread=q.get("unread") == "1",
+            saved=flag("saved"), dismissed=flag("dismissed"), limit=100_000))
+
+    @app.get("/search")
+    def search():
+        q = request.args.get("q", "").strip()
+        return jsonify(hits=search_library(q, k=40) if q else [])
+
+    @app.get("/topics")
+    def topics():
+        return jsonify(topics=list_topics(limit=200))
+
+    @app.get("/digests/<digest_id>")
+    def digest(digest_id):
+        return jsonify(_engine_digest(digest_id))
+
+    @app.get("/digests/<digest_id>/transcript")
+    def transcript(digest_id):
+        return jsonify(blocks=_engine_transcript(digest_id))
+
+    @app.post("/digests/<digest_id>/flags")
+    def flags(digest_id):
+        if not list_digests(only=digest_id, limit=1):
+            raise LookupError("That digest isn't in the library")
+        actions = {
+            "read": (mark_digest_read, mark_digest_unread),
+            "saved": (save_digest, unsave_digest),
+            "dismissed": (dismiss_digest, undismiss_digest),
+        }
+        for name, value in body().items():
+            if name not in actions:
+                raise ValueError(f"Unknown flag: {name}")
+            actions[name][0 if value else 1](digest_id)
+        return jsonify(ok=True)
+
+    @app.post("/digests/<digest_id>/tags")
+    def tags(digest_id):
+        data = body()
+        if data.get("add"):
+            tag_digest(digest_id, data["add"])
+        if data.get("remove"):
+            untag_digest(digest_id, data["remove"])
+        return jsonify(topics=_read_topics_for_digest(digest_id))
+
+    @app.post("/digests/<digest_id>/delete")
+    def delete(digest_id):
+        if body().get("confirm") is not True:
+            raise ValueError("Deleting a digest needs confirm: true")
+        delete_digest_files(digest_id)
+        return jsonify(ok=True)
+
+    @app.post("/digests/<digest_id>/generate")
+    def generate(digest_id):
+        kind = body().get("kind", "")
+        if kind.startswith("audio_"):
+            return jsonify(generate_audio(digest_id, kind[len("audio_"):]))
+        if kind == "playback":
+            return jsonify(generate_playback(digest_id))
+        makers = {"panel": generate_panel, "takeaway": generate_takeaway,
+                  "slides": generate_slides}
+        if kind not in makers:
+            raise ValueError(f"Can't generate {kind!r}")
+        need_llm()
+        blocked = _budget_message(f"generate {kind}")
+        if blocked:
+            raise ValueError(blocked)
+        return jsonify(makers[kind](digest_id))
+
+    # ---- adding videos, jobs ----
+
+    @app.post("/estimate")
+    def estimate():
+        d = body()
+        return jsonify(estimate_new_digest(
+            url=d.get("url", ""), path=d.get("path", ""), slides=bool(d.get("slides"))))
+
+    @app.post("/digest")
+    def new_digest():
+        d = body()
+        if d.get("confirm") is not True:
+            raise ValueError("Starting a digest needs confirm: true")
+        need_llm()
+        if d.get("path"):
+            result = digest_local_recording(
+                Path(d["path"]), title=d.get("title", ""), slides=bool(d.get("slides")))
+        else:
+            result = digest_video(d.get("url", ""))
+        result.pop("digest", None)
+        return jsonify(result)
+
+    @app.get("/jobs")
+    def jobs():
+        return jsonify(jobs=_engine_snapshot()["jobs"])
+
+    @app.get("/jobs/<int:job_id>")
+    def job(job_id):
+        reconcile_jobs()
+        row = get_job(job_id)
+        if row is None:
+            raise LookupError("No such job")
+        return jsonify(**_with_stage(row), log=_tail_log(Path(row["log_path"] or ""), 200))
+
+    @app.post("/jobs/<int:job_id>/cancel")
+    def job_cancel(job_id):
+        return jsonify(cancel_job(job_id))
+
+    @app.post("/jobs/<int:job_id>/retry")
+    def job_retry(job_id):
+        return jsonify(retry_job(job_id))
+
+    # ---- subscriptions, schedule, backfill ----
+
+    @app.get("/subscriptions")
+    def subscriptions():
+        return jsonify(subscriptions=list_subscriptions(), schedule=_engine_schedule())
+
+    @app.post("/subscriptions")
+    def subscriptions_change():
+        d = body()
+        if d.get("remove"):
+            return jsonify(remove_subscription(d["remove"]))
+        return jsonify(add_subscription(d.get("add", "")))
+
+    @app.post("/schedule")
+    def schedule_change():
+        set_poll_interval(body().get("poll_interval_hours", 0))
+        return jsonify(_engine_schedule())
+
+    @app.post("/schedule/run")
+    def schedule_run():
+        if not read_channels():
+            raise ValueError("Subscribe to a channel first")
+        need_llm()
+        with _schedule_lock():
+            started = _fire_scheduled_job("poll") is not None
+        return jsonify(status="started" if started else "already_running")
+
+    @app.post("/backfill/plan")
+    def backfill_plan():
+        plan = plan_subscription_backfill(body().get("url", ""))
+        return jsonify(**plan, blocked=_budget_message("backfill"), llm=_llm_state())
+
+    @app.post("/backfill/start")
+    def backfill_start():
+        need_llm()
+        d = body()
+        return jsonify(start_backfill(d.get("url", ""), str(d.get("confirm_count", ""))))
+
+    # ---- settings, setup, costs ----
+
+    @app.get("/settings")
+    def settings():
+        return jsonify(_engine_settings())
+
+    @app.post("/settings")
+    def settings_change():
+        update_settings(body())
+        return jsonify(_engine_settings())
+
+    @app.post("/settings/api-key")
+    def api_key():
+        err = save_api_key(str(body().get("key", "")))
+        if err:
+            raise ValueError(err)
+        return jsonify(_engine_settings())
+
+    @app.get("/setup")
+    def setup():
+        return jsonify(_engine_setup())
+
+    @app.post("/setup/claude/<action>")
+    def setup_claude(action):
+        if action == "logout":
+            rc, out = claude_logout()
+            err = out[:200] if rc else None
+        elif action in ("install", "login"):
+            err = {"install": start_install_job, "login": start_login_job}[action]()
+        else:
+            raise LookupError("No such action")
+        if err:
+            raise ValueError(err)
+        return jsonify(_engine_setup())
+
+    @app.get("/activity")
+    def activity():
+        return jsonify(_engine_activity(request.args.get("status", "all")))
+
+    @app.get("/budget")
+    def budget():
+        """Separate from /activity because it may wait on the billing API."""
+        return jsonify(budget_status())
+
+    return app
+
+
+def cmd_engine(args) -> int:
+    """yt2md engine: serve the desktop app.
+
+    Listens on 127.0.0.1 only, on a port the OS picks, with a token that is
+    new each launch. Both go to the caller in one JSON line on stdout; nothing
+    else is ever printed there.
+    """
+    import logging
+    import secrets
+    import threading
+    from werkzeug.serving import make_server
+
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    handshake_out, sys.stdout = sys.stdout, sys.stderr
+    token = secrets.token_urlsafe(32)
+    server = make_server("127.0.0.1", 0, create_engine_app(token), threaded=True)
+    print(json.dumps({
+        "port": server.server_port, "token": token, "pid": os.getpid(),
+        "data_dir": str(get_data_dir()),
+    }), file=handshake_out, flush=True)
+
+    claude_probe_login_state()
+    if not args.no_scheduler:
+        _cleanup_legacy_launchd()
+        start_scheduler()
+    if args.exit_with_parent:
+        def _watch_parent():
+            while sys.stdin.buffer.read(4096):
+                pass
+            server.shutdown()
+        threading.Thread(target=_watch_parent, daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 # ---- subcommand dispatcher ----
 
 def _subcommand_main(argv: List[str]) -> int:
@@ -12559,6 +13517,27 @@ def _subcommand_main(argv: List[str]) -> int:
                            help="Billing window to derive rates from (default: 14)")
     refresh_p.set_defaults(func=cmd_refresh_pricing)
 
+    gen_p = sub.add_parser(
+        "generate",
+        help="Generate one artifact for a video that's already digested",
+    )
+    gen_p.add_argument("id", help="Digest ID")
+    gen_p.add_argument("kind", choices=(
+        "panel", "takeaway", "slides", "playback",
+        "audio_digest", "audio_panel", "audio_takeaway"))
+    gen_p.set_defaults(func=cmd_generate)
+
+    engine_p = sub.add_parser(
+        "engine",
+        help="Local JSON service behind the desktop app. Prints one line with "
+             "its port and token, then serves until stopped",
+    )
+    engine_p.add_argument("--no-scheduler", action="store_true",
+                          help="Don't check subscriptions in the background")
+    engine_p.add_argument("--exit-with-parent", action="store_true",
+                          help="Stop when standard input closes")
+    engine_p.set_defaults(func=cmd_engine)
+
     args = ap.parse_args(argv)
     return args.func(args)
 
@@ -12566,13 +13545,39 @@ def _subcommand_main(argv: List[str]) -> int:
 # ---------- Main ----------
 
 def main():
+    """Entry point. When this process is a tracked job (see spawn_job) it also
+    records how it ended, so the outcome survives whoever started it."""
+    job_id = os.environ.pop("YT2MD_JOB_ID", "")
+    if not job_id:
+        return _main()
+    import traceback
+    rc, error = 0, ""
+    try:
+        _main()
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            rc, error = 1, e.code
+            print(error, file=sys.stderr)
+        else:
+            rc = e.code or 0
+    except BaseException as e:
+        traceback.print_exc()
+        rc, error = 1, f"{type(e).__name__}: {e}"
+    sys.stdout.flush()
+    sys.stderr.flush()
+    finish_job(int(job_id), rc, error)
+    sys.exit(rc)
+
+
+def _main():
+    _prepare_tool_path()
     # Subcommand dispatch — short-circuit the single-video flow when the user
     # invokes yt2md watch / serve / doctor.
     if len(sys.argv) > 1 and sys.argv[1] in (
         "watch", "playlist", "serve", "doctor", "mcp",
         "list", "read", "search", "digest", "local", "topics", "retrofit-topics",
         "transcript", "export",
-        "project-instructions", "refresh-pricing",
+        "project-instructions", "refresh-pricing", "generate", "engine",
     ):
         load_env_files()
         sys.exit(_subcommand_main(sys.argv[1:]))
@@ -12679,7 +13684,7 @@ def main():
     load_env_files()
 
     for tool in ("ffmpeg", "ffprobe"):
-        if not shutil.which(tool):
+        if not find_tool(tool):
             sys.exit(
                 f"{tool} not found on PATH. Install with "
                 "`brew install ffmpeg` (macOS), "

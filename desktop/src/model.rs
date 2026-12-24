@@ -1,0 +1,303 @@
+//! The engine's JSON, read into the few shapes the screens need.
+
+use rune_json::Value;
+
+pub fn st<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+pub fn num(v: &Value, key: &str) -> f64 {
+    v.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+pub fn num_opt(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64)
+}
+
+pub fn flag(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key).and_then(Value::as_array).unwrap_or(&[])
+}
+
+pub fn strings(v: &Value, key: &str) -> Vec<String> {
+    list(v, key).iter().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+pub fn obj<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.map(|(k, v)| (k.to_owned(), v)).into())
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Digest {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub channel: String,
+    pub published: String,
+    pub read: bool,
+    pub saved: bool,
+    pub dismissed: bool,
+    pub local: bool,
+    pub topics: Vec<String>,
+}
+
+impl Digest {
+    pub fn from(v: &Value) -> Digest {
+        Digest {
+            id: st(v, "id").into(),
+            title: st(v, "title").into(),
+            url: st(v, "url").into(),
+            channel: st(v, "channel").into(),
+            published: day(st(v, "published_at")),
+            read: flag(v, "read"),
+            saved: flag(v, "user_saved"),
+            dismissed: flag(v, "user_dismissed"),
+            local: st(v, "id").starts_with("local-"),
+            topics: strings(v, "topics"),
+        }
+    }
+
+    /// "Channel · Dec 24, 2026", or "Local recording · …".
+    pub fn byline(&self) -> String {
+        let from = if self.local {
+            "Local recording"
+        } else if self.channel.is_empty() {
+            "YouTube"
+        } else {
+            &self.channel
+        };
+        if self.published.is_empty() { from.to_owned() } else { format!("{from} · {}", self.published) }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Job {
+    pub id: i64,
+    pub video_id: String,
+    pub kind: String,
+    pub title: String,
+    pub phase: String,
+    pub stage: String,
+    pub error: String,
+    pub started_at: f64,
+    pub ended_at: f64,
+    pub can_cancel: bool,
+}
+
+impl Job {
+    pub fn from(v: &Value) -> Job {
+        Job {
+            id: num(v, "id") as i64,
+            video_id: st(v, "video_id").into(),
+            kind: st(v, "kind").into(),
+            title: st(v, "title").into(),
+            phase: st(v, "phase").into(),
+            stage: st(v, "stage").into(),
+            error: st(v, "error").into(),
+            started_at: num(v, "started_at"),
+            ended_at: num(v, "ended_at"),
+            can_cancel: flag(v, "can_cancel"),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.phase == "running"
+    }
+
+    pub fn failed(&self) -> bool {
+        self.phase == "error"
+    }
+
+    /// What it makes, as a noun: "Digest", "Panel", …
+    pub fn what(&self) -> &'static str {
+        match self.kind.as_str() {
+            "digest" => "Digest",
+            "panel" => "Panel",
+            "takeaway" => "Takeaway",
+            "slides" => "Slides",
+            "playback" => "Playable copy",
+            "backfill" => "Backfill",
+            "poll" => "Subscription check",
+            k if k.starts_with("audio") => "Audio",
+            _ => "Job",
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        if !self.title.is_empty() {
+            &self.title
+        } else if !self.video_id.is_empty() {
+            &self.video_id
+        } else {
+            self.what()
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Hit {
+    pub id: String,
+    pub title: String,
+    pub section: String,
+    pub snippet: String,
+}
+
+impl Hit {
+    pub fn from(v: &Value) -> Hit {
+        Hit { id: st(v, "digest_id").into(), title: st(v, "title").into(), section: st(v, "section").into(), snippet: st(v, "snippet").into() }
+    }
+
+    /// Which tab the hit is on, and the second it starts at for a transcript hit.
+    pub fn target(&self) -> (Tab, Option<f64>) {
+        match self.section.split_once(':') {
+            Some(("transcript", range)) => (Tab::Transcript, range.split('-').next().and_then(|s| s.parse().ok())),
+            _ if self.section.starts_with("panel") => (Tab::Panel, None),
+            _ if self.section.starts_with("takeaway") => (Tab::Takeaway, None),
+            _ => (Tab::Digest, None),
+        }
+    }
+
+    pub fn place(&self) -> String {
+        match self.target() {
+            (Tab::Transcript, Some(t)) => format!("Transcript, {}", clock(t)),
+            (tab, _) => tab.label().to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tab {
+    Digest,
+    Panel,
+    Takeaway,
+    Transcript,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Digest, Tab::Panel, Tab::Takeaway, Tab::Transcript];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Digest => "Digest",
+            Tab::Panel => "Panel",
+            Tab::Takeaway => "Takeaway",
+            Tab::Transcript => "Transcript",
+        }
+    }
+
+    /// Its name in the engine's `documents`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Tab::Digest => "digest",
+            Tab::Panel => "panel",
+            Tab::Takeaway => "takeaway",
+            Tab::Transcript => "transcript",
+        }
+    }
+}
+
+/// `1:04`, `1:02:09`.
+pub fn clock(seconds: f64) -> String {
+    let t = seconds.max(0.0) as u64;
+    let (h, m, s) = (t / 3600, t / 60 % 60, t % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// `$0.62`; `<$0.01` for a cost too small to show.
+pub fn usd(v: f64) -> String {
+    if v > 0.0 && v < 0.01 { "<$0.01".into() } else { format!("${v:.2}") }
+}
+
+/// `2026-12-24…` as `Dec 24, 2026`; anything else unchanged.
+pub fn day(iso: &str) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut parts = iso.get(..10).unwrap_or("").split('-');
+    let (y, m, d) = (parts.next(), parts.next(), parts.next());
+    let month = m.and_then(|m| m.parse::<usize>().ok()).and_then(|m| MONTHS.get(m.wrapping_sub(1)));
+    match (y, month, d.and_then(|d| d.parse::<u32>().ok())) {
+        (Some(y), Some(month), Some(d)) => format!("{month} {d}, {y}"),
+        _ => iso.to_owned(),
+    }
+}
+
+pub fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// "just now", "4 min ago", "in 2 hr" for a Unix time.
+pub fn relative(at: f64) -> String {
+    let delta = now() - at;
+    let secs = delta.abs();
+    let amount = match secs {
+        s if s < 60.0 => return if delta >= 0.0 { "just now".into() } else { "in a moment".into() },
+        s if s < 3600.0 => format!("{} min", (s / 60.0) as u64),
+        s if s < 86400.0 => format!("{} hr", (s / 3600.0) as u64),
+        s => match (s / 86400.0) as u64 {
+            1 => "1 day".into(),
+            n => format!("{n} days"),
+        },
+    };
+    if delta >= 0.0 { format!("{amount} ago") } else { format!("in {amount}") }
+}
+
+/// Bytes a URL path or query value may keep; the rest are percent-encoded.
+pub fn encode(s: &str) -> String {
+    s.bytes().fold(String::with_capacity(s.len()), |mut out, b| {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        out
+    })
+}
+
+/// The local image paths a Markdown document shows: `![alt](path)`.
+pub fn image_paths(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = md;
+    while let Some(start) = rest.find("![") {
+        rest = &rest[start + 2..];
+        let Some(open) = rest.find("](") else { break };
+        let after = &rest[open + 2..];
+        let Some(close) = after.find(')') else { break };
+        let src = after[..close].split(" \"").next().unwrap_or("").trim().trim_matches(['<', '>']);
+        if !src.is_empty() && !src.contains("://") {
+            out.push(src.to_owned());
+        }
+        rest = &after[close..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats() {
+        assert_eq!(clock(64.9), "1:04");
+        assert_eq!(clock(3729.0), "1:02:09");
+        assert_eq!(usd(0.004), "<$0.01");
+        assert_eq!(usd(0.0), "$0.00");
+        assert_eq!(day("2026-12-04T10:00:00Z"), "Dec 4, 2026");
+        assert_eq!(day("20261204"), "20261204");
+        assert_eq!(encode("a b/é"), "a%20b%2F%C3%A9");
+    }
+
+    #[test]
+    fn finds_images() {
+        let md = "x ![a](digest_images/1.jpg) and ![b](<two.png>) ![c](https://e.com/x.png) [d](e.jpg)";
+        assert_eq!(image_paths(md), ["digest_images/1.jpg", "two.png"]);
+    }
+
+    #[test]
+    fn search_hits_point_at_a_place() {
+        let hit = Hit { section: "transcript:747-843".into(), ..Hit::default() };
+        assert_eq!(hit.target(), (Tab::Transcript, Some(747.0)));
+        assert_eq!(hit.place(), "Transcript, 12:27");
+    }
+}

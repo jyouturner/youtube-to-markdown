@@ -1,0 +1,1076 @@
+//! What the app knows and does. Every fact about digests, jobs and costs comes from the
+//! engine; this only holds the last answer and which screen is open.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rune::{Player, PlayerState};
+use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker};
+use rune_json::Value;
+use rune_kit::shell::PaneState;
+
+use crate::engine::{Call, Engine};
+use crate::model::*;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Route {
+    Library,
+    Reader,
+    Jobs,
+    Subscriptions,
+    Backfill,
+    Activity,
+    Settings,
+    Setup,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Filter {
+    All,
+    Unread,
+    Saved,
+    Hidden,
+    Topic(String),
+}
+
+pub enum Link {
+    Starting,
+    Ready(Engine),
+    Down(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    Good,
+    Bad,
+}
+
+pub struct Notice {
+    pub id: u64,
+    pub text: String,
+    pub tone: Tone,
+    pub open: Option<String>,
+}
+
+pub struct Block {
+    pub start: f64,
+    pub text: String,
+}
+
+pub struct Reader {
+    pub id: String,
+    pub digest: Digest,
+    pub tab: Tab,
+    pub documents: HashMap<&'static str, String>,
+    /// The digest's own folder, which its pictures are named from.
+    pub base: PathBuf,
+    pub images: HashMap<String, Image>,
+    pub media: Option<PathBuf>,
+    /// False for a sound-only recording.
+    pub has_picture: bool,
+    /// The file is one the engine already converted for this player.
+    pub converted: bool,
+    pub slides: Option<PathBuf>,
+    pub audio: Vec<(String, PathBuf)>,
+    pub audio_ready: HashMap<String, bool>,
+    pub estimates: HashMap<String, f64>,
+    pub has_transcript: bool,
+    pub transcript: Option<Vec<Block>>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub player: Option<Player>,
+    /// A place to jump to once the transcript or video is ready.
+    pub pending_seek: Option<f64>,
+    pub tag: TextEdit,
+    pub last_time: f64,
+    pub last_frame: Option<f64>,
+}
+
+/// One link or file in the Add dialog.
+pub struct Pick {
+    pub url: String,
+    pub path: String,
+    pub plan: Option<Result<Value, String>>,
+    pub started: Option<Result<String, String>>,
+}
+
+#[derive(Default)]
+pub struct Add {
+    pub open: bool,
+    pub link: TextEdit,
+    pub slides: bool,
+    pub picks: Vec<Pick>,
+    pub busy: bool,
+    pub run: u64,
+}
+
+#[derive(Default)]
+pub struct Backfill {
+    pub url: String,
+    pub plan: Option<Value>,
+    pub error: Option<String>,
+    pub count: TextEdit,
+    pub starting: bool,
+}
+
+#[derive(Default)]
+pub struct Edits {
+    pub api_key: TextEdit,
+    pub voice: TextEdit,
+    pub rate: TextEdit,
+    pub eleven_voice: TextEdit,
+    pub eleven_model: TextEdit,
+    pub digest_model: TextEdit,
+    pub panel_model: TextEdit,
+}
+
+pub struct App {
+    pub handle: Option<AppHandle<App>>,
+    pub waker: Option<Waker>,
+    pub cache: Option<ImageCache>,
+    pub link: Link,
+    pub sidebar: PaneState,
+    pub route: Route,
+
+    pub filter: Filter,
+    pub search: TextEdit,
+    pub searched: String,
+    /// What the box held when it last changed, and when: a search starts once typing pauses.
+    typed: (String, Option<Instant>),
+    /// The search `hits` answers.
+    pub answered: String,
+    pub hits: Vec<Hit>,
+    pub digests: Vec<Digest>,
+    pub loaded: bool,
+    pub topics: Vec<(String, i64)>,
+    pub total: i64,
+    pub unread: i64,
+    pub library_rev: String,
+
+    pub jobs: Vec<Job>,
+    pub jobs_seen: bool,
+    pub polling: bool,
+    pub job_log: Option<(i64, String)>,
+
+    pub reader: Option<Reader>,
+    pub add: Add,
+    pub deleting: bool,
+
+    pub subs: Value,
+    pub channel: TextEdit,
+    pub adding_channel: bool,
+    pub backfill: Backfill,
+
+    pub activity: Value,
+    pub runs_filter: usize,
+    pub bar: Option<usize>,
+    pub budget: Value,
+    pub settings: Value,
+    pub setup: Value,
+    pub edits: Edits,
+    pub saving_key: bool,
+    pub select: Option<&'static str>,
+    pub login_item: Option<bool>,
+
+    pub notice: Option<Notice>,
+    pub notices: u64,
+    pub drop_hover: bool,
+    pub tray_key: String,
+}
+
+impl App {
+    pub fn new() -> App {
+        App {
+            handle: None,
+            waker: None,
+            cache: None,
+            link: Link::Starting,
+            sidebar: PaneState::new(248.0).range(200.0, 360.0),
+            route: Route::Library,
+            filter: Filter::All,
+            search: TextEdit::new(""),
+            searched: String::new(),
+            typed: (String::new(), None),
+            answered: String::new(),
+            hits: Vec::new(),
+            digests: Vec::new(),
+            loaded: false,
+            topics: Vec::new(),
+            total: 0,
+            unread: 0,
+            library_rev: String::new(),
+            jobs: Vec::new(),
+            jobs_seen: false,
+            polling: false,
+            job_log: None,
+            reader: None,
+            add: Add::default(),
+            deleting: false,
+            subs: Value::Null,
+            channel: TextEdit::new(""),
+            adding_channel: false,
+            backfill: Backfill::default(),
+            activity: Value::Null,
+            runs_filter: 0,
+            bar: None,
+            budget: Value::Null,
+            settings: Value::Null,
+            setup: Value::Null,
+            edits: Edits::default(),
+            saving_key: false,
+            select: None,
+            login_item: None,
+            notice: None,
+            notices: 0,
+            drop_hover: false,
+            tray_key: String::new(),
+        }
+    }
+
+    // ---- talking to the engine ----
+
+    /// Sends one request off the main thread and hands the answer to `then` on it. With no
+    /// window (snapshots, tests) it runs in place, so a scene is complete when it returns.
+    pub fn call(&mut self, call: Call, then: impl FnOnce(&mut App, Result<Value, String>) + Send + 'static) {
+        let Link::Ready(engine) = &self.link else {
+            return then(self, Err("The yt2md engine isn't running.".into()));
+        };
+        let engine = engine.clone();
+        match self.handle.clone() {
+            Some(handle) => {
+                let work = move || {
+                    let answer = engine.call(call);
+                    handle.update(move |s, _| then(s, answer));
+                };
+                if rune::task::spawn("engine call", work).is_err() {
+                    self.fail("This Mac is out of threads. Quit some apps and try again.");
+                }
+            }
+            None => {
+                let answer = engine.call(call);
+                then(self, answer);
+            }
+        }
+    }
+
+    pub fn get(&mut self, path: impl Into<String>, then: impl FnOnce(&mut App, Result<Value, String>) + Send + 'static) {
+        self.call(Call::Get(path.into()), then);
+    }
+
+    pub fn post(&mut self, path: impl Into<String>, body: Value, then: impl FnOnce(&mut App, Result<Value, String>) + Send + 'static) {
+        self.call(Call::Post(path.into(), body), then);
+    }
+
+    /// For answers that only fill a page: keep the page and say what went wrong.
+    fn fill(&mut self, path: &str, slot: fn(&mut App) -> &mut Value) {
+        self.get(path, move |s, r| match r {
+            Ok(v) => *slot(s) = v,
+            Err(e) => s.fail(e),
+        });
+    }
+
+    pub fn connected(&mut self, engine: Result<Engine, String>) {
+        match engine {
+            Ok(engine) => {
+                self.link = Link::Ready(engine);
+                self.refresh_library();
+                self.fill("/subscriptions", |s| &mut s.subs);
+                self.get("/setup", |s, r| {
+                    if let Ok(v) = r {
+                        let ready = v.get("llm").is_some_and(|l| flag(l, "ready"));
+                        s.setup = v;
+                        if !ready && s.route == Route::Library {
+                            s.route = Route::Setup;
+                        }
+                    }
+                });
+                self.fill("/settings", |s| &mut s.settings);
+                self.fill_edits_later();
+            }
+            Err(e) => self.link = Link::Down(e),
+        }
+    }
+
+    fn fill_edits_later(&mut self) {
+        self.get("/settings", |s, r| {
+            if let Ok(v) = r {
+                s.settings = v;
+                s.fill_edits();
+            }
+        });
+    }
+
+    fn fill_edits(&mut self) {
+        let Some(v) = self.settings.get("values") else { return };
+        let of = |key: &str| {
+            TextEdit::new(v.get(key).map_or(String::new(), |x| x.as_str().map_or_else(|| x.to_string(), str::to_owned)))
+        };
+        self.edits = Edits {
+            api_key: TextEdit::new(""),
+            voice: of("tts_voice"),
+            rate: of("tts_rate"),
+            eleven_voice: of("elevenlabs_voice_id"),
+            eleven_model: of("elevenlabs_model"),
+            digest_model: of("digest_model"),
+            panel_model: of("panel_model"),
+        };
+    }
+
+    // ---- live status ----
+
+    pub fn apply_status(&mut self, v: &Value) {
+        self.total = num(v, "total") as i64;
+        self.unread = num(v, "unread") as i64;
+        let polling = flag(v, "polling");
+        if polling != self.polling {
+            self.polling = polling;
+            self.fill("/subscriptions", |s| &mut s.subs);
+        }
+        let rev = st(v, "library_rev").to_owned();
+        if rev != self.library_rev {
+            self.library_rev = rev;
+            self.refresh_library();
+        }
+        let jobs: Vec<Job> = list(v, "jobs").iter().map(Job::from).collect();
+        let ended: Vec<Job> = if self.jobs_seen {
+            let was_running = |id| self.jobs.iter().any(|j| j.id == id && j.running());
+            jobs.iter().filter(|j| !j.running() && was_running(j.id)).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        self.jobs = jobs;
+        self.jobs_seen = true;
+        for job in ended {
+            self.job_ended(&job);
+        }
+        if self.route == Route::Activity {
+            self.load_activity();
+        }
+    }
+
+    fn job_ended(&mut self, job: &Job) {
+        if self.reader.as_ref().is_some_and(|r| r.id == job.video_id) {
+            self.reload_reader();
+        }
+        if job.error == "Cancelled" {
+            return;
+        }
+        let failed = job.failed();
+        let title = if failed { format!("{} failed", job.what()) } else { format!("{} {}", job.what(), if job.kind == "backfill" { "finished" } else { "ready" }) };
+        let open = (!failed && !job.video_id.is_empty()).then(|| job.video_id.clone());
+        // A system notification only when the app isn't in front; otherwise a note inside it.
+        if self.handle.is_some() && !rune_notify::app_focused() && rune_notify::available() {
+            let mut note = rune_notify::Notification::new(format!("job-{}", job.id), title.clone()).body(job.name());
+            if let Some(id) = &open {
+                note = note.info("digest", id.clone());
+            }
+            let _ = rune_notify::post(&note);
+        }
+        let tone = if failed { Tone::Bad } else { Tone::Good };
+        self.tell(format!("{title}: {}", job.name()), tone, open);
+    }
+
+    pub fn running_for(&self, id: &str, kind: &str) -> bool {
+        self.jobs.iter().any(|j| j.running() && j.video_id == id && j.kind == kind)
+    }
+
+    // ---- messages ----
+
+    pub fn tell(&mut self, text: impl Into<String>, tone: Tone, open: Option<String>) {
+        self.notices += 1;
+        let id = self.notices;
+        self.notice = Some(Notice { id, text: text.into(), tone, open });
+        let Some(handle) = self.handle.clone() else { return };
+        let stay = if tone == Tone::Bad { 12 } else { 6 };
+        let _ = rune::task::spawn("notice timer", move || {
+            std::thread::sleep(Duration::from_secs(stay));
+            handle.update_if(move |s, _| {
+                let mine = s.notice.as_ref().is_some_and(|n| n.id == id);
+                if mine {
+                    s.notice = None;
+                }
+                mine
+            });
+        });
+    }
+
+    pub fn fail(&mut self, text: impl Into<String>) {
+        self.tell(text, Tone::Bad, None);
+    }
+
+    // ---- library ----
+
+    pub fn refresh_library(&mut self) {
+        // Fetched whole and filtered here, so changing a filter is immediate.
+        self.get("/library", |s, r| match r {
+            Ok(v) => {
+                s.digests = list(&v, "digests").iter().map(Digest::from).collect();
+                s.loaded = true;
+                if let Some(r) = &mut s.reader {
+                    if let Some(d) = s.digests.iter().find(|d| d.id == r.id) {
+                        r.digest = d.clone();
+                    }
+                }
+            }
+            Err(e) => {
+                s.loaded = true;
+                s.fail(e);
+            }
+        });
+        self.get("/topics", |s, r| {
+            if let Ok(v) = r {
+                s.topics = list(&v, "topics").iter().map(|t| (st(t, "topic").into(), num(t, "n_digests") as i64)).collect();
+            }
+        });
+    }
+
+    pub fn visible(&self) -> Vec<&Digest> {
+        self.digests
+            .iter()
+            .filter(|d| match &self.filter {
+                Filter::All => !d.dismissed,
+                Filter::Unread => !d.read && !d.dismissed,
+                Filter::Saved => d.saved,
+                Filter::Hidden => d.dismissed,
+                Filter::Topic(t) => !d.dismissed && d.topics.contains(t),
+            })
+            .collect()
+    }
+
+    pub fn show_filter(&mut self, filter: Filter) {
+        self.filter = filter;
+        self.clear_search();
+        self.leave_reader();
+        self.route = Route::Library;
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search = TextEdit::new("");
+        self.searched.clear();
+        self.hits.clear();
+    }
+
+    /// Searches as you type, a moment after the last key.
+    fn search_typed(&mut self, tx: &mut Tx) {
+        const PAUSE: Duration = Duration::from_millis(250);
+        let q = self.search.text.trim();
+        if q == self.searched {
+            return;
+        }
+        if q != self.typed.0 {
+            self.typed = (q.to_owned(), Some(Instant::now()));
+        }
+        match self.typed.1 {
+            Some(at) if at.elapsed() < PAUSE => tx.wake_after(PAUSE - at.elapsed()),
+            _ => self.run_search(),
+        }
+    }
+
+    pub fn run_search(&mut self) {
+        let q = self.search.text.trim().to_owned();
+        if q == self.searched {
+            return;
+        }
+        self.searched = q.clone();
+        if q.is_empty() {
+            self.hits.clear();
+            return;
+        }
+        self.get(format!("/search?q={}", encode(&q)), move |s, r| {
+            if s.searched != q {
+                return; // typed on since
+            }
+            match r {
+                Ok(v) => {
+                    s.hits = list(&v, "hits").iter().map(Hit::from).collect();
+                    s.answered = q;
+                }
+                Err(e) => s.fail(e),
+            }
+        });
+    }
+
+    pub fn set_flag(&mut self, id: &str, name: &'static str, on: bool) {
+        self.mark(id, name, on);
+        let id = id.to_owned();
+        self.post(format!("/digests/{id}/flags"), obj([(name, Value::from(on))]), move |s, r| {
+            if let Err(e) = r {
+                s.mark(&id, name, !on);
+                s.fail(e);
+            }
+        });
+    }
+
+    fn mark(&mut self, id: &str, name: &str, on: bool) {
+        let rows = self.digests.iter_mut().filter(|d| d.id == id);
+        let open = self.reader.iter_mut().filter(|r| r.id == id).map(|r| &mut r.digest);
+        for d in rows.chain(open) {
+            match name {
+                "read" => d.read = on,
+                "saved" => d.saved = on,
+                _ => d.dismissed = on,
+            }
+        }
+    }
+
+    // ---- reader ----
+
+    pub fn open_digest(&mut self, id: &str, tab: Tab, seek: Option<f64>) {
+        self.leave_reader();
+        let digest = self.digests.iter().find(|d| d.id == id).cloned().unwrap_or_default();
+        self.reader = Some(Reader {
+            id: id.to_owned(),
+            digest,
+            tab,
+            documents: HashMap::new(),
+            base: PathBuf::new(),
+            images: HashMap::new(),
+            media: None,
+            has_picture: true,
+            converted: false,
+            slides: None,
+            audio: Vec::new(),
+            audio_ready: HashMap::new(),
+            estimates: HashMap::new(),
+            has_transcript: false,
+            transcript: None,
+            error: None,
+            loading: true,
+            player: None,
+            pending_seek: seek,
+            tag: TextEdit::new(""),
+            last_time: -1.0,
+            last_frame: None,
+        });
+        self.route = Route::Reader;
+        self.reload_reader();
+        if tab == Tab::Transcript {
+            self.load_transcript();
+        }
+    }
+
+    pub fn leave_reader(&mut self) {
+        // Dropping the player stops its sound.
+        self.reader = None;
+        self.deleting = false;
+    }
+
+    pub fn reload_reader(&mut self) {
+        let Some(id) = self.reader.as_ref().map(|r| r.id.clone()) else { return };
+        self.get(format!("/digests/{id}"), move |s, r| {
+            let Some(reader) = s.reader.as_mut().filter(|x| x.id == id) else { return };
+            let first = std::mem::replace(&mut reader.loading, false);
+            let v = match r {
+                Ok(v) => v,
+                Err(e) => {
+                    reader.error = Some(e);
+                    return;
+                }
+            };
+            reader.error = None;
+            reader.digest = Digest::from(&v);
+            let docs = v.get("documents");
+            reader.documents = [Tab::Digest, Tab::Panel, Tab::Takeaway]
+                .into_iter()
+                .filter_map(|t| docs.map(|d| st(d, t.key())).filter(|x| !x.is_empty()).map(|x| (t.key(), x.to_owned())))
+                .collect();
+            let file = |key: &str| Some(st(&v, key)).filter(|p| !p.is_empty()).map(PathBuf::from);
+            let media = file("media_path");
+            // A playable copy has just replaced a file that wouldn't play.
+            let replaced = media != reader.media && reader.player.take().is_some();
+            reader.media = media;
+            reader.has_picture = flag(&v, "media_has_picture");
+            reader.converted = flag(&v, "media_is_copy");
+            reader.slides = file("slides_path");
+            reader.audio = v.get("audio_paths").and_then(Value::as_object).map_or(Vec::new(), |o| {
+                o.iter().filter_map(|(k, p)| Some((k.to_string(), PathBuf::from(p.as_str()?)))).collect()
+            });
+            reader.estimates = v.get("estimates").and_then(Value::as_object).map_or(HashMap::new(), |o| {
+                o.iter().filter_map(|(k, p)| Some((k.to_string(), p.as_f64()?))).collect()
+            });
+            reader.has_transcript = flag(&v, "has_transcript");
+            let unread = !reader.digest.read;
+            let local = reader.digest.local;
+            reader.base = PathBuf::from(st(&v, "base_dir"));
+            s.load_images();
+            if replaced {
+                s.open_player();
+            }
+            if first {
+                if local || s.reader.as_ref().is_some_and(|r| r.pending_seek.is_some() && r.media.is_some()) {
+                    s.open_player();
+                }
+                if unread && s.handle.is_some() {
+                    s.set_flag(&id, "read", true);
+                }
+            }
+        });
+    }
+
+    /// Decodes the pictures the open documents show. Only files inside the digest's own
+    /// folder: the text comes from a language model and may name anything.
+    pub fn load_images(&mut self) {
+        let (Some(cache), Some(reader)) = (&self.cache, &mut self.reader) else { return };
+        let Ok(root) = reader.base.canonicalize() else { return };
+        for src in reader.documents.values().flat_map(|d| image_paths(d)).collect::<Vec<_>>() {
+            if reader.images.contains_key(&src) {
+                continue;
+            }
+            let bytes = root.join(&src).canonicalize().ok().filter(|p| p.starts_with(&root)).and_then(|p| std::fs::read(p).ok());
+            if let Some(bytes) = bytes {
+                reader.images.insert(src, cache.load(Arc::<[u8]>::from(bytes)));
+            }
+        }
+    }
+
+    pub fn load_transcript(&mut self) {
+        let Some(id) = self.reader.as_ref().filter(|r| r.transcript.is_none()).map(|r| r.id.clone()) else { return };
+        self.get(format!("/digests/{id}/transcript"), move |s, r| {
+            let Some(reader) = s.reader.as_mut().filter(|x| x.id == id) else { return };
+            match r {
+                Ok(v) => {
+                    reader.transcript =
+                        Some(list(&v, "blocks").iter().map(|b| Block { start: num(b, "start"), text: st(b, "text").into() }).collect());
+                }
+                Err(e) => {
+                    reader.transcript = Some(Vec::new());
+                    s.fail(e);
+                }
+            }
+        });
+    }
+
+    pub fn show_tab(&mut self, tab: Tab) {
+        if let Some(r) = &mut self.reader {
+            r.tab = tab;
+        }
+        if tab == Tab::Transcript {
+            self.load_transcript();
+        }
+    }
+
+    pub fn open_player(&mut self) {
+        let waker = self.waker.clone();
+        let Some(r) = &mut self.reader else { return };
+        let Some(media) = r.media.as_ref().filter(|_| r.player.is_none()) else { return };
+        let source: rune::MediaSource = media.clone().into();
+        let player = if r.has_picture { Player::new(source) } else { Player::audio(source) };
+        if let Some(waker) = waker {
+            player.set_waker(waker);
+        }
+        r.player = Some(player);
+    }
+
+    /// Goes to a moment: in the player when the file is on this Mac, else on YouTube.
+    pub fn seek(&mut self, at: f64, tx: &mut Tx) {
+        self.open_player();
+        let Some(r) = &mut self.reader else { return };
+        if let Some(player) = &r.player {
+            if matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)) {
+                r.pending_seek = Some(at);
+            } else {
+                player.seek(at);
+                player.play();
+            }
+            tx.wake_after(Duration::from_millis(16));
+        } else if !r.digest.local {
+            let url = format!("https://www.youtube.com/watch?v={}&t={}s", encode(&r.id), at as u64);
+            let _ = tx.open_url(&url);
+        } else {
+            self.fail("The recording's file is no longer in the library.");
+        }
+    }
+
+    pub fn follow(&mut self, url: &str, tx: &mut Tx) {
+        if let Some(at) = url.strip_prefix("yt2md:seek/").and_then(|t| t.parse().ok()) {
+            self.seek(at, tx);
+        } else if url.starts_with("https://") || url.starts_with("http://") {
+            let _ = tx.open_url(url);
+        }
+    }
+
+    pub fn toggle_play(&mut self, tx: &mut Tx) {
+        let Some(p) = self.reader.as_ref().and_then(|r| r.player.as_ref()) else { return };
+        if p.is_playing() {
+            p.pause();
+        } else {
+            p.play();
+        }
+        tx.wake_after(Duration::from_millis(16));
+    }
+
+    /// Runs on each wake: moves the video's clock on, and performs a waiting jump.
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        self.search_typed(tx);
+        let Some(r) = &mut self.reader else { return false };
+        let Some(player) = &r.player else { return false };
+        if !matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)) {
+            if let Some(at) = r.pending_seek.take() {
+                player.seek(at);
+                player.play();
+            }
+        }
+        if player.is_playing() || player.is_seeking() {
+            tx.wake_after(Duration::from_millis(33));
+        }
+        let (time, frame) = (player.time(), player.presented_time());
+        let changed = (time - r.last_time).abs() > 1e-3 || frame != r.last_frame;
+        r.last_time = time;
+        r.last_frame = frame;
+        changed
+    }
+
+    pub fn generate(&mut self, kind: &str) {
+        let Some(id) = self.reader.as_ref().map(|r| r.id.clone()) else { return };
+        self.post(format!("/digests/{id}/generate"), obj([("kind", Value::from(kind))]), |s, r| s.asked(r));
+    }
+
+    pub fn change_tags(&mut self, add: Option<String>, remove: Option<String>) {
+        let Some(id) = self.reader.as_ref().map(|r| r.id.clone()) else { return };
+        let one = |t: Option<String>| Value::from(t.into_iter().collect::<Vec<_>>());
+        self.post(format!("/digests/{id}/tags"), obj([("add", one(add)), ("remove", one(remove))]), move |s, r| {
+            match r {
+                Ok(_) => {
+                    if let Some(r) = s.reader.as_mut().filter(|r| r.id == id) {
+                        r.tag = TextEdit::new("");
+                    }
+                    s.refresh_library();
+                    s.reload_reader();
+                }
+                Err(e) => s.fail(e),
+            }
+        });
+    }
+
+    pub fn delete_open(&mut self) {
+        let Some((id, title)) = self.reader.as_ref().map(|r| (r.id.clone(), r.digest.title.clone())) else { return };
+        self.leave_reader();
+        self.route = Route::Library;
+        self.post(format!("/digests/{id}/delete"), obj([("confirm", Value::from(true))]), move |s, r| {
+            match r {
+                Ok(_) => s.tell(format!("Deleted “{title}”"), Tone::Good, None),
+                Err(e) => s.fail(e),
+            }
+            s.refresh_library();
+        });
+    }
+
+    // ---- adding ----
+
+    pub fn open_add(&mut self, picks: Vec<Pick>) {
+        if !self.add.open {
+            self.add = Add { open: true, run: self.add.run + 1, ..Add::default() };
+        }
+        self.add.link.focused = picks.is_empty();
+        self.add.picks.extend(picks);
+        self.price_picks();
+    }
+
+    pub fn add_files(&mut self, files: &[PathBuf]) {
+        let picks = files.iter().map(|p| Pick { url: String::new(), path: p.to_string_lossy().into_owned(), plan: None, started: None });
+        let picks = picks.collect();
+        self.open_add(picks);
+    }
+
+    /// Prices every pick that has no price yet. Nothing starts or is copied here.
+    pub fn price_picks(&mut self) {
+        let run = self.add.run;
+        for i in 0..self.add.picks.len() {
+            let p = &self.add.picks[i];
+            if p.plan.is_some() {
+                continue;
+            }
+            let slides = self.add.slides && !p.path.is_empty();
+            let body = obj([("url", Value::from(p.url.as_str())), ("path", Value::from(p.path.as_str())), ("slides", Value::from(slides))]);
+            let same = (p.url.clone(), p.path.clone());
+            self.post("/estimate", body, move |s, r| {
+                if s.add.run != run {
+                    return;
+                }
+                for p in s.add.picks.iter_mut().filter(|p| (p.url.as_str(), p.path.as_str()) == (same.0.as_str(), same.1.as_str())) {
+                    p.plan = Some(r.clone());
+                }
+            });
+        }
+    }
+
+    pub fn add_link(&mut self) {
+        let url = self.add.link.text.trim().to_owned();
+        if url.is_empty() || self.add.picks.iter().any(|p| p.url == url) {
+            return;
+        }
+        self.add.link = TextEdit::new("");
+        self.add.picks.push(Pick { url, path: String::new(), plan: None, started: None });
+        self.price_picks();
+    }
+
+    pub fn start_picks(&mut self) {
+        let run = self.add.run;
+        let ready: Vec<usize> = (0..self.add.picks.len()).filter(|&i| self.add.picks[i].can_start()).collect();
+        self.add.busy = !ready.is_empty();
+        let mut left = ready.len();
+        for i in ready {
+            left -= 1;
+            let p = &self.add.picks[i];
+            let slides = self.add.slides && !p.path.is_empty();
+            let body = obj([
+                ("url", Value::from(p.url.as_str())),
+                ("path", Value::from(p.path.as_str())),
+                ("slides", Value::from(slides)),
+                ("confirm", Value::from(true)),
+            ]);
+            let last = left == 0;
+            self.post("/digest", body, move |s, r| {
+                if s.add.run != run {
+                    return;
+                }
+                let outcome = r.and_then(|v| match st(&v, "status") {
+                    "blocked" => Err(st(&v, "reason").to_owned()),
+                    other => Ok(other.to_owned()),
+                });
+                if let Some(p) = s.add.picks.get_mut(i) {
+                    p.started = Some(outcome);
+                }
+                if last {
+                    s.add.busy = false;
+                    let failed = s.add.picks.iter().any(|p| matches!(p.started, Some(Err(_))));
+                    if !failed {
+                        s.add.open = false;
+                        s.route = Route::Jobs;
+                        s.leave_reader();
+                    }
+                }
+            });
+        }
+    }
+
+    // ---- jobs ----
+
+    pub fn job_action(&mut self, id: i64, action: &'static str) {
+        self.post(format!("/jobs/{id}/{action}"), obj([]), |s, r| s.asked(r));
+    }
+
+    /// The engine's answer to "start this": it may have said no without that being an error.
+    fn asked(&mut self, r: Result<Value, String>) {
+        match r {
+            Ok(v) if st(&v, "status") == "blocked" => self.fail(st(&v, "reason")),
+            Ok(v) if st(&v, "status") == "exists" => self.tell("This is already in your library.", Tone::Good, None),
+            Ok(_) => {}
+            Err(e) => self.fail(e),
+        }
+    }
+
+    pub fn show_log(&mut self, id: i64) {
+        if self.job_log.as_ref().is_some_and(|(open, _)| *open == id) {
+            self.job_log = None;
+            return;
+        }
+        self.get(format!("/jobs/{id}"), move |s, r| match r {
+            Ok(v) => s.job_log = Some((id, st(&v, "log").to_owned())),
+            Err(e) => s.fail(e),
+        });
+    }
+
+    // ---- the other pages ----
+
+    pub fn go(&mut self, route: Route) {
+        self.leave_reader();
+        self.select = None;
+        self.route = route;
+        match route {
+            Route::Subscriptions => self.fill("/subscriptions", |s| &mut s.subs),
+            Route::Activity => {
+                self.load_activity();
+                self.fill("/budget", |s| &mut s.budget);
+            }
+            Route::Settings => {
+                self.fill_edits_later();
+                self.login_item = Some(rune::login_item_status()).filter(|x| x.is_supported()).map(|x| x.is_enabled());
+            }
+            Route::Setup => self.fill("/setup", |s| &mut s.setup),
+            _ => {}
+        }
+    }
+
+    pub fn load_activity(&mut self) {
+        let status = ["all", "success", "failed"][self.runs_filter];
+        self.fill(&format!("/activity?status={status}"), |s| &mut s.activity);
+    }
+
+    pub fn add_channel(&mut self) {
+        let url = self.channel.text.trim().to_owned();
+        if url.is_empty() || self.adding_channel {
+            return;
+        }
+        self.adding_channel = true;
+        self.post("/subscriptions", obj([("add", Value::from(url))]), |s, r| {
+            s.adding_channel = false;
+            match r {
+                Ok(_) => {
+                    s.channel = TextEdit::new("");
+                    s.fill("/subscriptions", |s| &mut s.subs);
+                }
+                Err(e) => s.fail(e),
+            }
+        });
+    }
+
+    pub fn remove_channel(&mut self, url: &str) {
+        self.post("/subscriptions", obj([("remove", Value::from(url))]), |s, r| {
+            if let Err(e) = r {
+                s.fail(e);
+            }
+            s.fill("/subscriptions", |s| &mut s.subs);
+        });
+    }
+
+    pub fn set_interval(&mut self, hours: i64) {
+        self.post("/schedule", obj([("poll_interval_hours", Value::from(hours))]), |s, r| {
+            if let Err(e) = r {
+                s.fail(e);
+            }
+            s.fill("/subscriptions", |s| &mut s.subs);
+        });
+    }
+
+    pub fn check_now(&mut self) {
+        self.post("/schedule/run", obj([]), |s, r| match r {
+            Ok(v) if st(&v, "status") == "already_running" => s.tell("A check is already running", Tone::Good, None),
+            Ok(_) => s.tell("Checking your subscriptions", Tone::Good, None),
+            Err(e) => s.fail(e),
+        });
+    }
+
+    pub fn plan_backfill(&mut self, url: &str) {
+        self.route = Route::Backfill;
+        self.backfill = Backfill { url: url.to_owned(), ..Backfill::default() };
+        let url = url.to_owned();
+        self.post("/backfill/plan", obj([("url", Value::from(url.as_str()))]), move |s, r| {
+            if s.backfill.url != url {
+                return;
+            }
+            match r {
+                Ok(v) => s.backfill.plan = Some(v),
+                Err(e) => s.backfill.error = Some(e),
+            }
+        });
+    }
+
+    /// How many videos the plan would digest.
+    pub fn backfill_size(&self) -> usize {
+        self.backfill.plan.as_ref().map_or(0, |p| list(p, "todo_ids").len())
+    }
+
+    /// The typed number must be the plan's own. The engine plans again and checks it too.
+    pub fn backfill_confirmed(&self) -> bool {
+        let n = self.backfill_size();
+        n > 0 && self.backfill.count.text.trim() == n.to_string()
+    }
+
+    pub fn start_backfill(&mut self) {
+        if !self.backfill_confirmed() || self.backfill.starting {
+            return;
+        }
+        self.backfill.starting = true;
+        let body = obj([
+            ("url", Value::from(self.backfill.url.as_str())),
+            ("confirm_count", Value::from(self.backfill.count.text.trim())),
+        ]);
+        self.post("/backfill/start", body, |s, r| {
+            s.backfill.starting = false;
+            match r {
+                Ok(_) => s.go(Route::Jobs),
+                Err(e) => s.backfill.error = Some(e),
+            }
+        });
+    }
+
+    pub fn save_setting(&mut self, key: &str, value: Value) {
+        self.post("/settings", obj([(key, value)]), |s, r| {
+            match r {
+                Ok(v) => s.settings = v,
+                Err(e) => s.fail(e),
+            }
+            s.fill_edits();
+        });
+    }
+
+    pub fn save_key(&mut self) {
+        let key = self.edits.api_key.text.trim().to_owned();
+        if key.is_empty() || self.saving_key {
+            return;
+        }
+        self.saving_key = true;
+        self.post("/settings/api-key", obj([("key", Value::from(key))]), |s, r| {
+            s.saving_key = false;
+            match r {
+                Ok(v) => {
+                    s.settings = v;
+                    s.edits.api_key = TextEdit::new("");
+                    s.tell("API key saved", Tone::Good, None);
+                    s.fill("/setup", |s| &mut s.setup);
+                }
+                Err(e) => s.fail(e),
+            }
+        });
+    }
+
+    pub fn claude(&mut self, action: &'static str) {
+        self.post(format!("/setup/claude/{action}"), obj([]), |s, r| match r {
+            Ok(v) => {
+                s.setup = v;
+                s.watch_setup();
+            }
+            Err(e) => s.fail(e),
+        });
+    }
+
+    /// While Claude Code installs or signs in, look again every two seconds.
+    pub fn watch_setup(&mut self) {
+        let busy = self.setup.get("claude").is_some_and(|c| flag(c, "install_running") || flag(c, "login_running"));
+        let (true, Some(handle)) = (busy && self.route == Route::Setup, self.handle.clone()) else { return };
+        let _ = rune::task::spawn("setup watch", move || {
+            std::thread::sleep(Duration::from_secs(2));
+            handle.update(|s, _| {
+                s.get("/setup", |s, r| {
+                    if let Ok(v) = r {
+                        s.setup = v;
+                        s.watch_setup();
+                    }
+                });
+            });
+        });
+    }
+
+    pub fn set_login_item(&mut self, on: bool) {
+        self.login_item = Some(on);
+        let Some(handle) = self.handle.clone() else { return };
+        let _ = rune::task::spawn("login item", move || {
+            let result = rune::set_login_item(on);
+            handle.update(move |s, _| match result {
+                Ok(status) => s.login_item = Some(status.is_enabled()),
+                Err(e) => {
+                    s.login_item = Some(!on);
+                    s.fail(format!("macOS didn't change the login item: {e}"));
+                }
+            });
+        });
+    }
+}
+
+impl Pick {
+    pub fn can_start(&self) -> bool {
+        self.started.as_ref().is_none_or(Result::is_err)
+            && matches!(&self.plan, Some(Ok(v)) if !flag(v, "exists") && !flag(v, "running")
+                && st(v, "blocked").is_empty() && v.get("llm").is_some_and(|l| flag(l, "ready")))
+    }
+
+    pub fn cost(&self) -> f64 {
+        match &self.plan {
+            Some(Ok(v)) => num(v, "est_usd"),
+            _ => 0.0,
+        }
+    }
+}
