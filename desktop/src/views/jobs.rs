@@ -48,7 +48,9 @@ fn job_row(s: &App, j: &Job, k: &Kit) -> El {
     head = head.child(button(k, &format!("log-{id}"), if log.is_some() { "Hide log" } else { "Log" }, ButtonVariant::Ghost, move |s, _| s.show_log(id)));
     let mut c = col().key(format!("job-{id}")).w_full().py(12.0).gap(8.0).child(head);
     if j.failed() && !j.error.is_empty() && j.error != "Cancelled" {
-        c = c.child(text(j.error.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap().selectable(true));
+        c = c
+            .child(text(j.error.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap().selectable(true))
+            .child(row().child(button(k, &format!("copy-{id}"), "Copy error details", ButtonVariant::Neutral, move |s, _| s.copy_report(id))));
     }
     if let Some((_, log)) = log {
         let shown = if log.is_empty() { "This job has written nothing yet." } else { log };

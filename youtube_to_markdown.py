@@ -1855,6 +1855,65 @@ def download_image(url: str, dest: Path, *, timeout: float = 15.0) -> bool:
         return False
 
 
+def _cookie_load_reason(exc: BaseException) -> Optional[str]:
+    """Why yt-dlp couldn't read the browser's cookies, or None if `exc` is
+    about something else. yt-dlp buries its CookieLoadError under a generic
+    DownloadError, so look through everything that led to `exc`."""
+    from yt_dlp.cookies import CookieLoadError
+    todo, seen = [exc], set()
+    while todo:
+        e = todo.pop()
+        if e is None or id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, CookieLoadError):
+            cause = e.__cause__ or e.__context__ or e
+            return (str(cause) or type(cause).__name__).splitlines()[0]
+        todo += [e.__cause__, e.__context__, (getattr(e, "exc_info", None) or (0, None))[1]]
+    return None
+
+
+# What YouTube says when only a signed-in viewer can have the video.
+_SIGN_IN_ERROR = re.compile(
+    r"sign in|log ?in|private video|members[- ]only|join this channel|cookies", re.I)
+
+
+class _YtDlp:
+    """Runs yt-dlp with a browser's cookies, and without them if they can't be
+    read. Most videos are public, so a browser that was removed, never opened,
+    or that macOS won't let us look into shouldn't stop them."""
+
+    def __init__(self, browser: Optional[str]):
+        self.browser = (browser or "").strip()
+        self.unreadable = ""  # why, once a read has failed
+
+    def run(self, opts: dict, action):
+        """action(ydl) for a YoutubeDL made from `opts`."""
+        import yt_dlp
+        with_cookies = bool(self.browser) and not self.unreadable
+        extra = {"cookiesfrombrowser": (self.browser,)} if with_cookies else {}
+        try:
+            with yt_dlp.YoutubeDL({**opts, **extra}) as ydl:
+                return action(ydl)
+        except Exception as e:
+            reason = _cookie_load_reason(e) if with_cookies else None
+            if reason is None:
+                if self.unreadable and _SIGN_IN_ERROR.search(str(e)):
+                    first = (str(e).splitlines() or [""])[0].rstrip(". ")
+                    raise RuntimeError(
+                        f"{first}. This video needs YouTube cookies, but the ones "
+                        f"from {self.browser} couldn't be read. Choose a browser "
+                        "where you're signed in to YouTube, in Settings."
+                    ) from e
+                raise
+            self.unreadable = reason
+        # stderr: stdout carries the protocol when this runs under `yt2md mcp`.
+        print(f"      note: couldn't read cookies from {self.browser} "
+              f"({self.unreadable}); carrying on without them",
+              file=sys.stderr, flush=True)
+        return self.run(opts, action)
+
+
 def probe_channel_thumbnail_url(
     channel_url: str,
     cookies_from_browser: Optional[str] = None,
@@ -1868,15 +1927,12 @@ def probe_channel_thumbnail_url(
     if not channel_url:
         return None
     try:
-        import yt_dlp
         opts: dict = {
             "quiet": True, "no_warnings": True, "skip_download": True,
             "extract_flat": False, "playlist_items": "0",
         }
-        if cookies_from_browser:
-            opts["cookiesfrombrowser"] = (cookies_from_browser,)
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ch_info = ydl.extract_info(channel_url, download=False)
+        ch_info = _YtDlp(cookies_from_browser).run(
+            opts, lambda ydl: ydl.extract_info(channel_url, download=False))
     except Exception:
         return None
     if not isinstance(ch_info, dict):
@@ -1893,6 +1949,29 @@ def probe_channel_thumbnail_url(
         sized.sort(key=lambda t: (t.get("height") or 0) * (t.get("width") or 0))
         return sized[-1].get("url")
     return ch_info.get("thumbnail")
+
+
+# Plain https files first: left to itself yt-dlp prefers YouTube's "Premium"
+# stream, three times the size for frames we shrink anyway.
+_YT_FORMAT = ("bestvideo[ext=mp4][protocol=https]+bestaudio[ext=m4a]/"
+              "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best")
+
+_DOWNLOAD_TRIES = 6
+
+
+def _download_with_retries(yt: _YtDlp, opts: dict, url: str) -> None:
+    """YouTube refuses about one download link in four with a 403. Asking for
+    new links usually works, and yt-dlp keeps the files it already finished."""
+    import time as _time
+    for left in range(_DOWNLOAD_TRIES - 1, -1, -1):
+        try:
+            yt.run(opts, lambda ydl: ydl.download([url]))
+            return
+        except Exception as e:
+            if left == 0 or "HTTP Error 403" not in str(e):
+                raise
+        print("      note: YouTube refused the download (403); asking again", flush=True)
+        _time.sleep(2)
 
 
 def fetch_youtube(
@@ -1913,17 +1992,12 @@ def fetch_youtube(
     Falls back to local Whisper transcription when YouTube has no captions.
     Set allow_whisper=False to fail fast instead of falling back.
     """
-    import yt_dlp
     import time as _time
 
     cache_root.mkdir(parents=True, exist_ok=True)
 
     # YouTube increasingly requires logged-in cookies to bypass the bot challenge.
-    # yt-dlp accepts `cookiesfrombrowser` as a tuple — single-item is the simplest
-    # form (no profile / domain filter).
-    cookie_opt: dict = {}
-    if cookies_from_browser:
-        cookie_opt["cookiesfrombrowser"] = (cookies_from_browser,)
+    yt = _YtDlp(cookies_from_browser)
 
     # YouTube's "n challenge" obfuscates real format URLs behind a JavaScript
     # function that yt-dlp must execute to deobfuscate. Without a JS runtime +
@@ -1939,20 +2013,19 @@ def fetch_youtube(
     # which makes info["id"] the PLAYLIST id and breaks the per-video cache
     # layout below. Always take just the video. Spread into probe_opts and
     # both ydl_opts, so every yt-dlp call in this function agrees.
-    base_opts = {**cookie_opt, **yt_dlp_runtime_opt, "noplaylist": True}
+    base_opts = {**yt_dlp_runtime_opt, "noplaylist": True}
 
     # Probe first to get the video ID for stable cache layout. We use the same
     # format selector as the download below so probe doesn't reject videos whose
     # default yt-dlp selector ('bestvideo*+bestaudio') happens to match nothing
     # (some YouTube videos return a format pool that the default doesn't span).
     probe_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "format": _YT_FORMAT,
         "quiet": True,
         "no_warnings": True,
         **base_opts,
     }
-    with yt_dlp.YoutubeDL(probe_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    info = yt.run(probe_opts, lambda ydl: ydl.extract_info(url, download=False))
     video_id = info["id"]
     title = info.get("title") or video_id
     webpage_url = info.get("webpage_url") or url
@@ -1989,7 +2062,7 @@ def fetch_youtube(
     if picked is not None:
         picked_lang, _is_manual = picked
         ydl_opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "format": _YT_FORMAT,
             "merge_output_format": "mp4",
             "outtmpl": str(out_dir / f"{video_id}.%(ext)s"),
             "writesubtitles": True,
@@ -2010,7 +2083,7 @@ def fetch_youtube(
             )
         print("      no captions on YouTube; will transcribe with Whisper after download")
         ydl_opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "format": _YT_FORMAT,
             "merge_output_format": "mp4",
             "outtmpl": str(out_dir / f"{video_id}.%(ext)s"),
             "quiet": True,
@@ -2019,15 +2092,16 @@ def fetch_youtube(
         }
 
     download_t0 = _time.monotonic()
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    _download_with_retries(yt, ydl_opts, url)
     download_secs = _time.monotonic() - download_t0
 
     candidates_mp4 = list(out_dir.glob(f"{video_id}.*"))
     mp4_found = next((p for p in candidates_mp4 if p.suffix in (".mp4", ".mkv", ".webm")), None)
-    if mp4_found and mp4_found != mp4_path:
+    if mp4_path.exists():
+        pass
+    elif mp4_found:
         mp4_found.rename(mp4_path)
-    elif not mp4_path.exists():
+    else:
         raise RuntimeError(f"yt-dlp finished but no video file found in {out_dir}")
 
     if picked is not None:
@@ -4065,7 +4139,7 @@ def _flat_playlist_cookie_args() -> List[str]:
 
     A user's own playlist is usually *private or unlisted*, and YouTube answers
     "The playlist does not exist" to an anonymous request for one. The download
-    path already honours this setting (see fetch_youtube's cookie_opt); the
+    path already honours this setting (see _YtDlp); the
     listers need it too or a private playlist is invisible to `watch add`,
     `yt2md playlist`, and the /channels video list alike.
     """
@@ -4076,12 +4150,36 @@ def _flat_playlist_cookie_args() -> List[str]:
     return ["--cookies-from-browser", browser] if browser else []
 
 
+def _flat_playlist(url: str, limit: int, fields: str) -> str:
+    """yt-dlp's listing of a channel or playlist, one `fields` line per video.
+
+    If it fails with the browser's cookies, try once without: a public list
+    doesn't need them, and they may be what failed. If that fails too, the
+    first error is the one to report."""
+    def run(cookies: List[str]) -> str:
+        return subprocess.check_output(
+            [*find_tool("yt-dlp"), "--flat-playlist", "--playlist-end", str(limit),
+             *cookies, "--print", fields, url],
+            text=True,
+        )
+
+    cookies = _flat_playlist_cookie_args()
+    try:
+        return run(cookies)
+    except subprocess.CalledProcessError:
+        if not cookies:
+            raise
+        print(f"note: couldn't list {url} with cookies from {cookies[1]}; "
+              "trying without them", file=sys.stderr, flush=True)
+        try:
+            return run([])
+        except subprocess.CalledProcessError:
+            pass
+        raise
+
+
 def _list_channel_videos(url: str, limit: int = LATEST_LIMIT) -> List[str]:
-    out = subprocess.check_output(
-        [*find_tool("yt-dlp"), "--flat-playlist", "--playlist-end", str(limit),
-         *_flat_playlist_cookie_args(), "--print", "%(id)s", url],
-        text=True,
-    )
+    out = _flat_playlist(url, limit, "%(id)s")
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
@@ -4114,12 +4212,7 @@ def _list_playlist_entries(
     playlist URL already works as a subscription), but also pulls the title so
     a dry-run can show what it's about to spend money on.
     """
-    out = subprocess.check_output(
-        [*find_tool("yt-dlp"), "--flat-playlist", "--playlist-end", str(limit),
-         *_flat_playlist_cookie_args(),
-         "--print", "%(id)s\t%(title)s", url],
-        text=True,
-    )
+    out = _flat_playlist(url, limit, "%(id)s\t%(title)s")
     entries: List[Tuple[str, str]] = []
     for line in out.splitlines():
         line = line.strip()
@@ -5576,6 +5669,50 @@ def reconcile_jobs() -> None:
 def get_job(job_id: int) -> Optional[dict]:
     rows = _job_query("SELECT * FROM jobs WHERE id = ?", (job_id,))
     return rows[0] if rows else None
+
+
+def _scrub_for_sharing(text: str) -> str:
+    """Take keys, this account's home folder and signed media links out of
+    text the user is about to send to someone."""
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_ADMIN_KEY", "ELEVENLABS_API_KEY"):
+        secret = os.environ.get(name) or ""
+        if len(secret) >= 8:
+            text = text.replace(secret, "[key removed]")
+    text = re.sub(r"sk-ant-[A-Za-z0-9_-]+", "[key removed]", text)
+    # These carry the user's IP address and a working signature.
+    text = re.sub(r"https?://[^\s'\"]*googlevideo\.com/[^\s'\"]*", "[media link removed]", text)
+    # Not inside a longer name: /Users/al must not match /Users/alice.
+    for home in {str(Path.home()), os.path.realpath(Path.home())} - {"/"}:
+        text = re.sub(re.escape(home) + r"(?![\w.-])", "~", text)
+    return text
+
+
+def job_error_report(job_id: int, app_version: str = "") -> str:
+    """Everything someone needs to look into a failed job, as text to paste."""
+    import platform
+    job = get_job(job_id)
+    if job is None:
+        raise LookupError("No such job")
+    try:
+        from yt_dlp.version import __version__ as ytdlp
+    except ImportError:
+        ytdlp = "missing"
+    settings = effective_settings()
+    system = platform.mac_ver()[0]
+    system = f"macOS {system}" if system else platform.platform()
+    lines = [
+        "yt2md error report",
+        f"App: {app_version or 'not the Mac app'}",
+        f"System: {system} ({platform.machine()}), Python {platform.python_version()}, yt-dlp {ytdlp}",
+        f"Settings: Claude through {settings.get('llm_backend')}, "
+        f"cookies from {settings.get('cookies_from_browser') or 'no browser'}, "
+        f"Whisper {settings.get('whisper_model')}",
+        f"Job: {job['kind']}, exit code {job['exit_code']}",
+        f"Source: {job['url'] or job['video_id']}",
+        "", "Error:", job["error"] or "(none)",
+        "", "Log (last 200 lines):", _tail_log(Path(job["log_path"] or ""), 200),
+    ]
+    return _scrub_for_sharing("\n".join(lines)) + "\n"
 
 
 def _with_stage(job: dict) -> dict:
@@ -11387,17 +11524,12 @@ def cmd_serve(args) -> int:
         # streams. Same string fetch_youtube uses on its probe pass.
         ydl_opts: dict = {
             "quiet": True, "no_warnings": True, "skip_download": True,
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "format": _YT_FORMAT,
             "ignore_no_formats_error": True,
         }
-        if cookies:
-            ydl_opts["cookiesfrombrowser"] = (cookies,)
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(
-                    f"https://www.youtube.com/watch?v={video_id}",
-                    download=False,
-                )
+            info = _YtDlp(cookies).run(ydl_opts, lambda ydl: ydl.extract_info(
+                f"https://www.youtube.com/watch?v={video_id}", download=False))
         except Exception as e:
             return redirect(
                 f"/digests/{video_id}/?msg=Refresh+failed:+"
@@ -13184,6 +13316,10 @@ def create_engine_app(token: str):
         if row is None:
             raise LookupError("No such job")
         return jsonify(**_with_stage(row), log=_tail_log(Path(row["log_path"] or ""), 200))
+
+    @app.get("/jobs/<int:job_id>/report")
+    def job_report(job_id):
+        return jsonify(report=job_error_report(job_id, request.args.get("app", "")[:40]))
 
     @app.post("/jobs/<int:job_id>/cancel")
     def job_cancel(job_id):

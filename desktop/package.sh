@@ -5,10 +5,11 @@
 #   ./package.sh                 ad-hoc signature, for this Mac only
 #   APPLE_SIGN_IDENTITY="Developer ID Application: …" APPLE_NOTARY_PROFILE=… ./package.sh
 #                                signed and notarized, for sharing
+#   DIST=dist/new ./package.sh   build somewhere else, such as while dist/yt2md.app is open
 set -euo pipefail
 cd "$(dirname "$0")"
 HERE=$PWD
-BUILD=$HERE/build DIST=$HERE/dist
+BUILD=$HERE/build DIST=${DIST:-$HERE/dist}
 PYTHON_VERSION=3.12.13
 IDENTITY=${APPLE_SIGN_IDENTITY:--}
 APP=$DIST/yt2md.app

@@ -873,6 +873,23 @@ impl App {
         });
     }
 
+    /// Copy a failed job's error, log and versions, ready to paste into a message.
+    pub fn copy_report(&mut self, id: i64) {
+        self.get(format!("/jobs/{id}/report?app={}", env!("CARGO_PKG_VERSION")), |s, r| match r {
+            Ok(v) => {
+                let report = st(&v, "report").to_owned();
+                let Some(handle) = s.handle.clone() else { return };
+                handle.update(move |_, tx| {
+                    tx.copy_then(report, |s: &mut App, done, _| match done {
+                        Ok(_) => s.tell("Error details copied.", Tone::Good, None),
+                        Err(e) => s.fail(format!("The error details weren't copied: {e}")),
+                    });
+                });
+            }
+            Err(e) => s.fail(e),
+        });
+    }
+
     // ---- the other pages ----
 
     pub fn go(&mut self, route: Route) {

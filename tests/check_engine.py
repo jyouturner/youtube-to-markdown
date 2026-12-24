@@ -252,6 +252,16 @@ try:
     check("its process is gone", not alive(j2["job_id"]))
     again = e.call(f"/jobs/{j2['job']}/retry", {})[1]
     check("retry starts a new job", again.get("status") == "started", again)
+    log = Path(e.call(f"/jobs/{j2['job']}")[1]["log_path"])
+    key = "sk-ant-" + "x" * 20
+    with log.open("a") as fh:
+        fh.write(f"\n{key} {Path.home()}/private https://r1.googlevideo.com/v?ip=1.2.3.4\n")
+    report = e.call(f"/jobs/{j2['job']}/report?app=9.9")[1]["report"]
+    check("error report has the details", all(
+        t in report for t in ("App: 9.9", "yt-dlp 20", "Cancelled", "~/private")), report)
+    check("and nothing private", not any(
+        t in report for t in (key, str(Path.home()) + "/", "1.2.3.4")), report)
+    check("no report for an unknown job", e.call("/jobs/9999/report")[0] == 404)
     check("engine leaves with its parent", e.close() == 0)
     e = Engine(env)
     engines.append(e)
@@ -326,6 +336,58 @@ try:
         second = other.call("/subscriptions")[1]["schedule"]
     check("the other engine takes over", second["is_scheduler"])
     e = other
+
+    print("A browser whose cookies can't be read")
+    # An empty home has no Firefox profile. Nothing here touches the network.
+    code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import time
+time.sleep = lambda s: None
+from youtube_to_markdown import _YtDlp, _download_with_retries
+from yt_dlp.utils import DownloadError
+def private(ydl):
+    ydl.cookiejar
+    raise DownloadError("ERROR: Private video. Sign in to watch.")
+def error(browser):
+    try:
+        _YtDlp(browser).run({"quiet": True}, private)
+    except Exception as e:
+        return type(e).__name__ + ": " + str(e)
+yt = _YtDlp("firefox")
+def tries(message, fail_first):
+    class Yt:
+        n = 0
+        def run(self, opts, action):
+            self.n += 1
+            if self.n <= fail_first:
+                raise DownloadError(message)
+    y = Yt()
+    sys.stdout = sys.stderr
+    try:
+        _download_with_retries(y, {}, "u")
+        ok = True
+    except DownloadError:
+        ok = False
+    sys.stdout = sys.__stdout__
+    return [ok, y.n]
+print(json.dumps([yt.run({"quiet": True}, lambda ydl: len(ydl.cookiejar)),
+                  yt.unreadable, error("firefox"), error(""),
+                  [tries("HTTP Error 403: Forbidden", 2), tries("HTTP Error 403: Forbidden", 99),
+                   tries("Video unavailable", 99)]]))
+"""
+    (tmp / "home").mkdir()
+    out = subprocess.run([PYTHON, "-c", code, str(Path(SCRIPT).parent)], cwd=tmp,
+                         env={**env, "HOME": str(tmp / "home")}, capture_output=True, text=True)
+    left, why, unread, none, tries = json.loads(out.stdout or '[null, "", "", "", []]')
+    check("carries on without them", left == 0 and "firefox" in why, out.stderr[-500:])
+    check("and says so in the log", "carrying on without them" in out.stderr, out.stderr[-500:])
+    check("a private video says cookies are needed",
+          "Private video" in unread and "couldn't be read" in unread, unread)
+    check("other errors are left alone",
+          none == "DownloadError: ERROR: Private video. Sign in to watch.", none)
+    check("a refused download is tried again, others aren't",
+          tries == [[True, 3], [False, 6], [False, 1]], tries)
 
     print("Settings, budget and bulk spending")
     check("bad choice refused", e.call("/settings", {"whisper_model": "giant"})[0] == 400)
