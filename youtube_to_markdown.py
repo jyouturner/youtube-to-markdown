@@ -5,7 +5,11 @@ Markdown digest with embedded frame images. Optional PowerPoint export.
 
 Default flow (digest):
   yt2md "https://youtu.be/..."
-  yt2md input.mp4 transcript.srt
+  yt2md input.mp4 [transcript.srt]      # SRT optional — Whisper fills in
+
+Local recordings, into the library (searchable, panel + takeaway, web reader):
+  yt2md local recording.mp4
+  yt2md local ~/Movies/meetings/        # every media file in the directory
 
 Also build a deck:
   yt2md "https://youtu.be/..." --deck
@@ -97,6 +101,23 @@ def extract_interval_frames(video: Path, out_dir: Path, interval: float, duratio
     # ffmpeg's fps filter places the first frame at t≈interval/2; reconstruct timestamps.
     timestamps = [min(duration, interval * (i + 0.5)) for i in range(len(frame_files))]
     return list(zip(frame_files, timestamps))
+
+
+def has_video_stream(path: Path) -> bool:
+    """False for audio-only media (.m4a, .mp3, ...), including files whose
+    only "video" stream is embedded cover art. A failed probe returns True so
+    a broken file surfaces its real error in the pipeline."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v",
+         "-show_entries", "stream_disposition=attached_pic",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return True
+    return any(
+        line.strip().strip(",") == "0" for line in result.stdout.splitlines()
+    )
 
 
 def extract_scene_and_interval_frames(
@@ -1196,8 +1217,12 @@ def _transcribe_with_whisper(
     lang = info.language or "und"
     srt_path = out_dir / f"{video_id}.{lang}.srt"
 
+    # Segments stream out as they decode, so write to a name no SRT glob
+    # matches and rename only once complete. Otherwise an interrupted run
+    # leaves a partial transcript that the next one reuses as finished.
+    part_path = srt_path.with_name(srt_path.name + ".part")
     n = 0
-    with srt_path.open("w") as fh:
+    with part_path.open("w") as fh:
         for seg in segments_iter:
             n += 1
             text = seg.text.strip().replace("\n", " ")
@@ -1208,6 +1233,7 @@ def _transcribe_with_whisper(
                 f"{_whisper_secs_to_srt(seg.start)} --> {_whisper_secs_to_srt(seg.end)}\n"
                 f"{text}\n\n"
             )
+    part_path.replace(srt_path)
 
     print(
         f"      whisper: {n} segments, language='{lang}' "
@@ -3694,8 +3720,6 @@ def render_takeaway_markdown(
     if not video_url:
         return body + "\n"
 
-    sep = "&" if "?" in video_url else "?"
-
     def _ts_to_seconds(ts: str) -> int:
         parts = [int(p) for p in ts.split(":")]
         if len(parts) == 2:
@@ -3711,7 +3735,7 @@ def render_takeaway_markdown(
     def _link(m):
         ts = m.group(1)
         sec = _ts_to_seconds(ts)
-        return f"[{ts}]({video_url}{sep}t={sec}s)"
+        return f"[{ts}]({timestamp_link_url(video_url, sec)})"
 
     return re.sub(r"\[(\d+:\d+(?::\d+)?)\](?!\()", _link, body) + "\n"
 
@@ -4679,11 +4703,114 @@ _ONEOFF_FAILURE_CAP = 20
 
 _VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})")
 
+# The source link a digest carries under its title. Two labels, because a
+# local recording links to the reader's media route rather than to YouTube —
+# read side accepts either so old and new digests both round-trip.
+# Local links use [text](path) form: Markdown only autolinks <absolute URLs>,
+# so a site-relative path in angle brackets renders as nothing.
+_SOURCE_LINK_RE = (
+    r"^\*\*(?:Watch on YouTube|Watch the recording):\*\* "
+    r"(?:<|\[[^\]]*\]\()(.+?)[>)]\s*$"
+)
+
 
 def extract_video_id(url: str) -> str:
     """Pull a YouTube video ID from common URL forms. Returns '' if not found."""
     m = _VIDEO_ID_RE.search(url)
     return m.group(1) if m else ""
+
+
+# ---- Local recordings --------------------------------------------------
+#
+# A local MP4 has no YouTube ID, but every artifact path, usage-log row and
+# web route in this app is keyed by one. So rather than special-case storage,
+# a recording gets a synthetic ID derived from its *content* and is staged
+# into the exact cache layout fetch_youtube produces
+# (digests/<id>/downloads/<id>/<id>.mp4 + <id>.<lang>.srt). Everything
+# downstream — regenerate-a-stage, transcript reads, search, topics, export —
+# then works with no further knowledge that the source wasn't YouTube.
+
+LOCAL_ID_PREFIX = "local-"
+_LOCAL_HASH_CHUNK = 1 << 20  # 1 MiB head + tail is plenty to separate files
+# Exact shape local_video_id mints. Used to validate the ID before it reaches
+# the filesystem in the media route — the reader streams whatever file that
+# path resolves to, so nothing but a well-formed ID may reach it.
+_LOCAL_ID_SAFE_RE = re.compile(r"^local-[0-9a-f]{10}$")
+
+
+def is_local_video_id(video_id: str) -> bool:
+    """True for a digest ID minted by `local_video_id` (a local recording)."""
+    return str(video_id).startswith(LOCAL_ID_PREFIX)
+
+
+def local_video_id(path: Path) -> str:
+    """Stable synthetic digest ID for a local media file.
+
+    Hashes size + the first and last MiB rather than the whole file: a
+    multi-GB screen recording would otherwise cost a full read just to name
+    it, and head+tail+size only collide for files that are, for our purposes,
+    the same recording. Content-derived rather than name-derived, so renaming
+    or moving a recording doesn't orphan its digest — re-running it is still
+    a skip-if-exists no-op.
+    """
+    import hashlib
+    size = path.stat().st_size
+    h = hashlib.sha256()
+    h.update(str(size).encode())
+    with path.open("rb") as fh:
+        h.update(fh.read(_LOCAL_HASH_CHUNK))
+        if size > _LOCAL_HASH_CHUNK * 2:
+            fh.seek(-_LOCAL_HASH_CHUNK, os.SEEK_END)
+            h.update(fh.read(_LOCAL_HASH_CHUNK))
+    return LOCAL_ID_PREFIX + h.hexdigest()[:10]
+
+
+def local_media_url(video_id: str) -> str:
+    """Reader URL of a local recording's staged MP4 (served by cmd_serve)."""
+    return f"/digests/{video_id}/media.mp4"
+
+
+def video_url_for(video_id: str, meta: Optional[dict] = None) -> str:
+    """Canonical playable URL for a digest.
+
+    Prefers the recorded metadata URL, falls back to the YouTube watch URL
+    for real video IDs and to the local media route for recordings. Every
+    `https://www.youtube.com/watch?v={id}` fallback in the app goes through
+    here: synthesising one for a local ID would link the reader to a
+    stranger's video that happens to own those 11 characters.
+    """
+    url = (meta or {}).get("url") or ""
+    if url:
+        return url
+    if is_local_video_id(video_id):
+        return local_media_url(video_id)
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def timestamp_link_url(video_url: str, seconds: float) -> str:
+    """Deep-link into `video_url` at `seconds`.
+
+    YouTube seeks on `?t=<n>s`; an MP4 served as a static file seeks on the
+    HTML5 media fragment `#t=<n>` instead (a query string would just be part
+    of the request path and get ignored)."""
+    if not video_url:
+        return ""
+    sec = int(seconds)
+    if video_url.endswith(".mp4"):
+        return f"{video_url}#t={sec}"
+    sep = "&" if "?" in video_url else "?"
+    return f"{video_url}{sep}t={sec}s"
+
+
+def title_from_filename(path: Path) -> str:
+    """Human-ish title for a recording: 'team_sync 2026-08-01.mp4' ->
+    'team sync 2026-08-01'. Screen recorders name files with separators, not
+    spaces, and the title is what the reader sidebar and every LLM prompt
+    sees, so it's worth un-mangling."""
+    stem = path.stem.strip()
+    stem = re.sub(r"[_.]+", " ", stem)
+    stem = re.sub(r"\s{2,}", " ", stem).strip()
+    return stem or path.name
 
 
 def _extract_last_error(log_path: Path, video_id: str) -> str:
@@ -5102,7 +5229,7 @@ def digest_md_to_json(
     )
 
     url_match = _re.search(
-        r"^\*\*Watch on YouTube:\*\* <(.+?)>\s*$", text, _re.M
+        _SOURCE_LINK_RE, text, _re.M
     )
     video_url = (
         url_match.group(1) if url_match else (video_meta.get("url") or "")
@@ -5118,7 +5245,7 @@ def digest_md_to_json(
         pre = text
     pre = _re.sub(r"^# .+?\n", "", pre, count=1)
     pre = _re.sub(
-        r"^\*\*Watch on YouTube:\*\* <.+?>\s*$", "", pre, count=1, flags=_re.M
+        _SOURCE_LINK_RE, "", pre, count=1, flags=_re.M
     )
     overview = pre.strip()
 
@@ -5186,7 +5313,13 @@ def render_digest_md(d: dict) -> str:
     lines.append(f"# {d['video']['title']}")
     lines.append("")
     if d["video"].get("url"):
-        lines.append(f"**Watch on YouTube:** <{d['video']['url']}>")
+        # Local recordings link to the reader's own media route, so the
+        # YouTube wording would be a lie. The parser below accepts both.
+        url = d["video"]["url"]
+        if is_local_video_id(d["video"].get("id") or ""):
+            lines.append(f"**Watch the recording:** [open the file]({url})")
+        else:
+            lines.append(f"**Watch on YouTube:** <{url}>")
         lines.append("")
     if d.get("overview"):
         lines.append(d["overview"])
@@ -5235,10 +5368,7 @@ def _digest_json_from_object(
     topics_json = []
     for i, t in enumerate(digest_obj.topics):
         ts_start_s = int(t.start_time)
-        ts_link = None
-        if video_url:
-            sep = "&" if "?" in video_url else "?"
-            ts_link = f"{video_url}{sep}t={ts_start_s}s"
+        ts_link = timestamp_link_url(video_url, ts_start_s) or None
         img = None
         if i < len(topic_images) and topic_images[i] is not None:
             img = f"{images_rel_dir}/{topic_images[i].name}"
@@ -5686,7 +5816,7 @@ def list_digests(
         out.append({
             "id": d.name,
             "title": title,
-            "url": meta.get("url") or f"https://www.youtube.com/watch?v={d.name}",
+            "url": video_url_for(d.name, meta),
             "channel": ch_name,
             "channel_url": meta.get("channel_url") or "",
             "published_at": published,
@@ -6358,6 +6488,8 @@ def export_library(
         out.mkdir(parents=True, exist_ok=True)
 
         body = digest_md.read_text(encoding="utf-8")
+        if is_local_video_id(vid):
+            body = _export_delocalize(body)
         if not images:
             body = _export_strip_images(body)
         (out / "README.md").write_text(body, encoding="utf-8")
@@ -6367,6 +6499,8 @@ def export_library(
             f = src / name
             if f.exists():
                 txt = f.read_text(encoding="utf-8")
+                if is_local_video_id(vid):
+                    txt = _export_delocalize(txt)
                 (out / name).write_text(txt, encoding="utf-8")
                 written += len(txt)
 
@@ -6392,17 +6526,17 @@ def export_library(
         (out / "meta.json").write_text(json.dumps({
             "video_id": vid,
             "title": vtitle,
-            "url": meta.get("url") or f"https://www.youtube.com/watch?v={vid}",
-            "channel": meta.get("channel_name", ""),
-            "upload_date": meta.get("upload_date", ""),
+            "url": "" if is_local_video_id(vid) else video_url_for(vid, meta),
+            "channel": meta.get("channel_name") or "",
+            "upload_date": meta.get("upload_date") or "",
             "topics": meta.get("topics", []),
         }, indent=2, ensure_ascii=False), encoding="utf-8")
 
         rows.append({
             "slug": slug, "video_id": vid, "title": vtitle,
-            "url": meta.get("url") or f"https://www.youtube.com/watch?v={vid}",
-            "channel": meta.get("channel_name", ""),
-            "upload_date": meta.get("upload_date", ""),
+            "url": "" if is_local_video_id(vid) else video_url_for(vid, meta),
+            "channel": meta.get("channel_name") or "",
+            "upload_date": meta.get("upload_date") or "",
             "has_panel": (out / "panel.md").exists(),
             "has_takeaway": (out / "takeaway.md").exists(),
             "has_transcript": has_transcript,
@@ -6427,6 +6561,18 @@ def export_library(
         "bytes": written,
         "videos": rows,
     }
+
+
+def _export_delocalize(body: str) -> str:
+    """Neutralise reader-only links in a local recording's exported digest.
+
+    A local digest's source link and per-topic timestamps point at this
+    machine's /digests/<id>/media.mp4 route. Published to a repo they'd be
+    dead links to a file the reader doesn't have, so they revert to plain
+    text — the prose is the shareable part, the recording isn't."""
+    body = re.sub(_SOURCE_LINK_RE + r"\n?", "", body, count=1, flags=re.M)
+    body = re.sub(r"\[([^\]]+)\]\(/digests/[^)]*?media\.mp4[^)]*\)", r"\1", body)
+    return body
 
 
 def _render_export_index(
@@ -6468,8 +6614,9 @@ def _render_export_index(
         if r["has_transcript"]:
             arts.append("[transcript](videos/%s/transcript.srt)" % r["slug"])
         safe_title = r["title"].replace("|", "\\|")
+        cell = f"[{safe_title}]({r['url']})" if r.get("url") else safe_title
         lines.append(
-            f"| [{safe_title}]({r['url']}) | {r['channel']} | "
+            f"| {cell} | {r['channel']} | "
             f"{fmt_date(r['upload_date'])} | {' · '.join(arts)} |"
         )
     if license:
@@ -6525,9 +6672,9 @@ def _render_topic_index(rows: List[dict], *, title: str) -> str:
         )
         lines += [f"## {pretty} ({len(vids)})", ""]
         for r in vids:
+            watch = f" · [watch]({r['url']})" if r.get("url") else ""
             lines.append(
-                f"- [{r['title']}](videos/{r['slug']}/README.md) "
-                f"· [watch]({r['url']})"
+                f"- [{r['title']}](videos/{r['slug']}/README.md){watch}"
             )
         lines.append("")
     return "\n".join(lines)
@@ -6605,7 +6752,7 @@ def build_takeaway_for_video(
     )
     body = render_takeaway_markdown(
         takeaway_text,
-        video_url=f"https://www.youtube.com/watch?v={video_id}",
+        video_url=video_url_for(video_id),
     )
     # Phase B: parse body to JSON once, write both files atomically.
     takeaway_path = digests_dir / video_id / "takeaway.md"
@@ -6767,7 +6914,7 @@ def batch_takeaways_for_videos(
             backend_name=backend.name, usage=usage, batch=True,
         )
         body = render_takeaway_markdown(
-            text, video_url=f"https://www.youtube.com/watch?v={vid}",
+            text, video_url=video_url_for(vid),
         )
         _atomic_write_text(digests_dir / vid / "takeaway.md", body)
         _atomic_write_json(digests_dir / vid / "takeaway.json",
@@ -6793,6 +6940,8 @@ def build_slides_for_video(
         raise RuntimeError(
             "Cached video or SRT missing. Re-digest the video first."
         )
+    if not has_video_stream(mp4_path):
+        raise RuntimeError("Audio-only recording: there are no slides to build.")
     srt_path = srt_files[0]
     workdir = Path(tempfile.mkdtemp(prefix="v2d_slides_"))
     scene_dir = workdir / "scene"
@@ -6971,6 +7120,216 @@ def digest_video(
         "video_id": video_id, "job_id": proc.pid, "status": "started",
         "log_path": str(log_path),
     }
+
+
+MEDIA_EXTS = (".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mp3", ".m4a", ".wav")
+
+
+def stage_local_recording(
+    path: Path,
+    *,
+    srt: Optional[Path] = None,
+    digests_dir: Optional[Path] = None,
+) -> dict:
+    """Put a local recording into the library's cache layout and return
+    {video_id, mp4, srt, title, upload_date, digest_path, already_digested}.
+
+    Cheap by design — a hardlink where the filesystem allows it, a copy
+    otherwise, and no transcription. Whisper runs inside the pipeline child
+    process instead (see main()), so a caller can stage a 4 GB recording and
+    return a job handle in milliseconds.
+
+    The staged copy is always named `<id>.mp4` whatever the source container
+    is: ffmpeg and ffprobe sniff content rather than trusting the extension,
+    and every downstream lookup (build_slides_for_video, the regenerate
+    buttons) globs for that one name.
+    """
+    if digests_dir is None:
+        digests_dir = get_data_dir() / "digests"
+    path = Path(path).expanduser().resolve()
+    if not path.exists() or not path.is_file():
+        raise ValueError(f"Recording not found: {path}")
+
+    video_id = local_video_id(path)
+    cache_dir = digests_dir / video_id / "downloads" / video_id
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_mp4 = cache_dir / f"{video_id}.mp4"
+    if not staged_mp4.exists():
+        try:
+            # Hardlink: a screen recording is often gigabytes, and the
+            # library is on the same volume as the source often enough that
+            # this is free. Survives the user deleting the original, unlike
+            # a symlink.
+            os.link(path, staged_mp4)
+        except OSError:
+            shutil.copy2(path, staged_mp4)
+
+    staged_srt: Optional[Path] = None
+    if srt is not None:
+        srt = Path(srt).expanduser().resolve()
+        if not srt.exists():
+            raise ValueError(f"SRT not found: {srt}")
+        # Preserve a "<name>.<lang>.srt" language tag if the caller's file
+        # carries one; _resolve_cached_srt_for reads the lang back off this
+        # filename, and a wrong tag would mislabel the transcript.
+        lang_m = re.search(r"\.([A-Za-z]{2}(?:-[A-Za-z0-9]+)?)$", srt.stem)
+        lang = lang_m.group(1) if lang_m else "en"
+        staged_srt = cache_dir / f"{video_id}.{lang}.srt"
+        if staged_srt.resolve() != srt:
+            shutil.copyfile(srt, staged_srt)
+    else:
+        existing = sorted(
+            f for f in cache_dir.glob(f"{video_id}.*.srt")
+            if f.stat().st_size > 0
+        )
+        staged_srt = existing[0] if existing else None
+
+    import datetime as _dt
+    mtime = _dt.datetime.fromtimestamp(path.stat().st_mtime)
+    return {
+        "video_id": video_id,
+        "source_path": str(path),
+        "mp4": staged_mp4,
+        "srt": staged_srt,
+        "title": title_from_filename(path),
+        "upload_date": mtime.strftime("%Y%m%d"),
+        "digest_path": digests_dir / video_id / "digest.md",
+        "already_digested": (digests_dir / video_id / "digest.md").exists(),
+    }
+
+
+def digest_local_recording(
+    path: Path,
+    *,
+    srt: Optional[Path] = None,
+    title: str = "",
+    slides: bool = False,
+    blocking: bool = False,
+    source: str = "local",
+    digests_dir: Optional[Path] = None,
+) -> dict:
+    """Ingest a local MP4 into the library — the local-file twin of
+    digest_video(), and the shared implementation behind `yt2md local` and
+    the digest_local_recording MCP tool.
+
+    Same contract as digest_video: skip-if-exists, budget-gated, detached
+    child by default. Transcription is the child's job (Whisper when no SRT
+    is supplied), so this returns as soon as the file is staged.
+    """
+    import time as _t
+    if digests_dir is None:
+        digests_dir = get_data_dir() / "digests"
+
+    staged = stage_local_recording(path, srt=srt, digests_dir=digests_dir)
+    video_id = staged["video_id"]
+    if staged["already_digested"]:
+        return {
+            "video_id": video_id, "status": "exists",
+            "digest": load_digest_json(video_id, digests_dir=digests_dir),
+        }
+
+    _blocked = check_budget(action=f"digest {video_id}")
+    if _blocked:
+        return {"video_id": video_id, "status": "blocked", "reason": _blocked}
+
+    digest_path = staged["digest_path"]
+    digest_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path = get_data_dir() / "logs" / "oneoff.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    yt2md_path = shutil.which("yt2md")
+    if not yt2md_path:
+        raise RuntimeError("yt2md not on PATH — install with `uv tool install`.")
+
+    cmd = [yt2md_path, str(staged["mp4"])]
+    if staged["srt"] is not None:
+        cmd.append(str(staged["srt"]))
+    cmd += [
+        "-o", str(digest_path),
+        "--source", source,
+        "--title", title or staged["title"],
+        "--upload-date", staged["upload_date"],
+    ]
+    if slides:
+        cmd.append("--slides")
+
+    header = (
+        f"\n===== {_t.strftime('%Y-%m-%d %H:%M:%S')} starting {video_id} "
+        f"({staged['source_path']}) =====\n"
+    )
+    env = {**os.environ, **_settings_to_env(load_settings())}
+
+    if blocking:
+        with open(log_path, "a") as log_fd:
+            log_fd.write(header)
+            result = subprocess.run(
+                cmd, cwd=digest_path.parent, stdout=log_fd,
+                stderr=subprocess.STDOUT, env=env,
+            )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"yt2md exited {result.returncode}; see {log_path}"
+            )
+        return {
+            "video_id": video_id, "status": "done",
+            "digest": load_digest_json(video_id, digests_dir=digests_dir),
+        }
+
+    log_fd = open(log_path, "a")
+    log_fd.write(header)
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=digest_path.parent, stdout=log_fd,
+            stderr=subprocess.STDOUT, env=env, **_DETACH_KWARGS,
+        )
+    finally:
+        log_fd.close()
+    return {
+        "video_id": video_id, "job_id": proc.pid, "status": "started",
+        "log_path": str(log_path),
+    }
+
+
+_LOCAL_PLAYER_JS = """
+<script>
+(function () {
+  var v = document.getElementById('local-media');
+  if (!v) return;
+  // Timestamp links in the digest point at media.mp4#t=<seconds>. Left
+  // alone they'd navigate away from the digest to a bare video page; catch
+  // them and seek the inline player instead, so reading and watching stay
+  // on the same screen.
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a[href*="media.mp4#t="]');
+    if (!a) return;
+    var m = /#t=(\\d+)/.exec(a.getAttribute('href'));
+    if (!m) return;
+    e.preventDefault();
+    v.currentTime = parseInt(m[1], 10);
+    v.scrollIntoView({behavior: 'smooth', block: 'start'});
+    v.play().catch(function () {});
+  });
+})();
+</script>
+"""
+
+
+def _local_player(video_id: str, digests_dir: Path) -> str:
+    """The inline <video> for a local recording's digest page, or '' for a
+    YouTube digest (which links out instead of streaming)."""
+    if not is_local_video_id(video_id):
+        return ""
+    media = digests_dir / video_id / "downloads" / video_id / f"{video_id}.mp4"
+    if not media.exists():
+        # The cached copy is reclaimable disk, like every other download.
+        return ""
+    return (
+        f"<video id='local-media' src='{local_media_url(video_id)}' controls "
+        "preload='metadata' playsinline style='width:100%; max-height:60vh; "
+        "border-radius:8px; background:#000; margin-bottom:20px;'></video>"
+        + _LOCAL_PLAYER_JS
+    )
 
 
 def _start_generation(video_id: str, kind: str, build_fn) -> dict:
@@ -7540,10 +7899,13 @@ def build_chat_handoff_prompt(video_id: str, digests_dir: Path) -> str:
         artifacts_phrase = ", ".join(have[:-1]) + ", and " + have[-1]
 
     parts: List[str] = [
-        f"I just read a distilled summary of a YouTube video. Below is the "
-        f"{artifacts_phrase}. I have a follow-up question.",
+        f"I just read a distilled summary of a "
+        f"{'recording' if is_local_video_id(video_id) else 'YouTube video'}. "
+        f"Below is the {artifacts_phrase}. I have a follow-up question.",
         "",
-        f"Source: https://www.youtube.com/watch?v={video_id}",
+        (f"Source: a local recording ({video_id})"
+         if is_local_video_id(video_id)
+         else f"Source: https://www.youtube.com/watch?v={video_id}"),
         "",
     ]
     if digest_md.exists():
@@ -10181,7 +10543,9 @@ def cmd_serve(args) -> int:
             # Refresh metadata: re-probe yt-dlp for the current title,
             # thumbnail, channel info. Useful when a YouTube creator
             # renames the video after upload (A/B testing titles is
-            # common for data-driven creators).
+            # common for data-driven creators). There's nothing to
+            # re-probe for a local recording, so the button is dropped.
+            + ("" if is_local_video_id(video_id) else
             f"<form method='post' action='/digests/{h(video_id)}/refresh-metadata' "
             "style='display:inline;' "
             "onsubmit=\"this.querySelector('button').disabled=true;"
@@ -10189,8 +10553,8 @@ def cmd_serve(args) -> int:
             "<button type='submit' class='discuss-btn-secondary' "
             "title='Re-probe YouTube and update title, thumbnail, channel "
             "info. Useful when a creator renames their video after upload.'>"
-            "Refresh metadata</button></form>"
-            "</div>"
+            "Refresh metadata</button></form>")
+            + "</div>"
             f"<textarea id='page-md-source' hidden aria-hidden='true'>"
             f"{h(md_source)}</textarea>"
             "<hr style='margin: 24px 0 12px; border: none; "
@@ -10215,6 +10579,7 @@ def cmd_serve(args) -> int:
             + "<hr style='margin: 16px 0 32px; border: none; "
             "border-top: 1px solid var(--border);'>"
             + audio
+            + _local_player(video_id, digests_dir)
             + rendered
             + bottom_actions
         )
@@ -10300,7 +10665,11 @@ def cmd_serve(args) -> int:
             nav + _COPY_BUTTON_JS + poll_js
             + "<hr style='margin: 16px 0 32px; border: none; "
             "border-top: 1px solid var(--border);'>"
-            + audio + rendered + bottom_actions
+            # The takeaway carries timestamp links too, so a local recording
+            # gets its player here as well — without it, clicking one
+            # navigates away from the prose to a bare video file.
+            + audio + _local_player(video_id, digests_dir)
+            + rendered + bottom_actions
         )
         return page(body, title=f"Takeaway · {video_id}",
                     current=f"digest:{video_id}",
@@ -10586,6 +10955,12 @@ def cmd_serve(args) -> int:
         digest_md = digests_dir / video_id / "digest.md"
         if not digest_md.exists():
             abort(404)
+        if is_local_video_id(video_id):
+            # Nothing to probe: a local recording's title and date came from
+            # the file, not from a service that can change them underneath us.
+            return redirect(
+                f"/digests/{video_id}/?msg=local+recording+has+no+remote+metadata"
+            )
 
         # Probe via yt-dlp with the user's configured cookies (paywalled
         # videos won't resolve otherwise).
@@ -10725,6 +11100,25 @@ def cmd_serve(args) -> int:
         if not target.exists():
             abort(404)
         return send_from_directory(ch_dir, f"{channel_id}.jpg")
+
+    @app.route("/digests/<video_id>/media.mp4")
+    def digest_media(video_id):
+        """Stream a local recording's staged MP4.
+
+        Only local digests have a copy worth streaming — YouTube digests
+        link to YouTube, and exposing their cached download would turn the
+        reader into a mirror of someone else's video. conditional=True is
+        what enables Range requests, and Range is what makes a `#t=<n>`
+        timestamp link seek instead of downloading the whole file first.
+        """
+        if not _LOCAL_ID_SAFE_RE.match(video_id):
+            abort(404)
+        cache_dir = digests_dir / video_id / "downloads" / video_id
+        if not (cache_dir / f"{video_id}.mp4").exists():
+            abort(404)
+        return send_from_directory(
+            cache_dir, f"{video_id}.mp4", conditional=True,
+        )
 
     @app.route("/digests/<video_id>/slides.pptx")
     def download_slides(video_id):
@@ -11426,6 +11820,72 @@ def cmd_digest(args) -> int:
     return 0
 
 
+def cmd_local(args) -> int:
+    """yt2md local <file...> — ingest local recordings into the library.
+
+    Each file becomes a first-class digest (own ID, own directory, panel /
+    takeaway / transcript / search / export all apply). Runs the files
+    sequentially rather than in parallel: the pipeline is already
+    CPU-saturating on frame extraction, and serialising keeps the cost
+    output readable.
+    """
+    files: list = []
+    for raw in args.files:
+        path = Path(raw).expanduser()
+        if path.is_dir():
+            files += sorted(
+                f for f in path.iterdir()
+                if f.suffix.lower() in MEDIA_EXTS
+            )
+        else:
+            files.append(path)
+    missing = [f for f in files if not f.exists()]
+    if missing:
+        print("Not found:")
+        for f in missing:
+            print(f"  {f}")
+        return 1
+    if not files:
+        print("No media files found.")
+        return 1
+    if args.srt and len(files) != 1:
+        print("--srt applies to a single recording; pass one file with it.")
+        return 1
+    if args.title and len(files) != 1:
+        print("--title applies to a single recording; pass one file with it.")
+        return 1
+
+    results: list = []
+    for f in files:
+        try:
+            result = digest_local_recording(
+                f,
+                srt=Path(args.srt).expanduser() if args.srt else None,
+                title=args.title,
+                slides=args.slides,
+                blocking=args.wait or len(files) > 1,
+                source="local",
+            )
+        except Exception as e:
+            # One unreadable file must not cost the rest of the folder.
+            result = {"video_id": "", "status": "failed", "error": str(e)}
+        result["file"] = str(f)
+        results.append(result)
+        if not args.json:
+            status = result["status"]
+            note = {
+                "exists": "already digested",
+                "blocked": result.get("reason", "blocked"),
+                "started": f"started (pid {result.get('job_id')})",
+                "done": "done",
+                "failed": f"FAILED: {result.get('error')}",
+            }.get(status, status)
+            print(f"  {result['video_id'] or '-'}  {f.name} — {note}")
+    if args.json:
+        _maybe_print_json(results, as_json=True)
+    return 1 if any(r["status"] == "failed" for r in results) else 0
+
+
 def cmd_topics(args) -> int:
     """yt2md topics — list the topic taxonomy across the library."""
     topics = list_topics(
@@ -11741,6 +12201,27 @@ def cmd_mcp(args) -> int:
         return globals()["digest_video"](url, blocking=False)
 
     @mcp.tool()
+    def digest_local_recording(path: str, title: str = "") -> dict:
+        """Ingest a local recording (MP4/MOV/M4A/...) from the user's disk
+        into the library — the same pipeline as digest_video, for a file
+        instead of a URL. Non-blocking: returns a job handle immediately;
+        the pipeline takes 5-10 minutes, plus Whisper transcription time
+        when the recording has no SRT alongside it.
+
+        `path` must be a file the user has pointed you at. The recording is
+        identified by content, so re-ingesting the same file — even renamed
+        or moved — returns the existing digest instead of paying twice.
+
+        Returns one of:
+            {video_id, status: "exists", digest: <full digest JSON>}
+            {video_id, job_id, status: "started", log_path}
+            {video_id, status: "blocked", reason}
+        """
+        return globals()["digest_local_recording"](
+            Path(path), title=title, blocking=False,
+        )
+
+    @mcp.tool()
     def generate_panel(video_id: str) -> dict:
         """Generate the panel discussion for a digested video. Non-
         blocking: runs in a background thread. Poll with job_status
@@ -11939,7 +12420,7 @@ def _subcommand_main(argv: List[str]) -> int:
     list_p.add_argument("-q", default="", help="Substring match on title")
     list_p.add_argument("--topic", default="", help="Exact-match on a topic tag")
     list_p.add_argument("--source", default="",
-                        choices=("", "subscription", "oneoff", "meta", "playlist"),
+                        choices=("", "subscription", "oneoff", "meta", "playlist", "local"),
                         help="Provenance filter")
     list_p.add_argument("--saved", action="store_true",
                         help="Only digests marked saved")
@@ -12014,6 +12495,27 @@ def _subcommand_main(argv: List[str]) -> int:
     digest_p.add_argument("--json", action="store_true", help="Emit JSON")
     digest_p.set_defaults(func=cmd_digest)
 
+    local_p = sub.add_parser(
+        "local",
+        help="Ingest local recordings (MP4/MOV/...) into the library, "
+             "transcribing with Whisper when no SRT is supplied",
+    )
+    local_p.add_argument("files", nargs="+",
+                         help="Media files, or directories to scan (non-recursive)")
+    local_p.add_argument("--srt", default="",
+                         help="Transcript for the recording (single file only). "
+                              "Omit to transcribe with Whisper.")
+    local_p.add_argument("--title", default="",
+                         help="Title override (single file only; otherwise each "
+                              "recording is titled from its filename)")
+    local_p.add_argument("--slides", action="store_true",
+                         help="Also build slide decks (adds vision cost)")
+    local_p.add_argument("--wait", action="store_true",
+                         help="Block until the pipeline finishes. Implied when "
+                              "more than one file is given.")
+    local_p.add_argument("--json", action="store_true", help="Emit JSON")
+    local_p.set_defaults(func=cmd_local)
+
     topics_p = sub.add_parser("topics", help="Show the topic taxonomy")
     topics_p.add_argument("--min-digests", type=int, default=1,
                           help="Only show tags with at least N digests")
@@ -12068,7 +12570,7 @@ def main():
     # invokes yt2md watch / serve / doctor.
     if len(sys.argv) > 1 and sys.argv[1] in (
         "watch", "playlist", "serve", "doctor", "mcp",
-        "list", "read", "search", "digest", "topics", "retrofit-topics",
+        "list", "read", "search", "digest", "local", "topics", "retrofit-topics",
         "transcript", "export",
         "project-instructions", "refresh-pricing",
     ):
@@ -12110,11 +12612,19 @@ def main():
     ap.add_argument("--no-tagging", action="store_true",
                     help="Skip the LLM topic-tagging step. Tags drive the agent API's "
                          "topic filter; skip when iterating on the pipeline locally.")
-    ap.add_argument("--source", choices=("oneoff", "subscription", "meta", "playlist"),
+    ap.add_argument("--source", choices=("oneoff", "subscription", "meta", "playlist", "local"),
                     default="oneoff",
                     help="Provenance tag stamped into digest_meta. Defaults to 'oneoff' "
                          "(direct CLI / one-off web route). The watch run loop passes "
-                         "'subscription'; meta-digest runs pass 'meta'; `yt2md playlist` backfills pass 'playlist'.")
+                         "'subscription'; meta-digest runs pass 'meta'; `yt2md playlist` backfills pass 'playlist'; "
+                         "`yt2md local` passes 'local'.")
+    ap.add_argument("--title", default="",
+                    help="Title for a local recording. Defaults to a tidied-up "
+                         "filename. Ignored for YouTube URLs (yt-dlp knows the title).")
+    ap.add_argument("--upload-date", dest="upload_date", default="",
+                    help="Recording date as YYYYMMDD, used for sorting and for the "
+                         "'as of' framing in the takeaway prompt. Defaults to the "
+                         "file's mtime. Ignored for YouTube URLs.")
     ap.add_argument("--digest-model",
                     default=os.environ.get("YT2MD_DIGEST_MODEL") or "claude-sonnet-4-6",
                     help="Claude model for the digest (default: claude-sonnet-4-6). "
@@ -12231,17 +12741,57 @@ def main():
         print(f"      mp4: {video_path}")
         print(f"      srt: {srt_path} (lang: {source_lang})")
     else:
-        video_path = Path(args.video)
+        video_path = Path(args.video).expanduser()
         if not video_path.exists():
             sys.exit(f"Video not found: {video_path}")
-        if args.srt is None:
-            sys.exit("SRT path is required when 'video' is a local file.")
-        srt_path = Path(args.srt)
-        if not srt_path.exists():
-            sys.exit(f"SRT not found: {srt_path}")
-        # Local-file path: caller didn't tell us the language; assume English.
-        # Override with --source-lang if you're digesting a non-English local SRT.
+        # Local-file path: caller didn't tell us the language; assume English
+        # unless an SRT filename or Whisper says otherwise. Override with
+        # --source-lang for a non-English local SRT.
         source_lang = args.source_lang or "en"
+        if args.srt is not None:
+            srt_path = Path(args.srt).expanduser()
+            if not srt_path.exists():
+                sys.exit(f"SRT not found: {srt_path}")
+        else:
+            # No SRT given. Reuse one cached next to the video (a re-run of a
+            # staged recording), else transcribe. A local recording has no
+            # captions to fall back on, so Whisper is the only transcript
+            # source — this is the same fallback fetch_youtube uses.
+            # Skip empty files: they are never a usable transcript.
+            cached_srt = sorted(
+                f for f in video_path.parent.glob(f"{video_path.stem}.*.srt")
+                if f.stat().st_size > 0
+            )
+            if cached_srt:
+                srt_path = cached_srt[0]
+                suffix = srt_path.stem[len(video_path.stem) + 1:]
+                source_lang = args.source_lang or suffix or "en"
+                print(f"[0/5] Using cached transcript: {srt_path.name}")
+            elif args.no_whisper:
+                sys.exit(
+                    "No SRT given and --no-whisper is set. Pass an SRT path "
+                    "or drop --no-whisper to transcribe with Whisper."
+                )
+            else:
+                print(f"[0/5] No transcript given — transcribing with Whisper "
+                      f"({args.whisper_model})...")
+                _whisper_t0 = _time.monotonic()
+                srt_path, detected = _transcribe_with_whisper(
+                    video_path, video_path.parent, video_path.stem,
+                    model_name=args.whisper_model,
+                )
+                timings["whisper"] = round(_time.monotonic() - _whisper_t0, 3)
+                source_lang = args.source_lang or detected or "en"
+                fetch_meta["used_whisper"] = True
+                fetch_meta["whisper_model"] = args.whisper_model
+                print(f"      srt: {srt_path} (lang: {source_lang})")
+        video_title = args.title or title_from_filename(video_path)
+        upload_date = args.upload_date or None
+        # A staged recording is served back by the reader, so its timestamps
+        # can deep-link into the local MP4. A loose file digested in place
+        # isn't reachable over HTTP — leave the links as plain text.
+        if is_local_video_id(video_path.stem):
+            video_url = local_media_url(video_path.stem)
 
     base = video_path.stem
     digest_path = args.output if args.output is not None else Path(f"{base}_digest.md")
@@ -12254,12 +12804,23 @@ def main():
     else:
         deck_path = None
 
+    # Audio-only recordings have no frames: digest the transcript alone.
+    has_video = has_video_stream(video_path)
+    if not has_video:
+        if args.deck_only:
+            sys.exit(f"No video stream in {video_path.name}: can't build slides.")
+        if deck_path is not None:
+            print("[!] Audio-only recording, so slides are skipped.")
+            deck_path = None
+
     # Frame extraction is needed only when building slides OR when vision
     # picking is enabled (to supply the frame pool for vision_pick_frames).
     # Compute vision capability now so we can decide before spawning ffmpeg.
     _vision_backend_for_gate = select_backend(for_vision=True)
     _vision_capable = getattr(_vision_backend_for_gate, "vision_supported", False)
-    need_frames = deck_path is not None or (not args.no_vision and _vision_capable)
+    need_frames = has_video and (
+        deck_path is not None or (not args.no_vision and _vision_capable)
+    )
 
     workdir = Path(tempfile.mkdtemp(prefix="v2d_"))
     scene_dir = workdir / "scene"
@@ -12301,7 +12862,8 @@ def main():
             timings["frames"] = round(_time.monotonic() - _frames_t0, 3)
         else:
             frames = []
-            print("[1-2/5] Frame extraction skipped (no --slides, no vision)")
+            why = "no --slides, no vision" if has_video else "audio-only"
+            print(f"[1-2/5] Frame extraction skipped ({why})")
 
         print(f"[3/5] Parsing SRT: {srt_path.name}")
         segments = parse_srt(srt_path)
@@ -12382,7 +12944,7 @@ def main():
                   f"cost: ${digest_log_entry['cost_usd']:.4f}")
 
             vision_picks = None
-            if not args.no_vision:
+            if has_video and not args.no_vision:
                 # Vision routing: even if the text/parse backend is PTY (no
                 # vision), select_backend(for_vision=True) will return the API
                 # backend if a key is available — hybrid mode without a separate
