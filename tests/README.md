@@ -16,10 +16,10 @@ match table.
 
 ### Workflow
 
-1. **Regenerate the deck** for the fixture's video. From the web reader:
-   open `http://localhost:7682/digests/<video_id>/`, delete the existing
-   `slides.pptx` (or use the Generate slides button if it doesn't exist),
-   wait for the async job to finish.
+1. **Regenerate the deck** for the fixture's video. Delete
+   the existing `~/yt2md/digests/<video_id>/slides.pptx`, then run
+   `uv run yt2md generate <video_id> slides`, or press Generate slides in
+   the Mac app.
 2. **Run the comparison**:
    ```bash
    uv run python tests/compare_slides.py \

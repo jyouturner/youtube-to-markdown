@@ -4,7 +4,8 @@
     uv run python tests/check_engine.py desktop/dist/yt2md.app   # the packaged engine
 
 Free and self-contained: it builds a throwaway library with a short generated
-clip, and answers every Claude call from a stub server on this machine, so it
+clip, and answers every LLM call and every request for a provider's pricing page
+from a stub server on this machine, so it
 never reads ~/yt2md, never loads a .env and can't spend anything. Needs ffmpeg.
 Takes about a minute.
 """
@@ -38,21 +39,115 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
-# ---- a stand-in for the Anthropic API ----
+# ---- a stand-in for the Anthropic, OpenAI and Gemini APIs ----
+
+def loose(schema):
+    """Parts of a JSON schema that OpenAI's strict mode would refuse."""
+    if isinstance(schema, list):
+        return [x for s in schema for x in loose(s)]
+    if not isinstance(schema, dict):
+        return []
+    out = [k for k in ("$ref", "$defs", "default") if k in schema]
+    if "properties" in schema and (schema.get("additionalProperties") is not False
+                                   or schema.get("required") != list(schema["properties"])):
+        out.append("properties")
+    return out + [x for v in schema.values() for x in loose(v)]
+
+
+def google(model, into, out, cached):
+    cells = "".join(f"<tr>\n<td>\n\n{name}\n\n</td>\n<td>\n\nFree of charge\n\n</td>\n"
+                    f"<td>\n\n{price}\n\n</td>\n</tr>\n" for name, price in (
+                        ("Input price", into), ("Output price (including thinking tokens)", out),
+                        ("Context caching price", cached)))
+    return (f"## {model} {{#{model}}}\n\n*[`{model}`](/docs/models/{model})*\n\nStandard\n\n"
+            "<table>\n<tr>\n<th>\nFeature\n</th>\n<th>\nFree Tier\n</th>\n<th>\n"
+            f"Paid Tier, per 1M tokens in USD\n</th>\n</tr>\n{cells}</table>\n\n")
+
+
+# The providers' pricing pages, cut down to a few models.
+PAGES = {
+    "anthropic": """
+| Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |
+| --- | --- | --- | --- | --- | --- |
+| Claude Opus 5.6 | $4 / MTok | $5 / MTok | $8 / MTok | $0.20 / MTok<sup>2</sup> | $20 / MTok |
+| Claude Opus 5 | $5 / MTok | $6.25 / MTok | $10 / MTok | $0.50 / MTok | $25 / MTok |
+| Claude Opus 4.7 | $5 / MTok | $6.25 / MTok | $10 / MTok | $0.50 / MTok | $25 / MTok |
+| Claude Sonnet 4.6 | $3 / MTok | $3.75 / MTok | $6 / MTok | $0.30 / MTok | $15 / MTok |
+| Claude Haiku 4.5 | $1 / MTok | $1.25 / MTok | $2 / MTok | $0.10 / MTok | $5 / MTok |
+
+| Model | Batch input | Batch output |
+| --- | --- | --- |
+| Claude Sonnet 4.6 | $1.50 / MTok | $7.50 / MTok |
+""",
+    "openai": """
+Above 272,000 input tokens, Long rates apply.
+
+### Standard pricing data
+
+| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Long context input | Long context output | Long context cached input | Long context 30m write |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gpt-6.3-astra | $8.00 | $40.00 | $0.40 | $10.00 | $16.00 | $60.00 | $0.80 | $20.00 |
+| gpt-6.2-sol | $2.00 | $10.00 | $0.10 | $2.50 | $4.00 | $15.00 | $0.20 | $5.00 |
+| gpt-6-luna | $0.10 | $0.50 | $0.01 | $0.125 | $0.20 | $0.75 | $0.02 | $0.25 |
+
+### Batch pricing data
+
+| Model | Input | Output |
+| --- | --- | --- |
+| gpt-6.2-sol | $1.00 | $5.00 |
+""",
+    "gemini": google("gemini-helium", "$1.50", "$7.50", "$0.075")
+    + google("gemini-4-carbon", "$4.00", "$20.00", "$0.20")
+    + google("gemini-3.5-flash-lite", "$0.30", "$2.50", "$0.03")
+    + google("gemini-3.6-flash", *(
+        f"${a} through December 31, 2098.   \n${b} starting January 1, 2099."
+        for a, b in (("0.75", "1.50"), ("3.75", "7.50"), ("0.075", "0.15")))),
+}
+
 
 class Stub(http.server.BaseHTTPRequestHandler):
     delay = 0.0
     calls = 0
+    seen = []      # (provider, model, has an image) of OpenAI and Gemini calls
+    problems = []  # what the real APIs would have refused
 
     def log_message(self, *a):
         pass
+
+    def reply(self, body, status=200):
+        out = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        try:
+            self.wfile.write(out)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        """The pricing pages, and the model lists, which is how a key is checked."""
+        if self.path.startswith("/prices/"):
+            out = PAGES[self.path.split("/")[-1]].encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            return self.wfile.write(out)
+        key = (self.headers.get("x-api-key") or self.headers.get("x-goog-api-key")
+               or self.headers.get("Authorization") or "")
+        if "good" in key:
+            return self.reply({"data": [], "models": [], "has_more": False})
+        if "v1beta" in self.path:
+            return self.reply({"error": {"code": 400, "message": "API key not valid."}}, 400)
+        self.reply({"type": "error", "error": {
+            "type": "authentication_error", "message": f"Incorrect key {key}"}}, 401)
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         Stub.calls += 1
         time.sleep(Stub.delay)
         blob = json.dumps(req)
-        if "start_time" in blob and "overview" in blob and "output" in blob:
+        if '"start_time": {' in blob:  # the digest's answer format
             text = json.dumps({"title": "Stub clip", "overview": "An overview.", "topics": [
                 {"title": "First part", "start_time": 0.0, "summary": "It starts.",
                  "key_points": ["One", "Two"]},
@@ -65,18 +160,27 @@ class Stub(http.server.BaseHTTPRequestHandler):
             text = json.dumps({"tags": [{"tag": "stub-topic", "is_new": True}], "reason": ""})
         else:
             text = "Stub prose about the clip, see [0:06](/x/media.mp4#t=6)."
-        out = json.dumps({
+        if "responses" in self.path:
+            form = (req.get("text") or {}).get("format") or {}
+            Stub.seen.append(("openai", req["model"], "input_image" in blob))
+            Stub.problems += loose(form.get("schema"))
+            return self.reply({"status": "completed", "output": [
+                {"type": "reasoning", "summary": []},
+                {"type": "message", "content": [{"type": "output_text", "text": text}]}],
+                "usage": {"input_tokens": 1000, "output_tokens": 500,
+                          "input_tokens_details": {"cached_tokens": 400}}})
+        if "v1beta" in self.path:
+            Stub.seen.append(("gemini", self.path.split("/")[-1].split(":")[0],
+                              "inlineData" in blob))
+            Stub.problems += loose(req["generationConfig"].get("responseJsonSchema"))
+            return self.reply({"candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"text": "thinking aloud", "thought": True}, {"text": text}]}}],
+                "usageMetadata": {"promptTokenCount": 1000, "cachedContentTokenCount": 400,
+                                  "candidatesTokenCount": 200, "thoughtsTokenCount": 300}})
+        self.reply({
             "id": "msg_1", "type": "message", "role": "assistant", "model": req["model"],
             "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
-            "stop_sequence": None, "usage": {"input_tokens": 100, "output_tokens": 50}}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(out)))
-        self.end_headers()
-        try:
-            self.wfile.write(out)
-        except OSError:
-            pass
+            "stop_sequence": None, "usage": {"input_tokens": 100, "output_tokens": 50}})
 
 
 stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
@@ -134,7 +238,7 @@ rec = tmp / "recordings"
 rec.mkdir()
 data.mkdir()
 ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-for n, name in enumerate(("clip one", "clip two", "clip three")):
+for n, name in enumerate(("clip one", "clip two", "clip three", "openai", "gemini")):
     subprocess.run(
         [ffmpeg, "-v", "error", "-f", "lavfi", "-i",
          f"testsrc=duration={12 + n}:size=640x360:rate=10", "-f", "lavfi", "-i",
@@ -146,6 +250,7 @@ subprocess.run(
      "-f", "lavfi", "-i", "sine=duration=7", "-shortest", "-c:v", "libvpx-vp9", "-deadline",
      "realtime", "-cpu-used", "8", "-c:a", "libopus", str(rec / "short.webm")], check=True)
 (rec / "notes.txt").write_text("not a recording")
+# "api" is what Anthropic was called before there were other providers.
 (data / "settings.json").write_text(json.dumps({"llm_backend": "api", "tts_provider": "macos"}))
 
 # As bare as the environment a double-clicked app gets.
@@ -155,6 +260,9 @@ env = {
     "PYTHON_DOTENV_DISABLED": "1", "ANTHROPIC_ADMIN_KEY": "",
     "ANTHROPIC_API_KEY": "sk-ant-stub-key-for-checks-0000",
     "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{stub.server_port}",
+    "OPENAI_BASE_URL": f"http://127.0.0.1:{stub.server_port}/v1",
+    "GEMINI_BASE_URL": f"http://127.0.0.1:{stub.server_port}/v1beta",
+    "YT2MD_PRICES_BASE": f"http://127.0.0.1:{stub.server_port}/prices",
 }
 if BUNDLE:
     env.update(YT2MD_TOOLS_DIR=str(BUNDLE / "bin"), PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
@@ -182,6 +290,13 @@ try:
     addrs = subprocess.run(["lsof", "-nP", "-a", "-p", str(e.proc.pid), "-iTCP", "-sTCP:LISTEN"],
                            capture_output=True, text=True, env={"PATH": "/usr/sbin:/usr/bin"}).stdout
     check("listens on this Mac only", "127.0.0.1:" in addrs and "*:" not in addrs, addrs)
+
+    check("serves no website", e.call("/")[0] == 404)
+    for gone in ("serve", "mcp"):
+        r = subprocess.run([PYTHON, str(SCRIPT), gone], env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=60)
+        check(f"yt2md {gone} says it's gone", r.returncode == 1 and "has been removed" in r.stderr,
+              r.stderr[-300:])
 
     print("Finding programs without PATH")
     tools = e.call("/setup")[1]["tools"]
@@ -389,13 +504,262 @@ print(json.dumps([yt.run({"quiet": True}, lambda ydl: len(ydl.cookiejar)),
     check("a refused download is tried again, others aren't",
           tries == [[True, 3], [False, 6], [False, 1]], tries)
 
+    print("Prices from the providers' pages")
+    def labels(s, key="panel_model"):
+        return {m["id"]: m["label"] for m in s["model_options"][key]}
+    now = time.localtime()
+    today = f"{now.tm_mday} {time.strftime('%B %Y', now)}"
+    s = e.call("/settings/refresh-prices", {})[1]
+    check("says where prices come from and when they were read", s["prices"]["text"] ==
+          f"From Anthropic's pricing page, read {today}." and not s["prices"]["problem"]
+          and s["prices"]["url"].startswith("https://"), s["prices"])
+    check("lists the page's models with their prices", labels(s) == {
+        "": "Recommended: claude-opus-4-7 ($5 / $25)", "claude-opus-5-6": "claude-opus-5-6 ($4 / $20)",
+        "claude-opus-5": "claude-opus-5 ($5 / $25)", "claude-opus-4-7": "claude-opus-4-7 ($5 / $25)",
+        "claude-sonnet-4-6": "claude-sonnet-4-6 ($3 / $15)",
+        "claude-haiku-4-5": "claude-haiku-4-5 ($1 / $5)"}, labels(s))
+    page = PAGES["anthropic"]
+    was = e.call("/estimate", {"path": three})[1]["est_usd"]
+    PAGES["anthropic"] = re.sub(r".*Opus 4.7.*\n", "", page).replace(
+        "| $3 /", "| $4 /").replace("| $15 /", "| $30 /")
+    s = e.call("/settings/refresh-prices", {})[1]
+    check("a new price is used", labels(s)["claude-sonnet-4-6"].endswith("($4 / $30)"), labels(s))
+    check("a dropped model gives way to the newest of its family",
+          labels(s)[""] == "Recommended: claude-opus-5-6 ($4 / $20)", labels(s))
+    now_usd = e.call("/estimate", {"path": three})[1]["est_usd"]
+    check("estimates follow", now_usd != was, (was, now_usd))
+    for what, broken in (("changed", "<html>New design</html>"),
+                         ("absurd", re.sub(r"\$(\d)", r"$9\1", page))):
+        PAGES["anthropic"] = broken
+        kept = e.call("/settings/refresh-prices", {})[1]
+        check(f"{what} page: old prices stay and it says so", labels(kept) == labels(s)
+              and "couldn't be read" in kept["prices"]["problem"]
+              and today in kept["prices"]["text"], kept["prices"])
+    PAGES["anthropic"] = page
+    s = e.call("/settings/refresh-prices", {})[1]
+    check("and it recovers", not s["prices"]["problem"]
+          and labels(s)["claude-sonnet-4-6"].endswith("($3 / $15)"), s["prices"])
+
+    print("Saving mode")
+    def change():
+        return e.call("/status")[1]["model_change"]
+    check("the dropped model was noted, and that it came back",
+          len(json.loads((data / "model_changes.json").read_text())["changes"]) == 2)
+    e.call("/model-change/seen", {})
+    check("a note is shown once", change() is None)
+    check("off until asked for", s["values"]["saving_mode"] == "off" and not s["saving"]["on"])
+    s = e.call("/settings", {"saving_mode": "on"})[1]
+    check("a lower price per token isn't enough if the job costs more", s["saving"]["on"]
+          and "Nothing cheaper" in s["saving"]["text"] and change() is None
+          and "opus-4-7" in labels(s)[""], s["saving"])
+    e.call("/settings", {"saving_mode": "off", "digest_model": "claude-sonnet-4-6"})
+    PAGES["anthropic"] = page.replace("| $4 / MTok | $5 /", "| $2 / MTok | $2.5 /").replace(
+        "$20 / MTok |", "$10 / MTok |").replace("| Claude Haiku 4.5", "| Claude Haiku 5.5 | $0.10 / "
+        "MTok | $0.125 / MTok | $0.20 / MTok | $0.01 / MTok | $0.50 / MTok |\n| Claude Sonnet 5.6 "
+        "| $1 / MTok | $1.25 / MTok | $2 / MTok | $0.10 / MTok | $5 / MTok |\n| Claude Haiku 4.5")
+    s = e.call("/settings/refresh-prices", {})[1]
+    check("while off it says what it would do", "opus-4-7" in labels(s)[""] and change() is None
+          and s["saving"]["text"].startswith("If you turn it on: the panel uses claude-opus-5-6 "
+                                             "instead of claude-opus-4-7"), s["saving"])
+    def typical(s):  # what a typical video costs, without and with slides
+        return [float(x) for x in re.findall(r"\$(\d+\.\d+)", json.dumps(s["api_keys"][0]))[:2]]
+    before = typical(s)
+    s = e.call("/settings", {"saving_mode": "on"})[1]
+    check("on: cheaper models of the same family are used", "opus-5-6" in labels(s)[""]
+          and "topic tagging and slide finder use claude-haiku-5-5 instead of claude-haiku-4-5"
+          in s["saving"]["text"], s["saving"])
+    check("a model the user chose stays", s["values"]["digest_model"] == "claude-sonnet-4-6"
+          and "sonnet-5-6 instead" not in s["saving"]["text"].split(";")[0], s["saving"])
+    after = typical(s)
+    check("a typical video gets cheaper", len(before) == len(after) == 2
+          and after[0] < before[0] and after[1] < before[1], (before, after))
+    note = change()
+    check("the app is told what changed and what it saves", note
+          and "The panel uses claude-opus-5-6 instead of claude-opus-4-7" in note["text"]
+          and " less for a typical video with slides." in note["text"]
+          and note["text"] == s["saving"]["text"]
+          and s["saving"]["last"].startswith("Since "), note)
+    e.call("/model-change/seen", {})
+    s = e.call("/settings", {"saving_mode": "off", "digest_model": ""})[1]
+    check("off again: back to the usual models, and it says so", "opus-4-7" in labels(s)[""]
+          and "claude-opus-4-7 instead of claude-opus-5-6" in change()["text"]
+          and " more for " in change()["text"], change())
+    e.call("/model-change/seen", {})
+    PAGES["anthropic"] = page
+    e.call("/settings/refresh-prices", {})
+    kept = (data / "settings.json").read_text()
+    old = {k: v for k, v in json.loads(kept).items() if k != "saving_mode"}
+    (data / "settings.json").write_text(json.dumps({
+        **old, "digest_model": "claude-sonnet-4-6", "panel_model": "claude-opus-5"}))
+    v = e.call("/settings")[1]["values"]
+    check("a default saved by an older version isn't taken for a choice",
+          (v["digest_model"], v["panel_model"]) == ("", "claude-opus-5"), v)
+    (data / "settings.json").write_text(kept)
+
+    print("OpenAI and Gemini")
+    check("a wrong key is refused", e.call("/settings/api-key", {
+        "provider": "openai", "key": "sk-proj-wrong-key-000000"}) ==
+        (400, {"error": "OpenAI didn't accept this API key."}))
+    check("a key never goes to another company", "Anthropic" in e.call("/settings/api-key", {
+        "provider": "openai", "key": "sk-ant-good-0000000000000"})[1]["error"])
+    e.call("/settings", {"llm_backend": "openai"})
+    check("a provider without a key says so", "OpenAI" in e.call("/setup")[1]["llm"]["reason"])
+    for provider, key, model, usd in (
+            # 600 new, 400 cached and 500 output tokens each. The digest model
+            # writes, picks pictures and does the takeaway; then panel, tags.
+            ("openai", "sk-proj-good-key-000000000", "gpt-6.2-sol",
+             3 * (600 * 2 + 400 * .1 + 500 * 10) + (600 * 8 + 400 * .4 + 500 * 40)
+             + (600 * .1 + 400 * .01 + 500 * .5)),
+            ("gemini", "AIzagood00000000000000000000", "gemini-helium",
+             3 * (600 * 1.5 + 400 * .075 + 500 * 7.5) + (600 * 4 + 400 * .2 + 500 * 20)
+             + (600 * .3 + 400 * .03 + 500 * 2.5))):
+        code, s = e.call("/settings/api-key", {"provider": provider, "key": key})
+        check(f"{provider}: key saved and masked", code == 200 and key not in json.dumps(s)
+              and next(k for k in s["api_keys"] if k["id"] == provider)["saved"], s)
+        # A Claude model left in settings must not reach another provider.
+        e.call("/settings", {"llm_backend": provider, "digest_model": "claude-sonnet-4-6"})
+        s = e.call("/settings")[1]
+        check(f"{provider}: another provider's model isn't offered",
+              s["values"]["digest_model"] == "" and s["model_options"]["digest_model"][0]
+              ["label"].startswith(f"Recommended: {model} ($"), s)
+        est = e.call("/estimate", {"path": str(rec / f"{provider}.mp4")})[1]
+        check(f"{provider}: estimate", est["basis"] == "a typical video"
+              and est["llm"]["backend"] == provider, est)
+        give_transcript(est["video_id"])
+        Stub.seen.clear()
+        done = e.wait_job(e.call("/digest", {"path": str(rec / f"{provider}.mp4"),
+                                             "confirm": True})[1]["job"])
+        docs = e.call(f"/digests/{est['video_id']}")[1]["documents"]
+        check(f"{provider}: digest, panel and takeaway", done["phase"] == "done" and
+              set(docs) == {"digest", "panel", "takeaway"}
+              and "thinking aloud" not in json.dumps(docs), (done, list(docs)))
+        check(f"{provider}: every call went to it", len(Stub.seen) == 5
+              and {c[0] for c in Stub.seen} == {provider} and any(c[2] for c in Stub.seen),
+              Stub.seen)
+        rows = [json.loads(x) for x in (data / "logs/llm_usage.jsonl").read_text().splitlines()]
+        got = sum(r["cost_usd"] for r in rows if r["video_id"] == est["video_id"])
+        check(f"{provider}: cost", abs(got - usd / 1e6) < 1e-4, (got, usd / 1e6))
+    check("answer formats both accept", not Stub.problems, Stub.problems)
+    code = """
+import datetime, json, os, sys, threading, http.server, time, types
+sys.path.insert(0, sys.argv[1])
+import youtube_to_markdown as y
+from pydantic import BaseModel
+time.sleep = lambda s: None
+class Answer(BaseModel):
+    title: str = "x"
+script, bodies = [], []
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        status, body = script.pop(0)
+        out = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+os.environ["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{srv.server_port}"
+os.environ["OPENAI_BASE_URL"] = os.environ["GEMINI_BASE_URL"] = f"http://127.0.0.1:{srv.server_port}"
+def run(b, answers, parse=False, model="m"):
+    script[:], bodies[:] = answers, []
+    kw = dict(system="s", user_text="u", model=model, max_tokens=100)
+    try:
+        r = b.parse(schema=Answer, **kw)[0].title if parse else b.text(**kw)[0]
+    except y.LLMError as e:
+        r = "error: " + str(e)
+    return [r, len(bodies)]
+o, g = y.OpenAIBackend("k"), y.GeminiBackend("k")
+def oa(text, **kw):
+    return (200, {"status": "completed", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": text}]}], **kw})
+def ge(text, why="STOP"):
+    return (200, {"candidates": [{"finishReason": why, "content": {"parts": [{"text": text}]}}]})
+def an(text, why="end_turn"):
+    return (200, {"id": "x", "type": "message", "role": "assistant", "model": "m", "stop_reason": why,
+        "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
+        "content": [{"type": "text", "text": text}] if text else []})
+def room(model):
+    return run(a, [an("fine")], model=model)[0], bodies[0]["max_tokens"]
+a = y.AnthropicAPIBackend("k")
+def input_price(model, day):
+    class D(datetime.date):
+        today = classmethod(lambda c: datetime.date.fromisoformat(day))
+    real, datetime.date = datetime.date, D
+    try:
+        return y.official_prices("gemini")[model]["input"]
+    finally:
+        datetime.date = real
+def err(status, message, code=""):
+    return (status, {"error": {"message": message, "code": code}})
+cut = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+def cost(tokens):
+    return y.estimate_cost_usd("gpt-6.2-sol", types.SimpleNamespace(input_tokens=tokens, output_tokens=1000))
+def saved(choice):
+    y._settings_file().write_text(json.dumps({"llm_backend": choice}))
+    return y.load_settings()["llm_backend"]
+old = y._settings_file().read_text()
+names = [saved(c) for c in ("api", "claude-code", "claude-code-pty", "gemini")]
+y._settings_file().write_text(old)
+print(json.dumps({
+    "busy": run(o, [err(429, "slow down"), err(503, "busy"), oa("fine")]),
+    "still busy": run(g, [err(503, "busy")] * 9),
+    "no credit": run(o, [err(429, "quota", "insufficient_quota")] * 9),
+    "bad key": run(o, [err(401, "Incorrect API key provided: sk-secret")]),
+    "no reasoning": [run(o, [err(400, "Unsupported parameter: reasoning.effort"), oa("fine")]),
+                     "reasoning" in bodies[0], "reasoning" in bodies[1]],
+    "no thinking": run(g, [err(400, "Thinking level is not supported"), ge("fine")]),
+    "cut json": [run(o, [oa('{"title": "a', **cut)], True), run(g, [ge('{"ti', "MAX_TOKENS")], True)],
+    "cut prose": [run(o, [oa("half", **cut)]), run(g, [ge("half", "MAX_TOKENS")])],
+    "refused": [run(o, [(200, {"output": [{"type": "message", "content": [
+                    {"type": "refusal", "refusal": "no"}]}]})]),
+                run(g, [(200, {"promptFeedback": {"blockReason": "SAFETY"}})])],
+    "a field called title": run(g, [ge('{"title": "kept"}')], True),
+    "long": round(cost(300_000) / (cost(272_000) - 0.01 + 28_000 * 2e-6 + 0.0075), 3),
+    "names": names,
+    "room": [room("claude-sonnet-4-6"), room("claude-opus-5-6")],
+    "claude cut": [run(a, [an('{"ti', "max_tokens")], True)[0], run(a, [an("half", "max_tokens")])[0]],
+    "claude refused": run(a, [an("", "refusal")])[0],
+    "dated": [input_price("gemini-3.6-flash", d) for d in ("2026-12-31", "2099-01-01")],
+    "unknown": y.estimate_cost_usd("gpt-99", types.SimpleNamespace(input_tokens=1_000_000)),
+}))
+"""
+    out = subprocess.run([PYTHON, "-c", code, str(Path(SCRIPT).parent)], cwd=tmp, env=env,
+                         capture_output=True, text=True)
+    r = json.loads(out.stdout or "null")
+    check("odd answers were tried", bool(r), out.stderr[-800:])
+    r = r or {}
+    check("a busy provider is tried again", r["busy"] == ["fine", 3], r["busy"])
+    check("but not for ever", r["still busy"][1] == 4 and "503" in r["still busy"][0], r["still busy"])
+    check("no credit isn't retried", r["no credit"][1] == 1 and "credit" in r["no credit"][0])
+    check("a key isn't repeated in errors", "sk-secret" not in r["bad key"][0], r["bad key"])
+    check("models without a thinking setting work", r["no reasoning"] == [["fine", 2], True, False]
+          and r["no thinking"] == ["fine", 2], (r["no reasoning"], r["no thinking"]))
+    check("a cut-off answer is an error in JSON, kept in prose",
+          all("ran out of room" in x[0] for x in r["cut json"])
+          and [x[0] for x in r["cut prose"]] == ["half", "half"], (r["cut json"], r["cut prose"]))
+    check("a refusal says so", all("declined" in x[0] for x in r["refused"]), r["refused"])
+    check("a field called title survives", r["a field called title"] == ["kept", 1])
+    check("old settings still load", r["names"] == ["anthropic", "auto", "auto", "gemini"], r["names"])
+    check("long requests cost more", r["long"] > 1.8, r["long"])
+    check("Claude models that think get room for it", r["room"][0] == ["fine", 100]
+          and r["room"][1][0] == "fine" and r["room"][1][1] > 10_000, r["room"])
+    check("Claude: a cut-off or refused answer is handled the same way",
+          "ran out of room" in r["claude cut"][0] and r["claude cut"][1] == "half"
+          and "declined" in r["claude refused"], (r["claude cut"], r["claude refused"]))
+    check("an announced price change starts on its day", r["dated"] == [0.75, 1.5], r["dated"])
+    check("a model without a price isn't counted as free", r["unknown"] == 16, r["unknown"])
+    e.call("/settings", {"llm_backend": "anthropic", "digest_model": ""})
+
     print("Settings, budget and bulk spending")
     check("bad choice refused", e.call("/settings", {"whisper_model": "giant"})[0] == 400)
     check("unknown setting refused", e.call("/settings", {"budget_block_usd": 1})[0] == 400)
     e.call("/settings", {"whisper_model": "tiny"})
     s = e.call("/settings")[1]
     check("setting saved", s["values"]["whisper_model"] == "tiny")
-    check("API key is masked", "stub-key" not in json.dumps(s), s["api_key"])
+    check("API key is masked", "stub-key" not in json.dumps(s), s["api_keys"])
     check("bad interval refused", e.call("/schedule", {"poll_interval_hours": "nan"})[0] == 400)
     check("interval saved", e.call("/schedule", {"poll_interval_hours": 12})[1]
           ["poll_interval_hours"] == 12)

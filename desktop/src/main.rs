@@ -33,9 +33,11 @@ fn main() {
         rune_notify::on_click(move |click| {
             let Some(handle) = clicked.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
             let id = click.get("digest").map(str::to_owned);
+            let settings = click.get("settings").is_some();
             handle.open();
             handle.update(move |s, _| match id {
                 Some(id) => s.open_digest(&id, model::Tab::Digest, None),
+                None if settings => s.go(Route::Settings),
                 None => s.go(Route::Jobs),
             });
         });

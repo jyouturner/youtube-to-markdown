@@ -7,9 +7,16 @@ Default flow (digest):
   yt2md "https://youtu.be/..."
   yt2md input.mp4 [transcript.srt]      # SRT optional — Whisper fills in
 
-Local recordings, into the library (searchable, panel + takeaway, web reader):
+Local recordings, into the library (searchable, panel + takeaway):
   yt2md local recording.mp4
   yt2md local ~/Movies/meetings/        # every media file in the directory
+
+The library in ~/yt2md, shared with the Mac app (add --help to any of these):
+  yt2md digest <url> --wait             # add a video
+  yt2md list | read | search | transcript | topics
+  yt2md generate <id> <kind>            # make a missing part
+  yt2md watch add | list | remove | run # subscriptions
+  yt2md playlist | export | retrofit-topics | refresh-pricing | doctor
 
 Also build a deck:
   yt2md "https://youtu.be/..." --deck
@@ -19,7 +26,8 @@ Just the deck (no API key needed):
 
 Requirements:
   System:  ffmpeg, ffprobe
-  API:     ANTHROPIC_API_KEY (prompted on first run unless --deck-only)
+  API key: Anthropic, OpenAI or Google Gemini (asked for on first run
+           unless --deck-only)
 """
 
 import argparse
@@ -316,7 +324,7 @@ def global_phash_cluster(
 
 # ---------- Vision-grid slide classifier ----------
 #
-# Tile candidate frames into 3×3 grid images and ask Claude (Haiku, by
+# Tile candidate frames into 3×3 grid images and ask a vision model (a small one, by
 # default) to classify each cell as NEW_SLIDE / SAME_AS_PREVIOUS_CELL /
 # TALKING_HEAD / TRANSITION. Sending grids instead of single frames is
 # ~10× cheaper in input tokens and lets the LLM compare adjacent cells
@@ -439,7 +447,7 @@ def classify_slides_via_grids(
     workdir: Path,
     log_video_id: Optional[str] = None,
 ) -> List[Tuple[Path, float]]:
-    """Use vision LLM (typically Haiku via grids) to filter frames down to
+    """Use vision LLM (a small one, via grids) to filter frames down to
     distinct deck slides. Returns the kept frames in chronological order.
 
     On any failure (LLM error, malformed response, or implausibly small
@@ -462,8 +470,6 @@ def classify_slides_via_grids(
 
     if not frames:
         return frames
-    if not getattr(backend, "vision_supported", False):
-        return frames  # backend without vision (e.g. Claude Code w/o opt-in)
 
     grid_dir = workdir / "slide_classifier_grids"
     grids = _render_classification_grids(frames, grid_dir)
@@ -786,7 +792,7 @@ def _common_tool_dirs() -> List[Path]:
     return [
         Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/opt/local/bin"),
         home / ".local" / "bin", home / ".deno" / "bin", home / ".bun" / "bin",
-        home / ".claude" / "local", Path("/usr/bin"),
+        Path("/usr/bin"),
     ]
 
 
@@ -802,7 +808,7 @@ def _tool_candidates(name: str) -> List[str]:
         dirs.append(os.environ["YT2MD_TOOLS_DIR"])
     dirs += [d for d in (os.environ.get("PATH") or "").split(os.pathsep) if d]
     dirs += [str(d) for d in _common_tool_dirs()]
-    if name in ("node", "npm"):
+    if name == "node":
         home = Path.home()
         for root, pattern in (
             (home / ".nvm" / "versions" / "node", "*/bin"),
@@ -811,8 +817,6 @@ def _tool_candidates(name: str) -> List[str]:
         ):
             dirs += [str(p) for p in sorted(root.glob(pattern), reverse=True)]
         dirs.append(str(home / ".volta" / "bin"))
-    if name == "claude":
-        dirs.append(str(claude_binary_path().parent))
     found: List[str] = []
     seen: set = set()
     for d in dirs:
@@ -837,7 +841,7 @@ def find_tool(name: str) -> List[str]:
     """The command prefix that runs `name`, or [] when it isn't installed.
 
     The single place this module looks up a program. Names: "yt2md", "yt-dlp",
-    "ffmpeg", "ffprobe", "deno", "node", "claude", "npm", "uv", and "js" for
+    "ffmpeg", "ffprobe", "deno", "node", "uv", and "js" for
     whichever JavaScript runtime yt-dlp should use (Deno, else Bun, else the
     newest Node).
 
@@ -989,417 +993,190 @@ def set_env_var(name: str, value: str) -> Path:
     return e
 
 
-API_KEY_COST_NOTE = (
-    "Anthropic bills your API key per request (separate from any Claude.ai "
-    "subscription). Rough costs: a 30-min digest is ~$0.03 with "
-    "<code>claude-sonnet-4-6</code> (default), ~$0.15 with "
-    "<code>claude-opus-4-7</code>. The panel discussion adds one Opus call "
-    "(~$0.10). Add a payment method at "
-    '<a href="https://console.anthropic.com/settings/billing" target="_blank" '
-    'rel="noopener">console.anthropic.com/settings/billing</a>.'
-)
+# ---------- LLM providers ----------
+#
+# The one place that knows about a provider: its key, its links, and which
+# model does which job. The models are the ones tested for it; which others
+# there are, and what they cost, comes from "prices_url" (see refresh_catalog).
+# "auto" tries the providers in this order.
+
+PROVIDERS: dict = {
+    "anthropic": {
+        "label": "Anthropic",
+        "key_env": "ANTHROPIC_API_KEY",
+        "key_hint": "sk-ant-…",
+        "key_url": "https://console.anthropic.com/settings/keys",
+        "billing_url": "https://console.anthropic.com/settings/billing",
+        "prices_url": "https://platform.claude.com/docs/en/about-claude/pricing.md",
+        "prices_page": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "prefixes": ("claude-",),
+        "usable": r"claude-",
+        "models": {
+            "digest": "claude-sonnet-4-6", "panel": "claude-opus-4-7",
+            "takeaway": "claude-sonnet-4-6",
+            "classifier": "claude-haiku-4-5-20251001",
+            "tagging": "claude-haiku-4-5-20251001",
+        },
+    },
+    "openai": {
+        "label": "OpenAI",
+        "key_env": "OPENAI_API_KEY",
+        "key_hint": "sk-…",
+        "key_url": "https://platform.openai.com/api-keys",
+        "billing_url": "https://platform.openai.com/settings/organization/billing/overview",
+        "prices_url": "https://developers.openai.com/api/docs/pricing.md",
+        "prices_page": "https://developers.openai.com/api/docs/pricing",
+        "prefixes": ("gpt-", "chatgpt-", "ft:gpt-", "o1", "o3", "o4"),
+        # GPT-4 can't write an answer as long as a digest may need, and the
+        # pro models cost twenty times more.
+        "usable": r"gpt-([5-9]|\d\d)(?!.*-pro)",
+        "models": {
+            "digest": "gpt-6.2-sol", "panel": "gpt-6.3-astra",
+            "takeaway": "gpt-6.2-sol",
+            "classifier": "gpt-6-luna", "tagging": "gpt-6-luna",
+        },
+    },
+    "gemini": {
+        "label": "Google Gemini",
+        "key_env": "GEMINI_API_KEY",
+        "key_hint": "AIza…",
+        "key_url": "https://aistudio.google.com/apikey",
+        "billing_url": "https://aistudio.google.com/billing",
+        "prices_url": "https://ai.google.dev/gemini-api/docs/pricing.md.txt",
+        "prices_page": "https://ai.google.dev/gemini-api/docs/pricing",
+        "prefixes": ("gemini-",),
+        "usable": r"gemini-(?!.*(robotics|customtools))",
+        "models": {
+            "digest": "gemini-helium", "panel": "gemini-4-carbon",
+            "takeaway": "gemini-helium",
+            "classifier": "gemini-3.5-flash-lite", "tagging": "gemini-3.5-flash-lite",
+        },
+    },
+}
 
 
-def validate_api_key(key: str) -> Optional[str]:
-    """Send a 1-token request to the cheapest model to verify auth. Returns
-    None on success, otherwise a short human-readable error string.
-    """
-    import anthropic
+def provider_key(provider: str) -> str:
+    return (os.environ.get(PROVIDERS[provider]["key_env"]) or "").strip()
 
+
+def mask_key(key: str) -> str:
+    """Enough of a key to recognise it by, and no more."""
+    return f"{key[:7]}…{key[-4:]}" if len(key) > 20 else ("set" if key else "")
+
+
+def active_provider() -> str:
+    """The provider the next LLM call goes to: the one chosen in Settings, or
+    the first with a key. Raises RuntimeError, worded for the user, when there
+    isn't one."""
+    choice = load_settings()["llm_backend"]
+    if choice in PROVIDERS:
+        if not provider_key(choice):
+            p = PROVIDERS[choice]
+            raise RuntimeError(f"{p['label']} is chosen in Settings, but it has no API key "
+                               f"yet. Add one on the Setup page ({p['key_env']}).")
+        return choice
+    for provider in PROVIDERS:
+        if provider_key(provider):
+            return provider
+    raise RuntimeError("No API key yet. Add one from Anthropic, OpenAI or Google Gemini "
+                       "on the Setup page.")
+
+
+def _model_provider(model: str) -> Optional[str]:
+    for provider, p in PROVIDERS.items():
+        if model.startswith(p["prefixes"]):
+            return provider
+    return None
+
+
+def model_for(role: str, provider: str, wanted: Optional[str] = None) -> str:
+    """The model for a job ("digest", "panel", "takeaway", "classifier" or
+    "tagging") at a provider. `wanted`, else the saved setting, else the
+    YT2MD_*_MODEL variable is used unless it belongs to another provider, so
+    switching provider never sends a Claude model name to OpenAI."""
+    wanted = wanted or _own_choice(role)
+    if wanted and _model_provider(wanted) in (None, provider):
+        return wanted
+    return recommended_model(role, provider)
+
+
+def _own_choice(role: str) -> str:
+    name = "slide_classifier_model" if role == "classifier" else f"{role}_model"
+    return load_settings().get(name) or os.environ.get(f"YT2MD_{name.upper()}") or ""
+
+
+def _key_owner(key: str) -> Optional[str]:
+    """Whose key this looks like, or None."""
+    for start, provider in (("sk-ant-", "anthropic"), ("sk-", "openai"),
+                            ("AIza", "gemini"), ("AQ.", "gemini")):
+        if key.startswith(start):
+            return provider
+    return None
+
+
+def key_cost_note(provider: str) -> str:
+    p = PROVIDERS[provider]
+    return (f"{p['label']} bills your key per request; a chat subscription doesn't cover it. "
+            f"At today's prices a typical video costs roughly ${typical_cost_usd(provider):.2f}, "
+            f"or ${typical_cost_usd(provider, slides=True):.2f} with a slide deck.")
+
+
+def validate_api_key(provider: str, key: str) -> Optional[str]:
+    """Ask the provider for its model list, which is free. Returns None when
+    the key works, otherwise why it doesn't."""
+    label = PROVIDERS[provider]["label"]
+    if not re.fullmatch(r"[!-~]+", key):
+        return "That doesn't look like an API key. Copy it again, without spaces."
+    owner = _key_owner(key)
+    if owner not in (None, provider):  # don't show one company another's key
+        return f"This looks like a key from {PROVIDERS[owner]['label']}, not {label}."
     try:
-        client = anthropic.Anthropic(api_key=key)
-        resp = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=1,
-            messages=[{"role": "user", "content": "ok"}],
-        )
-        # Even validation pings cost a few tokens — record so the audit
-        # log is complete.
-        record_llm_usage(
-            video_id=None, kind="validation",
-            model="claude-haiku-4-5-20251001",
-            backend_name="api", usage=resp.usage,
-        )
+        BACKENDS[provider](key).check_key()
         return None
-    except anthropic.AuthenticationError:
-        return "key rejected by Anthropic (authentication failed)."
-    except anthropic.PermissionDeniedError as e:
-        return f"key authenticated but lacks permission: {e}"
-    except anthropic.APIConnectionError as e:
-        return f"could not reach Anthropic: {e}"
+    except LLMError as e:
+        return str(e)
     except Exception as e:
-        return f"unexpected error: {type(e).__name__}: {e}"
+        import anthropic
+        if isinstance(e, anthropic.AuthenticationError):
+            return f"{label} didn't accept this key."
+        if isinstance(e, anthropic.APIConnectionError):
+            return f"Couldn't reach {label}. Check your connection and try again."
+        return f"{label} answered with an error: {type(e).__name__}: {e}"
 
 
 def ensure_api_key() -> None:
-    """Make sure ANTHROPIC_API_KEY is set, prompting + saving on first run if interactive."""
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return
+    """Make sure the LLM calls have a key, asking for one on a first
+    interactive run."""
     try:
-        claude_probe_login_state()
-        if select_backend().name != "api":
-            return  # set up through Claude Code; no key needed
-    except RuntimeError:
-        pass
-
+        active_provider()
+        return
+    except RuntimeError as e:
+        msg = str(e)
+    chosen = load_settings()["llm_backend"]
+    offered = [chosen] if chosen in PROVIDERS else list(PROVIDERS)
+    msg += "\nGet a key from:" + "".join(
+        f"\n  {PROVIDERS[p]['label']}: {PROVIDERS[p]['key_url']}" for p in offered)
     e = env_file()
-    msg = (
-        "ANTHROPIC_API_KEY is not set.\n"
-        "Get a key from: https://console.anthropic.com/settings/keys"
-    )
     if not sys.stdin.isatty():
-        sys.exit(
-            f"{msg}\n"
-            "Then either export it (`export ANTHROPIC_API_KEY=...`) or save it via:\n"
-            f"  mkdir -p {e.parent} && echo 'ANTHROPIC_API_KEY=sk-ant-...' >> {e}"
-        )
+        sys.exit(f"{msg}\nThen save it on the Mac app's Setup page, or in {e} as "
+                 + " or ".join(PROVIDERS[p]["key_env"] for p in offered) + ".")
 
+    import getpass
     print(msg)
-    key = input("Paste your API key (or press Enter to abort): ").strip()
+    key = getpass.getpass("Paste your API key (hidden; Enter to abort): ").strip()
     if not key:
         sys.exit("Aborted.")
-
-    save = input(
-        f"Save it to {e} so future runs find it automatically? [Y/n] "
-    ).strip().lower()
-    if save in ("", "y", "yes"):
-        set_env_var("ANTHROPIC_API_KEY", key)
+    provider = _key_owner(key) or offered[0]
+    if provider not in offered:
+        sys.exit(f"That is a key from {PROVIDERS[provider]['label']}, but Settings is set "
+                 f"to {PROVIDERS[chosen]['label']}.")
+    name = PROVIDERS[provider]["key_env"]
+    if input(f"Save it to {e} so future runs find it automatically? [Y/n] "
+             ).strip().lower() in ("", "y", "yes"):
+        set_env_var(name, key)
         print(f"      saved to {e}")
     else:
-        os.environ["ANTHROPIC_API_KEY"] = key
-
-
-# ---------- Claude Code sandbox (alternative auth path) ----------
-#
-# yt2md ships a private Claude Code install under <data dir>/claude-code/.
-# Driving the official `claude` binary as a subprocess is the supported way
-# for a third-party tool to leverage a user's Claude.ai subscription auth
-# without violating ToS (vs. extracting OAuth tokens, which is forbidden).
-#
-# Sandbox layout:
-#   <data>/claude-code/node_modules/.bin/claude   <- the binary we invoke
-#   <data>/claude-code/config/                     <- CLAUDE_CONFIG_DIR target
-#       settings.json, projects/, plugins/, .credentials.json (Linux/Win)
-# On macOS, CLAUDE_CONFIG_DIR isolates settings/projects but credentials still
-# go to the system Keychain — this is a documented Claude Code limitation.
-
-CLAUDE_CODE_NPM_PACKAGE = "@anthropic-ai/claude-code"  # always pulls latest
-MIN_NODE_MAJOR = 18
-
-
-def claude_sandbox_dir() -> Path:
-    return get_data_dir() / "claude-code"
-
-
-def claude_config_dir() -> Path:
-    return claude_sandbox_dir() / "config"
-
-
-def claude_binary_path() -> Path:
-    """Path to the sandboxed claude executable. npm installs both a Unix
-    shell shim (`claude`) and a Windows batch shim (`claude.cmd`) into
-    `node_modules/.bin/`. Python's subprocess on Windows can't execute the
-    shell shim directly, so we point at the .cmd shim there."""
-    bin_dir = claude_sandbox_dir() / "node_modules" / ".bin"
-    if sys.platform == "win32":
-        return bin_dir / "claude.cmd"
-    return bin_dir / "claude"
-
-
-def claude_subprocess_env() -> dict:
-    """Env dict for invoking the sandboxed claude binary. Pins CLAUDE_CONFIG_DIR
-    into our sandbox so settings/projects/plugins don't collide with any
-    system-wide Claude Code install. (macOS Keychain owns credentials regardless.)
-    """
-    env = os.environ.copy()
-    env["CLAUDE_CONFIG_DIR"] = str(claude_config_dir())
-    return env
-
-
-def detect_node() -> Optional[Tuple[int, str]]:
-    """Returns (major_version, full_version_string) if Node ≥ 18 is available,
-    else None. We need npm to install the sandbox; npm requires Node.
-    """
-    node = (find_tool("node") or [None])[0]
-    if not node:
-        return None
-    try:
-        out = subprocess.check_output([node, "-v"], text=True, timeout=5).strip()
-    except (subprocess.SubprocessError, OSError):
-        return None
-    # `node -v` prints e.g. "v18.19.0"
-    m = re.match(r"^v(\d+)\.", out)
-    if not m:
-        return None
-    major = int(m.group(1))
-    if major < MIN_NODE_MAJOR:
-        return None
-    return major, out
-
-
-def claude_code_installed() -> bool:
-    """True if our sandbox has a working claude binary."""
-    return claude_binary_path().exists()
-
-
-def install_claude_code(stream_to: Optional[Path] = None) -> Tuple[int, str]:
-    """Run `npm install --prefix <sandbox> <package>` to materialize a private
-    Claude Code install. Returns (returncode, combined_output). If stream_to
-    is given, output is appended there as it's produced (for live UI polling).
-    """
-    sandbox = claude_sandbox_dir()
-    sandbox.mkdir(parents=True, exist_ok=True)
-    claude_config_dir().mkdir(parents=True, exist_ok=True)
-
-    npm = (find_tool("npm") or [None])[0]
-    if npm is None:
-        return 127, "npm not found on PATH (install Node.js 18+ first)."
-
-    cmd = [npm, "install", "--prefix", str(sandbox),
-           "--no-fund", "--no-audit", "--silent",
-           CLAUDE_CODE_NPM_PACKAGE]
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    chunks: list = []
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        chunks.append(line)
-        if stream_to is not None:
-            try:
-                with open(stream_to, "a") as f:
-                    f.write(line)
-            except OSError:
-                pass
-    proc.wait()
-    return proc.returncode, "".join(chunks)
-
-
-def claude_code_logged_in() -> bool:
-    """Heuristic: if there's a working binary AND `claude /status` (or a tiny
-    -p call) succeeds without auth error, we're logged in. Cheap probe via the
-    presence of credentials state."""
-    if not claude_code_installed():
-        return False
-    # The cheapest probe is a 1-token --print call; cache the result for the
-    # lifetime of the process (set when we explicitly log in/out).
-    return _claude_code_session_state.get("logged_in", False)
-
-
-# Module-level cache of login probe state. Populated by validate_claude_code()
-# after install/login; checked by claude_code_logged_in() to avoid spawning a
-# subprocess on every page load.
-_claude_code_session_state: dict = {}
-
-
-def _claude_login_sentinel() -> Path:
-    """Touched after a successful validation; lets us assume logged-in across
-    server restarts without burning a token-cost probe per boot. Cleared by
-    claude_logout(). Real auth failures still reset the session state when
-    encountered."""
-    return claude_config_dir() / ".yt2md-logged-in"
-
-
-def claude_probe_login_state() -> None:
-    """Cheap startup-time probe: read the sentinel file and populate the
-    session-state cache. No subprocess call. Real auth-failure reset happens
-    in validate_claude_code() and on first failed LLM call.
-    """
-    if claude_code_installed() and _claude_login_sentinel().exists():
-        _claude_code_session_state["logged_in"] = True
-    else:
-        _claude_code_session_state["logged_in"] = False
-
-
-def validate_claude_code() -> Optional[str]:
-    """Run a 1-token call through the sandboxed claude binary. Returns None on
-    success, otherwise a short error string. Updates the session-state cache
-    and the on-disk sentinel.
-    """
-    if not claude_code_installed():
-        return "Claude Code is not installed in the sandbox."
-    cmd = [
-        str(claude_binary_path()), "-p", "ok",
-        "--model", "claude-haiku-4-5-20251001",
-        "--output-format", "json",
-    ]
-    try:
-        proc = subprocess.run(
-            cmd, env=claude_subprocess_env(),
-            capture_output=True, text=True, timeout=60,
-        )
-    except subprocess.TimeoutExpired:
-        _claude_code_session_state["logged_in"] = False
-        _claude_login_sentinel().unlink(missing_ok=True)
-        return "validation timed out (60s) — the OAuth flow may not have completed."
-    except OSError as e:
-        _claude_code_session_state["logged_in"] = False
-        _claude_login_sentinel().unlink(missing_ok=True)
-        return f"could not invoke claude binary: {e}"
-    if proc.returncode != 0:
-        _claude_code_session_state["logged_in"] = False
-        _claude_login_sentinel().unlink(missing_ok=True)
-        msg = (proc.stderr or proc.stdout or "").strip().splitlines()
-        last = msg[-1] if msg else f"exit code {proc.returncode}"
-        return f"claude returned an error: {last}"
-    _claude_code_session_state["logged_in"] = True
-    try:
-        _claude_login_sentinel().parent.mkdir(parents=True, exist_ok=True)
-        _claude_login_sentinel().touch()
-    except OSError:
-        pass
-    return None
-
-
-# In-memory tracker for async setup jobs (install, login). Keyed by job name
-# ("install" | "login"). Each entry: {"proc": Popen, "log": Path, "started":
-# epoch, "error": Optional[str]}. The web reader is single-process, so a plain
-# dict suffices. State resets on server restart, which is fine — finished jobs
-# leave their result on disk (sandbox dir exists; credentials persist).
-
-_claude_setup_jobs: dict = {}
-
-
-def _claude_setup_log(name: str) -> Path:
-    p = get_data_dir() / "logs" / f"claude-setup-{name}.log"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
-
-
-def claude_setup_job_running(name: str) -> bool:
-    job = _claude_setup_jobs.get(name)
-    if job is None:
-        return False
-    proc = job.get("proc")
-    return proc is not None and proc.poll() is None
-
-
-def start_install_job() -> Optional[str]:
-    """Spawn `npm install` for Claude Code in the sandbox. Idempotent: returns
-    None if it's already running, or an error string if Node is missing.
-    """
-    if claude_setup_job_running("install"):
-        return None
-    if detect_node() is None:
-        return (
-            f"Node.js {MIN_NODE_MAJOR}+ is required. Install with "
-            "`brew install node` (macOS) / `winget install OpenJS.NodeJS` (Windows), then retry."
-        )
-    sandbox = claude_sandbox_dir()
-    sandbox.mkdir(parents=True, exist_ok=True)
-    claude_config_dir().mkdir(parents=True, exist_ok=True)
-    log_path = _claude_setup_log("install")
-    log_path.write_text("")  # truncate prior run
-    npm = tool_path("npm")
-    cmd = [npm, "install", "--prefix", str(sandbox),
-           "--no-fund", "--no-audit",
-           CLAUDE_CODE_NPM_PACKAGE]
-    log_f = open(log_path, "a")
-    proc = subprocess.Popen(
-        cmd, stdout=log_f, stderr=subprocess.STDOUT, text=True,
-        **_DETACH_KWARGS,
-    )
-    import time as _t
-    _claude_setup_jobs["install"] = {
-        "proc": proc, "log": log_path, "started": _t.time(),
-        "log_f": log_f, "error": None,
-    }
-    return None
-
-
-def start_login_job() -> Optional[str]:
-    """Spawn `claude /login`. The CLI auto-opens the user's default browser
-    via `open` for OAuth; the random localhost callback is captured by the
-    subprocess itself. We wait for exit-0 then validate.
-    """
-    if claude_setup_job_running("login"):
-        return None
-    if not claude_code_installed():
-        return "Claude Code is not installed yet. Install it first."
-    log_path = _claude_setup_log("login")
-    log_path.write_text("")
-    cmd = [str(claude_binary_path()), "/login"]
-    log_f = open(log_path, "a")
-    proc = subprocess.Popen(
-        cmd, env=claude_subprocess_env(),
-        stdout=log_f, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,  # no terminal stdin → CLI relies on browser callback
-        text=True,
-        **_DETACH_KWARGS,
-    )
-    import time as _t
-    _claude_setup_jobs["login"] = {
-        "proc": proc, "log": log_path, "started": _t.time(),
-        "log_f": log_f, "error": None, "validated": False,
-    }
-    return None
-
-
-def claude_logout() -> Tuple[int, str]:
-    """Run `claude /logout` to clear stored credentials. Resets session cache."""
-    if not claude_code_installed():
-        return 0, "(not installed)"
-    cmd = [str(claude_binary_path()), "/logout"]
-    proc = subprocess.run(
-        cmd, env=claude_subprocess_env(),
-        capture_output=True, text=True, timeout=30,
-    )
-    _claude_code_session_state["logged_in"] = False
-    _claude_login_sentinel().unlink(missing_ok=True)
-    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-
-
-def claude_setup_snapshot() -> dict:
-    """Status blob consumed by the /setup polling JS. Reaps finished jobs and
-    runs validation after a successful login.
-    """
-    install_job = _claude_setup_jobs.get("install")
-    login_job = _claude_setup_jobs.get("login")
-
-    # Reap install if it finished — surface the exit code as an error if non-zero.
-    if install_job and install_job["proc"].poll() is not None:
-        rc = install_job["proc"].returncode
-        if rc != 0 and not install_job.get("error"):
-            install_job["error"] = f"npm install failed (exit {rc}). See log."
-        try:
-            install_job["log_f"].close()
-        except Exception:
-            pass
-
-    # Reap login. On success, validate with a 1-token call (cached).
-    if login_job and login_job["proc"].poll() is not None:
-        try:
-            login_job["log_f"].close()
-        except Exception:
-            pass
-        if not login_job.get("validated"):
-            rc = login_job["proc"].returncode
-            if rc == 0:
-                err = validate_claude_code()
-                if err:
-                    login_job["error"] = err
-            else:
-                login_job["error"] = f"login subprocess exited with code {rc}. See log."
-            login_job["validated"] = True
-
-    def _tail(path: Path, n: int = 30) -> str:
-        try:
-            lines = path.read_text(errors="replace").splitlines()
-            return "\n".join(lines[-n:])
-        except OSError:
-            return ""
-
-    return {
-        "node_ok": detect_node() is not None,
-        "installed": claude_code_installed(),
-        "logged_in": _claude_code_session_state.get("logged_in", False),
-        "install_running": claude_setup_job_running("install"),
-        "login_running": claude_setup_job_running("login"),
-        "install_log_tail": _tail(install_job["log"]) if install_job else "",
-        "login_log_tail": _tail(login_job["log"]) if login_job else "",
-        "install_error": install_job.get("error") if install_job else None,
-        "login_error": login_job.get("error") if login_job else None,
-    }
+        os.environ[name] = key
 
 
 # ---------- YouTube fetch ----------
@@ -1537,7 +1314,7 @@ def _pick_caption_lang(info: dict) -> Optional[Tuple[str, bool]]:
     Manual is preferred over auto everywhere. Within auto, we prefer the
     original audio language over English: YouTube's auto-EN on a non-English
     video is translation-of-auto-caption (double degradation), whereas
-    Claude translating the auto-caption-of-original-audio is single degradation
+    An LLM translating the auto-caption-of-original-audio is single degradation
     and produces better digests.
     """
     manual = info.get("subtitles") or {}
@@ -1816,8 +1593,8 @@ def generate_audio_from_markdown(
         raise RuntimeError(f"Unknown tts_provider: {chosen!r}")
 
 
-# Maps the audio "kind" string used in URLs / job keys to the source
-# markdown filename. Kept in one place so the routes, viewer UI, and
+# Maps the audio "kind" string used in job keys to the source
+# markdown filename. Kept in one place so the engine and the
 # background worker all agree on what the supported kinds are.
 AUDIO_SOURCE_BY_KIND = {
     "digest":   "digest.md",
@@ -1907,7 +1684,7 @@ class _YtDlp:
                     ) from e
                 raise
             self.unreadable = reason
-        # stderr: stdout carries the protocol when this runs under `yt2md mcp`.
+        # stderr: some commands print JSON on stdout.
         print(f"      note: couldn't read cookies from {self.browser} "
               f"({self.unreadable}); carrying on without them",
               file=sys.stderr, flush=True)
@@ -2131,50 +1908,37 @@ def fetch_youtube(
     }
 
 
-# ---------- LLM backend abstraction ----------
+# ---------- LLM backends ----------
 #
-# Two backends:
-#   AnthropicAPIBackend   — direct anthropic.Anthropic() SDK calls; uses
-#                           messages.parse for structured output and
-#                           cache_control for prompt caching. Requires
-#                           ANTHROPIC_API_KEY.
-#   ClaudeCodeBackend     — shells out to the sandboxed `claude` binary with
-#                           --output-format json (and --json-schema for parse).
-#                           Uses the user's Claude.ai subscription auth as
-#                           configured in our sandbox. No prompt caching
-#                           (each subprocess starts cold) and vision support
-#                           is opt-in (off by default per user preference).
+# One class per provider in PROVIDERS. All expose text(...), parse(schema=...)
+# and vision_parse(content_blocks=...), and return (response, usage) where
+# usage has .input_tokens, .output_tokens, .cache_read_input_tokens and
+# .cache_creation_input_tokens, with cached tokens NOT counted in input_tokens.
+# Content blocks are in Anthropic's shape; the others convert them.
 #
-# Both expose: text(...), parse(schema=...), vision_parse(content_blocks=...).
-# Returns (response, usage_namespace) where usage has .input_tokens,
-# .output_tokens, .cache_read_input_tokens, .cache_creation_input_tokens.
-#
-# Backends raise VisionUnsupported when vision is requested but unavailable;
-# callers fall back to non-vision paths.
+# Only AnthropicAPIBackend has text_batch() (see _batch_capable).
 
 from types import SimpleNamespace as _SN
 
 
-class VisionUnsupported(Exception):
-    """Raised when a backend cannot process image inputs in the current config."""
+class LLMError(RuntimeError):
+    """A provider refused or cut short a call. The message is for the user."""
 
-
-def _zero_usage() -> _SN:
-    return _SN(input_tokens=0, output_tokens=0,
-               cache_read_input_tokens=0, cache_creation_input_tokens=0)
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
 
 
 # ---------- Cost audit / pricing ----------
 #
-# Per-million-token rates in USD. Used for the cost-transparency layer
-# so the user can see per-call and aggregate spend. Update when Anthropic
-# adjusts pricing; users can override via the `model_pricing` setting.
-# Ranges as of May 2026; treat as estimates.
+# Per-million-token rates in USD: the fallback until the providers' own pages
+# have been read (see refresh_catalog), and what a page is compared with the
+# first time, to catch one we misread. No need to follow every price change.
 #
 # Cache-read is the discounted price for tokens the API serves from prompt
 # cache; cache-creation is the surcharge for the FIRST time the cached
-# block is seen. Anthropic publishes both; both matter for our usage shape
-# (digest + panel + takeaway re-cite the transcript).
+# block is seen. "long" replaces the rates of a request with more than
+# "long_over" tokens going in.
 
 DEFAULT_MODEL_PRICING: dict = {
     # Sonnet 4.6 — digest, takeaway, vision-pick, on-demand panel re-runs
@@ -2196,65 +1960,561 @@ DEFAULT_MODEL_PRICING: dict = {
     },
     # Haiku 4.5 — slide classifier, validation pings. $1 in / $5 out,
     # 5m cache-write $1.25, cache-read $0.10.
-    "claude-haiku-4-5-20251001": {
-        "input": 1.0, "output": 5.0,
-        "cache_read": 0.10, "cache_creation": 1.25,
-    },
-    # Older / aliases that may show up in saved settings.json:
     "claude-haiku-4-5": {
         "input": 1.0, "output": 5.0,
         "cache_read": 0.10, "cache_creation": 1.25,
     },
+    # OpenAI — developers.openai.com/api/docs/pricing, December 2026.
+    "gpt-6.3-astra": {
+        "input": 8.0, "output": 40.0,
+        "cache_read": 0.40, "cache_creation": 10.0,
+    },
+    "gpt-6.2-astra": {
+        "input": 8.0, "output": 40.0,
+        "cache_read": 0.40, "cache_creation": 10.0,
+    },
+    "gpt-6.2-sol": {
+        "input": 2.0, "output": 10.0,
+        "cache_read": 0.10, "cache_creation": 2.5,
+    },
+    "gpt-6.1-sol": {
+        "input": 2.0, "output": 10.0,
+        "cache_read": 0.10, "cache_creation": 2.5,
+    },
+    "gpt-6-sol": {
+        "input": 2.0, "output": 10.0,
+        "cache_read": 0.20, "cache_creation": 2.5,
+    },
+    "gpt-6.1-terra": {
+        "input": 1.0, "output": 5.0,
+        "cache_read": 0.05, "cache_creation": 1.25,
+    },
+    "gpt-6-luna": {
+        "input": 0.10, "output": 0.50,
+        "cache_read": 0.01, "cache_creation": 0.125,
+    },
+    # Google — ai.google.dev/gemini-api/docs/pricing, December 2026. Output
+    # includes thinking; caching is automatic, with no charge for writing.
+    "gemini-4-carbon": {
+        "input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_creation": 0.0,
+    },
+    "gemini-4-neon": {
+        "input": 3.0, "output": 15.0, "cache_read": 0.15, "cache_creation": 0.0,
+    },
+    "gemini-helium": {
+        "input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_creation": 0.0,
+    },
+    "gemini-4-hydrogen": {
+        "input": 1.50, "output": 7.50, "cache_read": 0.075, "cache_creation": 0.0,
+    },
+    "gemini-3.5-flash-lite": {
+        "input": 0.30, "output": 2.50, "cache_read": 0.03, "cache_creation": 0.0,
+    },
 }
+for _m, _r in DEFAULT_MODEL_PRICING.items():
+    if _m.startswith("gpt-"):
+        _r.update(long_over=272_000, long={
+            f: _x * (1.5 if f == "output" else 2) for f, _x in _r.items()})
+
+
+# ---------- Prices and models, from the providers' own pages ----------
+#
+# The providers' pricing pages are the source of truth; none of their APIs
+# returns a price. `refresh_catalog` reads the pages (plus, with a key, the
+# list of models that key can use) into ~/yt2md/model_catalog.json, daily while
+# the app is open. A page that can't be reached or understood changes nothing:
+# the last good copy stays in use, and before there is one, the table above.
+
+_DOLLARS = re.compile(r"\$\s*([\d,]+(?:\.\d+)?)")
+
+
+def _dollars(cell: str) -> Optional[float]:
+    m = _DOLLARS.search(cell)
+    return float(m.group(1).replace(",", "")) if m else None
+
+
+def _base_model(model: str) -> str:
+    """A model's name without its release date."""
+    return re.sub(r"-(20\d{6}|20\d\d-\d\d-\d\d)$", "", model)
+
+
+def _md_tables(text: str) -> List[Tuple[List[str], List[List[str]]]]:
+    """Every Markdown table as (lower-case headings, rows)."""
+    out = []
+    for block in re.findall(r"(?:^[ \t]*\|.*\n?)+", text, re.M):
+        rows = [[c.strip() for c in line.strip().strip("|").split("|")]
+                for line in block.strip().splitlines()]
+        if len(rows) > 2 and re.fullmatch(r"[-: ]+", rows[1][0]):
+            out.append(([c.lower() for c in rows[0]], rows[2:]))
+    return out
+
+
+def _table_rates(head: List[str], row: List[str], names: dict) -> dict:
+    """{field: dollars} for the columns called names[field], where given."""
+    return {field: _dollars(row[head.index(name)]) for field, name in names.items()
+            if name in head and head.index(name) < len(row)}
+
+
+def _read_anthropic_prices(text: str, day) -> dict:
+    names = {"input": "base input tokens", "output": "output tokens",
+             "cache_read": "cache hits and refreshes", "cache_creation": "5m cache writes"}
+    out: dict = {}
+    for head, rows in _md_tables(text):
+        if not set(names.values()) <= set(head):
+            continue
+        for row in rows:
+            name, _, note = row[0].partition("(")
+            if "retired" in note or "limited availability" in note:
+                continue
+            model = re.sub(r"[ .]+", "-", name.strip().lower())
+            rates = _table_rates(head, row, names)
+            over = re.search(r"prompts over ([\d,]+)", note)
+            if over and model in out:
+                out[model].update(long_over=int(over.group(1).replace(",", "")), long=rates)
+            else:
+                out[model] = rates
+        break  # the tables after it are for other clouds and for batches
+    return out
+
+
+def _read_openai_prices(text: str, day) -> dict:
+    # The headings after it price the fast and batch tiers.
+    part = re.search(r"^### Standard pricing data\n(.*?)(?=^#|\Z)", text, re.M | re.S)
+    over = re.search(r"Above ([\d,]+) input tokens", text)
+    fields = {"input": "input", "output": "output",
+              "cache_read": "cached input", "cache_creation": "30m write"}
+    out: dict = {}
+    for head, rows in _md_tables(part.group(1) if part else ""):
+        tiered = "short context input" in head
+        for row in rows:
+            model = row[0].split(" ")[0]
+            rates = _table_rates(head, row, {
+                f: f"short context {n}" if tiered else n for f, n in fields.items()})
+            long = _table_rates(head, row, {f: f"long context {n}" for f, n in fields.items()})
+            if long.get("input") and long.get("output") and over:
+                rates.update(long_over=int(over.group(1).replace(",", "")), long=long)
+            out[model] = rates
+    return out
+
+
+def _google_rates(cell: str, day) -> Tuple[Optional[float], Optional[float], int]:
+    """(price, price of a long prompt, where long starts) on `day` from a cell
+    such as "$0.75 through December 31, 2026. $1.50 starting January 1, 2027."
+    or "$2.00, prompts <= 200k tokens $4.00, prompts > 200k tokens"."""
+    from datetime import datetime
+    normal = long = None
+    over = 0
+    for amount, words in re.findall(r"\$\s*([\d.]+\d)([^$]*)", cell):
+        until = re.search(r"through (\w+ \d+, \d{4})", words)
+        since = re.search(r"starting (\w+ \d+, \d{4})", words)
+        if (until and day > datetime.strptime(until.group(1), "%B %d, %Y").date()
+                or since and day < datetime.strptime(since.group(1), "%B %d, %Y").date()
+                or "per hour" in words or re.match(r"\s*\(audio\)", words)):
+            continue
+        size = re.search(r"> ?(\d+)k", words)
+        if size and long is None:
+            long, over = float(amount), int(size.group(1)) * 1000
+        elif not size and normal is None:
+            normal = float(amount)
+    return normal, long, over
+
+
+def _read_gemini_prices(text: str, day) -> dict:
+    import html
+    out: dict = {}
+    for part in re.split(r"^## ", text, flags=re.M)[1:]:
+        intro, found, rest = part.partition("\nStandard\n")
+        table = re.search(r"<table>(.*?)</table>", rest, re.S)
+        if not found or not table or "per 1M tokens in USD" not in table.group(1):
+            continue
+        cells = {}
+        for tr in re.findall(r"<tr>(.*?)</tr>", table.group(1), re.S):
+            tds = [" ".join(html.unescape(re.sub(r"</?[a-z][^>]*>", " ", c)).split())
+                   for c in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr, re.S)]
+            if tds:
+                cells[re.match(r"[A-Za-z ]*", tds[0]).group().strip().lower()] = tds[-1]
+        into, made = cells.get("input price", ""), cells.get("output price", "")
+        # Models that speak, draw or transcribe aren't priced by the text token.
+        if "/min" in into or re.search(r"audio|image|video|/min", made):
+            continue
+        rates, long = {}, {}
+        for field, cell in (("input", into), ("output", made),
+                            ("cache_read", cells.get("context caching price", ""))):
+            rates[field], long[field], over = _google_rates(cell, day)
+            if over:
+                rates["long_over"] = over
+        rates["cache_creation"] = 0.0  # Google doesn't report cache writes
+        if long["input"] and long["output"]:
+            rates["long"] = {**long, "cache_creation": 0.0}
+        for model in re.findall(r"\*\[`([^`]+)`\]", intro) or re.findall(
+                r"\[`(gemini-[^`]+)`\]\(/docs/models", intro):
+            out[model] = dict(rates)
+    return out
+
+
+_PRICE_READERS = {"anthropic": _read_anthropic_prices, "openai": _read_openai_prices,
+                  "gemini": _read_gemini_prices}
+
+
+def read_price_page(provider: str, text: str, day, known: Optional[dict] = None) -> dict:
+    """{model: rates} from a provider's pricing page as of `day`. Raises
+    ValueError unless it reads like the page we know: a changed page must not
+    turn into wrong prices."""
+    prices = {}
+    for model, rates in _PRICE_READERS[provider](text, day).items():
+        into, out = rates.get("input") or 0, rates.get("output") or 0
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.\-]*", model) or not 0 < into <= out < 1000:
+            continue
+        for tier in (rates, rates.get("long") or {}):
+            for field in ("cache_read", "cache_creation"):  # no price: no special rate
+                if tier and tier.get(field) is None:
+                    tier[field] = tier["input"]
+        if "long" not in rates:
+            rates.pop("long_over", None)
+        prices[model] = rates
+    if len(prices) < 3:
+        raise ValueError("no price table found")
+    known = {m: r for m, r in (known or DEFAULT_MODEL_PRICING).items() if m in prices}
+    moved = [m for m, r in known.items() if any(
+        not r[f] / 3 <= prices[m][f] <= r[f] * 3 for f in ("input", "output"))]
+    if len(moved) >= 2 and len(moved) * 2 > len(known):
+        raise ValueError("most prices moved more than threefold")
+    return prices
+
+
+def _catalog_path() -> Path:
+    return get_data_dir() / "model_catalog.json"
+
+
+_catalog_cache: tuple = (None, {})
+
+
+def load_catalog() -> dict:
+    """{provider: {prices, later, offered, fetched_at, attempted_at, error}}"""
+    global _catalog_cache
+    p = _catalog_path()
+    try:
+        stamp = (str(p), p.stat().st_mtime_ns)
+        if _catalog_cache[0] != stamp:
+            _catalog_cache = (stamp, json.loads(p.read_text()))
+        return _catalog_cache[1]
+    except (OSError, ValueError):
+        return {}
+
+
+def official_prices(provider: Optional[str]) -> dict:
+    """{model: rates} last read from the provider's page, in the page's order,
+    with any price change it announced applied once its day comes."""
+    from datetime import date
+    entry = load_catalog().get(provider) or {}
+    prices = dict(entry.get("prices") or {})
+    for change in entry.get("later") or ():
+        if change["from"] <= date.today().isoformat():
+            prices.update(change["prices"])
+    return prices
+
+
+def refresh_catalog(providers=None, *, timeout: float = 15.0) -> dict:
+    """Read the pricing pages, and with a key the list of models it can use,
+    now. Free. Returns {provider: what went wrong, or ""}."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import date, datetime
+    import httpx
+    import time as _t
+
+    def one(provider: str) -> dict:
+        got: dict = {"attempted_at": _t.time(), "error": ""}
+        test_url = os.environ.get("YT2MD_PRICES_BASE")  # tests/check_engine.py
+        try:
+            r = httpx.get(f"{test_url}/{provider}" if test_url
+                          else PROVIDERS[provider]["prices_url"],
+                          follow_redirects=True, timeout=timeout)
+            r.raise_for_status()
+            today = date.today()
+            prices = read_price_page(provider, r.text, today, official_prices(provider))
+            later = []
+            for day in sorted({datetime.strptime(d, "%B %d, %Y").date() for d in re.findall(
+                    r"\$[^$\n]*starting (\w+ \d+, \d{4})", r.text)}):
+                if day > today:
+                    then = read_price_page(provider, r.text, day, prices)
+                    later.append({"from": day.isoformat(), "prices": {
+                        m: x for m, x in then.items() if x != prices.get(m)}})
+            got.update(prices=prices, later=later, fetched_at=_t.time())
+        except httpx.HTTPError as e:
+            got["error"] = f"the page couldn't be reached ({type(e).__name__})"
+        except (ValueError, KeyError) as e:
+            got["error"] = f"the page has changed and couldn't be read ({e})"
+        got["offered"] = []
+        if provider_key(provider):
+            try:
+                got["offered"] = BACKENDS[provider]().list_models()
+            except Exception:
+                pass  # some keys may not list models; the page is enough
+        return got
+
+    providers = list(providers or PROVIDERS)
+    with ThreadPoolExecutor(len(providers)) as pool:
+        results = dict(zip(providers, pool.map(one, providers)))
+    lock = ProcessLock("prices")
+    lock.acquire(wait=5)
+    try:
+        catalog = dict(load_catalog())
+        for provider, got in results.items():
+            catalog[provider] = {**(catalog.get(provider) or {}), **got}
+        p = _catalog_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(catalog, indent=1) + "\n")
+        tmp.replace(p)
+    finally:
+        lock.release()
+    return {provider: got["error"] for provider, got in results.items()}
+
+
+def refresh_old_catalog(providers=None, *, days: float = 1, timeout: float = 15.0) -> None:
+    """Read the pages again if that was last done over `days` ago, trying a
+    failed one at most hourly. Never fails the caller."""
+    import time as _t
+    try:
+        now, catalog = _t.time(), load_catalog()
+        old = [p for p in providers or PROVIDERS
+               if now - ((catalog.get(p) or {}).get("fetched_at") or 0) > days * 86400
+               and now - ((catalog.get(p) or {}).get("attempted_at") or 0) > 3600]
+        if old:
+            refresh_catalog(old, timeout=timeout)
+    except Exception as e:
+        print(f"[yt2md] couldn't refresh prices: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def model_choices(provider: str) -> List[str]:
+    """The models that can write a digest there: on the pricing page, able to
+    do the work, and open to the saved key (when it may list models)."""
+    entry = load_catalog().get(provider) or {}
+    offered = {_base_model(m) for m in entry.get("offered") or ()}
+    priced = official_prices(provider) or [
+        m for m in DEFAULT_MODEL_PRICING if _model_provider(m) == provider]
+    fits = [m for m in priced if re.match(PROVIDERS[provider]["usable"], m)]
+    return [m for m in fits if m in offered] or fits
+
+
+def _version(model: str) -> List[int]:
+    return [int(n) for n in re.findall(r"\d+", _base_model(model))]
+
+
+def _family(model: str) -> str:
+    return re.sub(r"-\d+([.-]\d+)*", "", _base_model(model))
+
+
+def recommended_model(role: str, provider: str, saving: Optional[bool] = None) -> str:
+    """The model for a job when the user hasn't chosen one: the tested one, or
+    in saving mode a cheaper newer one like it."""
+    usual = _tested_model(role, provider)
+    if saving is None:
+        saving = load_settings()["saving_mode"] == "on"
+    return _cheaper_model(role, provider, usual) if saving else usual
+
+
+def _cheaper_model(role: str, provider: str, usual: str) -> str:
+    """The cheapest model for a job among `usual` and newer ones of its family.
+    Compares what the whole job would cost, not the price per token: a model
+    that thinks, or splits text into more tokens, can cost more at a lower
+    price. Changes only for a clear saving, on prices from the provider's page."""
+    kind = {"classifier": "slide_classifier"}.get(role, role)
+    prices = official_prices(provider)
+    costs = {m: _typical_stage_usd(provider, kind, m) for m in model_choices(provider)
+             if m in prices and _family(m) == _family(usual) and _version(m) > _version(usual)}
+    best = min(costs, default=usual, key=lambda m: (costs[m], [-n for n in _version(m)]))
+    if best == usual or costs[best] > 0.9 * _typical_stage_usd(provider, kind, usual):
+        return usual
+    return best
+
+
+def _tested_model(role: str, provider: str) -> str:
+    """The model tested for a job, or once the provider drops it, the newest
+    one of the same family."""
+    pick = PROVIDERS[provider]["models"][role]
+    entry = load_catalog().get(provider) or {}
+    there = entry.get("offered") or official_prices(provider)
+    if not there or _base_model(pick) in {_base_model(m) for m in there}:
+        return pick
+
+    same = [m for m in model_choices(provider) if _family(m) == _family(pick)]
+    return max(same, default=pick, key=_version)
+
+
+# ---- telling people when a recommended model changes ----
+
+_JOB_NAMES = {"digest": "digest", "panel": "panel", "takeaway": "takeaway",
+              "tagging": "topic tagging", "classifier": "slide finder"}
+
+
+def _describe_switch(provider: str, before: dict, after: dict) -> str:
+    """"The panel uses A instead of B, about $0.05 less per video." for
+    {job: model} before and after, or "" when they are the same."""
+    pairs: dict = {}
+    for role, model in after.items():
+        if before.get(role, model) != model:
+            pairs.setdefault((before[role], model), []).append(role)
+    if not pairs:
+        return ""
+    parts, saved = [], 0.0
+    for (old, new), roles in pairs.items():
+        names = [_JOB_NAMES[r] for r in roles]
+        parts.append(f"the {' and '.join([', '.join(names[:-1])] * (len(names) > 1) + names[-1:])} "
+                     f"use{'s' if len(names) == 1 else ''} {_base_model(new)} instead of {_base_model(old)}")
+        for role in roles:
+            kind = {"classifier": "slide_classifier"}.get(role, role)
+            saved += (_typical_stage_usd(provider, kind, old)
+                      - _typical_stage_usd(provider, kind, new))
+    text = "; ".join(parts)
+    if abs(saved) >= 0.005:
+        text += f", about ${abs(saved):.2f} {'less' if saved > 0 else 'more'} for a typical video"
+        if any("classifier" in roles for roles in pairs.values()):
+            text += " with slides"
+    return text[0].upper() + text[1:] + "."
+
+
+def _open_roles(provider: str) -> List[str]:
+    """The jobs whose model is ours to pick."""
+    return [r for r in _JOB_NAMES
+            if not _own_choice(r) or _model_provider(_own_choice(r)) not in (None, provider)]
+
+
+def _model_changes_path() -> Path:
+    return get_data_dir() / "model_changes.json"
+
+
+def load_model_changes() -> dict:
+    """{picks: {provider: {job: model}}, changes: [{at, text, seen}]}"""
+    try:
+        return json.loads(_model_changes_path().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def note_model_changes() -> str:
+    """Compare the recommended models with last time and write down what
+    changed, for the app to show. Returns the new note, or ""."""
+    import time as _t
+    try:
+        provider = active_provider()
+    except RuntimeError:
+        return ""
+    known = load_model_changes()
+    picks = {r: recommended_model(r, provider) for r in _open_roles(provider)}
+    before = (known.get("picks") or {}).get(provider)
+    if picks == before:
+        return ""
+    before = {r: m for r, m in (before or {}).items() if r in picks}
+    text = _describe_switch(provider, before, picks)
+    if text:
+        known["changes"] = [*(known.get("changes") or ()),
+                            {"at": _t.time(), "text": text, "seen": False}][-50:]
+    known["picks"] = {**(known.get("picks") or {}), provider: picks}
+    p = _model_changes_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(known, indent=1) + "\n")
+    tmp.replace(p)
+    return text
+
+
+def unseen_model_change() -> Optional[dict]:
+    """The latest change nobody has been told about: {id, text}."""
+    last = (load_model_changes().get("changes") or [None])[-1]
+    return None if not last or last["seen"] else {"id": str(last["at"]), "text": last["text"]}
+
+
+def mark_model_changes_seen() -> None:
+    known = load_model_changes()
+    if any(not c["seen"] for c in known.get("changes") or ()):
+        for c in known["changes"]:
+            c["seen"] = True
+        tmp = _model_changes_path().with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(known, indent=1) + "\n")
+        tmp.replace(_model_changes_path())
+
+
+def saving_note() -> dict:
+    """What saving mode does, or would do, today: {on, text, last}."""
+    from datetime import datetime
+    provider, on = _provider_usage()[0], load_settings()["saving_mode"] == "on"
+    roles = _open_roles(provider)
+    text = _describe_switch(provider, {r: recommended_model(r, provider, False) for r in roles},
+                            {r: recommended_model(r, provider, True) for r in roles})
+    if not text:
+        text = ("Nothing cheaper qualifies today. yt2md keeps checking." if on
+                else "It wouldn't change anything today.")
+    elif not on:
+        text = "If you turn it on: " + text[0].lower() + text[1:]
+    last = (load_model_changes().get("changes") or [None])[-1]
+    if last:
+        d = datetime.fromtimestamp(last["at"])
+        day = f"{d.day} {d:%B %Y}"
+        last = f"Since {day}." if last["text"] == text else f"Last change, {day}: {last['text']}"
+    return {"on": on, "text": text, "last": last or ""}
+
+
+def prices_note(provider: str) -> dict:
+    """Where the prices in use come from, for people: {text, problem, url}."""
+    from datetime import datetime
+    label, entry = PROVIDERS[provider]["label"], load_catalog().get(provider) or {}
+
+    def day(ts) -> str:
+        d = datetime.fromtimestamp(ts)
+        return f"{d.day} {d:%B %Y}"
+
+    text = (f"From {label}'s pricing page, read {day(entry['fetched_at'])}."
+            if entry.get("fetched_at") else
+            f"Built in, from December 2026. {label}'s pricing page hasn't been read yet.")
+    problem = (f"On {day(entry['attempted_at'])}, {entry['error']}." if entry.get("error") else "")
+    return {"text": text, "problem": problem, "url": PROVIDERS[provider]["prices_page"]}
 
 
 def _model_pricing(model: str) -> Optional[dict]:
-    """Resolve pricing for a model name. Resolution order:
-      1. billing-calibrated cache (~/yt2md/pricing_cache.json, when fresh) —
-         merged over the hardcoded fields so a partial calibration keeps the
-         rest of the table.
-      2. settings['model_pricing'][model] override.
-      3. DEFAULT_MODEL_PRICING hardcoded fallback.
-    Returns None for a fully-unknown model so estimate_cost_usd surfaces 'n/a'
-    rather than a silent $0.
+    """Dollars per million tokens for a model, or None when nobody knows:
+      1. the provider's pricing page (model_catalog.json);
+      2. rates worked out from real Anthropic billing (pricing_cache.json);
+      3. DEFAULT_MODEL_PRICING.
+    settings["model_pricing"][model] goes on top of whichever it is.
     """
-    try:
-        cache = load_pricing_cache()
-        if cache and model in cache:
-            merged = dict(DEFAULT_MODEL_PRICING.get(model) or {})
-            merged.update(cache[model])
-            if merged:
-                return merged
-    except Exception:
-        pass
-    try:
-        s = load_settings()
-        override = (s.get("model_pricing") or {}).get(model)
-        if override:
-            return override
-    except Exception:
-        pass
-    return DEFAULT_MODEL_PRICING.get(model)
+    base = _base_model(model)
+    official = official_prices(_model_provider(model))
+    rates = official.get(model) or official.get(base)
+    if not rates:
+        billed = load_pricing_cache() or {}
+        rates = {**(DEFAULT_MODEL_PRICING.get(base) or {}),
+                 **(billed.get(model) or billed.get(base) or {})}
+    mine = load_settings().get("model_pricing") or {}
+    return {**rates, **(mine.get(model) or mine.get(base) or {})} or None
+
+
+_unpriced: set = set()
 
 
 def estimate_cost_usd(model: str, usage) -> float:
-    """Dollar estimate for a single LLM call. Returns 0.0 when pricing is
-    unknown for the model — caller can choose to surface that as 'n/a'.
-    Token attributes default to 0 if missing (Claude Code backend).
-    """
+    """Dollar estimate for a single LLM call. A model nobody has a price for
+    is counted at the price of its provider's panel model, usually the dearest
+    in use, so the budget gate errs on the safe side."""
     rates = _model_pricing(model)
     if not rates:
-        return 0.0
+        stand_in = PROVIDERS[_model_provider(model) or "anthropic"]["models"]["panel"]
+        rates = _model_pricing(stand_in) or {}
+        if model not in _unpriced:
+            _unpriced.add(model)
+            print(f"[yt2md] no price known for {model}; counting it at the price of "
+                  f"{stand_in}. Add it to model_pricing in settings.json.", file=sys.stderr)
 
     def _tok(name: str) -> int:
         return int(getattr(usage, name, 0) or 0)
 
-    return (
-        _tok("input_tokens") / 1_000_000 * rates.get("input", 0.0)
-        + _tok("output_tokens") / 1_000_000 * rates.get("output", 0.0)
-        + _tok("cache_read_input_tokens") / 1_000_000 * rates.get("cache_read", 0.0)
-        + _tok("cache_creation_input_tokens") / 1_000_000 * rates.get("cache_creation", 0.0)
-    )
+    into, read, written = (_tok("input_tokens"), _tok("cache_read_input_tokens"),
+                           _tok("cache_creation_input_tokens"))
+    if into + read + written > (rates.get("long_over") or float("inf")):
+        rates = rates.get("long") or rates
+    return (into * rates.get("input", 0.0) + read * rates.get("cache_read", 0.0)
+            + written * rates.get("cache_creation", 0.0)
+            + _tok("output_tokens") * rates.get("output", 0.0)) / 1_000_000
 
 
 def _llm_usage_log_path() -> Path:
@@ -2273,10 +2533,7 @@ def record_llm_usage(
     batch: bool = False,
 ) -> dict:
     """Append a single usage record to ~/yt2md/logs/llm_usage.jsonl and
-    return the recorded dict. Cost is set to 0.0 for the claude-code backend
-    (subscription bills the user via their Anthropic plan, not per-call) so
-    the audit log stays consistent — token counts still recorded for
-    rate-limit awareness.
+    return the recorded dict.
 
     batch=True: the call went through the Message Batches API, which bills at
     50% of standard token rates. `_model_pricing` only knows full rates, so we
@@ -2285,7 +2542,7 @@ def record_llm_usage(
     """
     import time as _t
 
-    cost = 0.0 if backend_name == "claude-code" else estimate_cost_usd(model, usage)
+    cost = estimate_cost_usd(model, usage)
     if batch:
         cost *= 0.5
     entry = {
@@ -2330,6 +2587,8 @@ def usage_totals(entries: List[dict]) -> Tuple[List[dict], dict]:
 def read_llm_usage_log() -> List[dict]:
     """Load the full usage log into memory. The file stays small in
     practice (a few hundred bytes per entry, one entry per LLM call).
+
+    Anthropic was called "api" while it was the only provider with one.
     """
     p = _llm_usage_log_path()
     if not p.exists():
@@ -2342,9 +2601,12 @@ def read_llm_usage_log() -> List[dict]:
                 if not line:
                     continue
                 try:
-                    rows.append(json.loads(line))
+                    row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if row.get("backend") == "api":
+                    row["backend"] = "anthropic"
+                rows.append(row)
     except OSError:
         pass
     return rows
@@ -2355,8 +2617,8 @@ def read_llm_usage_log() -> List[dict]:
 #
 # yt2md can read its own billing via the Anthropic Admin API (Usage &
 # Cost endpoints; requires an org Admin key, sk-ant-admin...). Two uses:
-#   1. Self-calibrating pricing — derive effective $/Mtok from real
-#      billing so DEFAULT_MODEL_PRICING can't silently go stale.
+#   1. A check on prices — derive effective $/Mtok from real billing, used
+#      for a model its provider's pricing page doesn't list.
 #   2. Budget gate — refuse to START a new digest once this workspace's
 #      month-to-date spend crosses a threshold (under any Console cap).
 # Everything degrades gracefully (returns None / allows the action) when
@@ -2464,7 +2726,7 @@ def _norm_model(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
-# ---- Self-calibrating pricing ----------------------------------------
+# ---- Rates from real billing -------------------------------------------
 
 def fetch_usage_by_model(start_iso: str, end_iso: str) -> Optional[dict]:
     """Token counts grouped by model over a window:
@@ -2521,7 +2783,7 @@ def calibrate_pricing_from_billing(lookback_days: int = 14) -> dict:
     """Derive effective $/Mtok per (model, field) from real billing and write
     ~/yt2md/pricing_cache.json. Joins usage tokens to cost dollars by a
     normalized model key. Skips lines with too little volume or a rate that
-    diverges >3x from the hardcoded fallback (guards a mapping bug). Returns a
+    diverges >3x from the official price (guards a mapping bug). Returns a
     summary dict with ok / derived / warnings."""
     start, end = _utc_days_ago_iso(lookback_days), _utc_now_iso()
     usage = fetch_usage_by_model(start, end)
@@ -2546,12 +2808,14 @@ def calibrate_pricing_from_billing(lookback_days: int = 14) -> dict:
             continue
         rate = usd / (toks / 1_000_000)
         mid = u["_id"]
-        fb = (DEFAULT_MODEL_PRICING.get(mid) or {}).get(field)
+        base = _base_model(mid)
+        fb = (official_prices("anthropic").get(base) or DEFAULT_MODEL_PRICING.get(base)
+              or {}).get(field)
         if fb and (rate > fb * _PRICING_DIVERGENCE_GUARD
                    or rate < fb / _PRICING_DIVERGENCE_GUARD):
             warnings.append(
                 f"{mid}.{field}: billing-implied ${rate:.2f}/M diverges >3x "
-                f"from fallback ${fb}/M — skipped")
+                f"from the official ${fb}/M — skipped")
             continue
         derived.setdefault(mid, {})[field] = round(rate, 4)
 
@@ -2640,29 +2904,32 @@ def fetch_workspace_month_to_date_usd(workspace_id: str) -> Optional[float]:
 _ws_cost_cache = {"ts": 0.0, "usd": None, "ws": None}
 
 
-def _local_month_to_date_cost() -> float:
-    """Fallback: sum the local usage log for the current UTC month."""
+def _local_month_to_date_cost(skip: str = "") -> float:
+    """This UTC month's spend by the local usage log, leaving out provider
+    `skip`."""
     from datetime import datetime, timezone
     month_start = datetime.now(timezone.utc).replace(
         day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
     return sum(float(r.get("cost_usd") or 0)
-               for r in read_llm_usage_log() if (r.get("ts") or 0) >= month_start)
+               for r in read_llm_usage_log()
+               if (r.get("ts") or 0) >= month_start and r.get("backend") != skip)
 
 
 def workspace_month_to_date_cost(workspace_id: Optional[str]) -> Optional[float]:
-    """Authoritative month-to-date USD for a workspace (Admin Cost API, cached
-    ~5 min). Falls back to the local usage log when the API is unreachable.
-    Returns None only if there is no workspace and no local data."""
+    """Month-to-date USD. Anthropic's part is the workspace's authoritative
+    figure (Admin Cost API, cached ~5 min) when there is one; everything else
+    comes from the local usage log."""
     import time as _t
     if workspace_id:
+        others = _local_month_to_date_cost(skip="anthropic")
         c = _ws_cost_cache
         if (c["ws"] == workspace_id and c["usd"] is not None
                 and (_t.time() - c["ts"]) < _WS_COST_CACHE_TTL_SECS):
-            return c["usd"]
+            return c["usd"] + others
         usd = fetch_workspace_month_to_date_usd(workspace_id)
         if usd is not None:
             _ws_cost_cache.update(ts=_t.time(), usd=usd, ws=workspace_id)
-            return usd
+            return usd + others
     return _local_month_to_date_cost()
 
 
@@ -2700,23 +2967,36 @@ def check_budget(action: str = "start a new digest") -> Optional[str]:
     if mtd is None:
         return None
     if block and mtd >= block:
-        return (f"yt2md budget gate: workspace month-to-date spend is "
+        return (f"yt2md budget gate: month-to-date spend is "
                 f"${mtd:.2f} >= block threshold ${block:.2f}. Refusing to {action}. "
                 f"Raise budget_block_usd in settings.json or wait until next month "
-                f"(the Console hard cap still applies as a backstop).")
+                f"(a spend limit set with your provider still applies as a backstop).")
     if warn and mtd >= warn:
-        sys.stderr.write(f"[yt2md] budget warning: workspace month-to-date "
+        sys.stderr.write(f"[yt2md] budget warning: month-to-date "
                          f"${mtd:.2f} >= warn ${warn:.2f} (block at ${block:.2f}).\n")
     return None
 
 
 def cmd_refresh_pricing(args) -> int:
-    """yt2md refresh-pricing — recompute the model price table from your actual
-    Anthropic billing (Admin API) and cache it to ~/yt2md/pricing_cache.json."""
+    """yt2md refresh-pricing — read the providers' pricing pages again and, with
+    an Admin key, compare with what Anthropic actually billed."""
+    problems = refresh_catalog()
+    for provider, problem in problems.items():
+        note = prices_note(provider)
+        print(f"{PROVIDERS[provider]['label']}: {note['text']}"
+              + (f"\n  ! {note['problem']}" if problem else ""))
+        for role in ("digest", "panel"):
+            print(f"  {role}: {_price_label(model_for(role, provider))}")
+    changed, saving = note_model_changes(), saving_note()
+    if changed:
+        print(changed)
+    print(f"Saving mode is {'on' if saving['on'] else 'off'}. {saving['text']}")
+    failed = int(any(problems.values()))
+    if not _admin_api_key():
+        return failed
     res = calibrate_pricing_from_billing(lookback_days=args.lookback)
     if not res.get("ok"):
-        print(f"could not calibrate: {res.get('reason')}")
-        print("(set ANTHROPIC_ADMIN_KEY in the repo .env or ~/yt2md/.env)")
+        print(f"couldn't compare with billing: {res.get('reason')}")
         return 1
     if not res["derived"]:
         print("no model lines had enough billing volume to calibrate "
@@ -2728,49 +3008,102 @@ def cmd_refresh_pricing(args) -> int:
             print(f"  {mid}: " + ", ".join(f"{k}=${v}/M" for k, v in fields.items()))
     for w in res.get("warnings", []):
         print(f"  ! {w}")
-    return 0
+    return failed
+
+
+# Models that think before answering count it against the answer's limit, so
+# the caller's limit for the visible answer needs this much on top.
+REASONING_ROOM = 25_000
+
+
+def _thinks(model: str) -> bool:
+    """Whether a model thinks without being asked to. Claude does from version
+    5 on; every OpenAI and Gemini model offered here does."""
+    m = re.match(r"claude-[a-z]+-(\d+)", model)
+    return int(m.group(1)) >= 5 if m else not model.startswith("claude-")
+
+
+def _with_room(model: str, max_tokens: int) -> int:
+    return max_tokens + (REASONING_ROOM if _thinks(model) else 0)
+
+
+def _finish_answer(label: str, text: str, cut_short: bool, structured: bool,
+                   blocked: str) -> str:
+    if blocked:
+        raise LLMError(f"{label} declined to answer ({blocked}).")
+    # Half a panel is still worth reading; half a JSON document isn't.
+    if cut_short and (structured or not text.strip()):
+        raise LLMError(f"{label} ran out of room before finishing its answer. "
+                       "Try again, or choose another model in Settings.")
+    if not text.strip():
+        raise LLMError(f"{label} sent back an empty answer. Try again.")
+    return text
+
+
+def _read_answer(label: str, text: str, schema):
+    try:
+        return schema.model_validate_json(text)
+    except ValueError as e:
+        raise LLMError(f"{label} returned an answer that couldn't be read: {str(e)[:300]}")
 
 
 class AnthropicAPIBackend:
-    name = "api"
-    vision_supported = True
+    """Anthropic's Messages API, through its SDK."""
+    name = "anthropic"
 
-    def __init__(self):
+    def __init__(self, key: Optional[str] = None):
         import anthropic
-        self._client = anthropic.Anthropic()
+        import httpx
+        # With no timeout of our own, the SDK refuses requests that leave this
+        # much room for the answer.
+        self._client = anthropic.Anthropic(api_key=key or provider_key(self.name),
+                                           timeout=httpx.Timeout(900, connect=20))
+
+    def check_key(self) -> None:
+        self._client.models.list(limit=1)
+
+    def list_models(self) -> List[str]:
+        return [m.id for m in self._client.with_options(timeout=20, max_retries=1)
+                .models.list(limit=1000)]
 
     def text(self, *, system: str, user_text: str, model: str,
              max_tokens: int, cache: bool = False):
         block = {"type": "text", "text": user_text}
         if cache:
             block["cache_control"] = {"type": "ephemeral"}
-        response = self._client.messages.create(
-            model=model, max_tokens=max_tokens, system=system,
-            messages=[{"role": "user", "content": [block]}],
-        )
-        text = next(b.text for b in response.content if b.type == "text")
-        return text, response.usage
+        return self._ask(system, [block], model, max_tokens)
 
     def parse(self, *, system: str, user_text: str, model: str,
               max_tokens: int, schema, cache: bool = False):
         block = {"type": "text", "text": user_text}
         if cache:
             block["cache_control"] = {"type": "ephemeral"}
-        response = self._client.messages.parse(
-            model=model, max_tokens=max_tokens, system=system,
-            messages=[{"role": "user", "content": [block]}],
-            output_format=schema,
-        )
-        return response.parsed_output, response.usage
+        return self.vision_parse(system=system, content_blocks=[block], model=model,
+                                 max_tokens=max_tokens, schema=schema)
 
     def vision_parse(self, *, system: str, content_blocks: list,
                      model: str, max_tokens: int, schema):
-        response = self._client.messages.parse(
-            model=model, max_tokens=max_tokens, system=system,
-            messages=[{"role": "user", "content": content_blocks}],
-            output_format=schema,
-        )
-        return response.parsed_output, response.usage
+        text, usage = self._ask(system, content_blocks, model, max_tokens, schema)
+        return _read_answer("Anthropic", text, schema), usage
+
+    def _ask(self, system, content, model, max_tokens, schema=None):
+        import anthropic
+        config: dict = {}
+        if _thinks(model) and max_tokens <= 1000:  # labelling needs little thought
+            config["effort"] = "low"
+        if schema is not None:
+            config["format"] = {"type": "json_schema", "schema": anthropic.transform_schema(
+                schema.model_json_schema())}
+        r = self._client.messages.create(
+            model=model, max_tokens=_with_room(model, max_tokens), system=system,
+            messages=[{"role": "user", "content": content}],
+            **({"output_config": config} if config else {}))
+        why = str(r.stop_reason or "")
+        text = _finish_answer(
+            "Anthropic", "".join(b.text for b in r.content if b.type == "text"),
+            why in ("max_tokens", "model_context_window_exceeded"), schema is not None,
+            "refusal" if why == "refusal" else "")
+        return text, r.usage
 
     def text_batch(self, requests, *, poll_secs: float = 20.0,
                    timeout_secs: float = 7200.0, log=None) -> dict:
@@ -2796,7 +3129,7 @@ class AnthropicAPIBackend:
             Request(
                 custom_id=cid,
                 params=MessageCreateParamsNonStreaming(
-                    model=model, max_tokens=mt, system=system,
+                    model=model, max_tokens=_with_room(model, mt), system=system,
                     messages=[{"role": "user",
                                "content": [{"type": "text", "text": ut}]}],
                 ),
@@ -2827,558 +3160,247 @@ class AnthropicAPIBackend:
         for r in self._client.messages.batches.results(batch.id):
             if r.result.type == "succeeded":
                 msg = r.result.message
-                text = next((blk.text for blk in msg.content
-                             if blk.type == "text"), "")
-                out[r.custom_id] = (text, msg.usage)
+                text = "".join(blk.text for blk in msg.content if blk.type == "text")
+                if text.strip() and msg.stop_reason != "refusal":
+                    out[r.custom_id] = (text, msg.usage)
             elif log:
                 log(f"batch result {r.custom_id}: {r.result.type}")
         return out
 
 
-class ClaudeCodeBackend:
-    name = "claude-code"
+def _strict_schema(schema) -> dict:
+    """A Pydantic model's JSON schema in the form both OpenAI and Gemini take:
+    no references, no defaults, every property required, nothing extra."""
+    root = schema.model_json_schema()
+    defs = root.pop("$defs", {})
 
-    def __init__(self, *, vision_enabled: bool = False):
-        if not claude_code_installed():
-            raise RuntimeError("Claude Code is not installed in the sandbox.")
-        self._binary = str(claude_binary_path())
-        self._env = claude_subprocess_env()
-        self._vision_enabled = vision_enabled
+    def walk(node: dict) -> dict:
+        if "$ref" in node:
+            return walk(defs[node["$ref"].rsplit("/", 1)[-1]])
+        out = {k: v for k, v in node.items() if k not in ("default", "title")}
+        if "properties" in out:
+            out["properties"] = {n: walk(p) for n, p in out["properties"].items()}
+            out["required"] = list(out["properties"])
+            out["additionalProperties"] = False
+        if "items" in out:
+            out["items"] = walk(out["items"])
+        if "anyOf" in out:
+            out["anyOf"] = [walk(p) for p in out["anyOf"]]
+        return out
 
-    @property
-    def vision_supported(self) -> bool:
-        return self._vision_enabled
+    return walk(root)
 
-    def _run(self, *, prompt: str, model: str, schema=None,
-             timeout: float = 600.0):
-        cmd = [self._binary, "-p", prompt, "--model", model,
-               "--output-format", "json"]
-        if schema is not None:
-            cmd += ["--json-schema", json.dumps(schema.model_json_schema())]
-        proc = subprocess.run(
-            cmd, env=self._env, capture_output=True, text=True, timeout=timeout,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"claude -p failed (exit {proc.returncode}): "
-                f"{(proc.stderr or proc.stdout or '').strip()[:500]}"
-            )
-        return self._parse_output(proc.stdout)
+
+class _HTTPBackend:
+    """What OpenAI and Gemini share: requests, retries and error wording.
+    Subclasses build the request and read the answer."""
+
+    name = ""
+    TRIES = 4
+
+    def __init__(self, key: Optional[str] = None):
+        import httpx
+        self.label = PROVIDERS[self.name]["label"]
+        self._http = httpx.Client(
+            base_url=(os.environ.get(self.BASE_ENV) or self.BASE_URL).rstrip("/") + "/",
+            headers=self._auth(key or provider_key(self.name)),
+            timeout=httpx.Timeout(900, connect=20))
+
+    def text(self, *, system: str, user_text: str, model: str,
+             max_tokens: int, cache: bool = False):
+        return self._ask(system, [{"type": "text", "text": user_text}], model, max_tokens)
+
+    def parse(self, *, system: str, user_text: str, model: str,
+              max_tokens: int, schema, cache: bool = False):
+        return self.vision_parse(
+            system=system, content_blocks=[{"type": "text", "text": user_text}],
+            model=model, max_tokens=max_tokens, schema=schema)
+
+    def vision_parse(self, *, system: str, content_blocks: list,
+                     model: str, max_tokens: int, schema):
+        text, usage = self._ask(system, content_blocks, model, max_tokens, schema)
+        return _read_answer(self.label, text, schema), usage
 
     @staticmethod
-    def _parse_output(stdout: str):
-        """`claude -p --output-format json` emits a JSON envelope. Extract the
-        text/result and a usage namespace. Tolerant of envelope shape changes.
-        Raises RuntimeError when the envelope's `is_error` flag is set (which
-        Claude Code uses for auth + tool failures even when the process exits 0).
-        """
+    def _effort(max_tokens: int) -> str:
+        """Labelling a frame or a digest needs little thought."""
+        return "low" if max_tokens <= 1000 else "medium"
+
+    def _generate(self, path: str, body: dict, thinking: Tuple[dict, str]) -> dict:
+        """Send a request. Models without a thinking setting refuse it, so try
+        those once more without."""
         try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            # Defensive fallback: treat raw stdout as the result.
-            return stdout.strip(), _zero_usage()
-        result_text = (
-            payload.get("result")
-            or payload.get("text")
-            or payload.get("response")
-            or ""
-        )
-        if payload.get("is_error"):
-            raise RuntimeError(f"claude reported error: {result_text or '(no message)'}")
-        usage_dict = payload.get("usage") or {}
-        usage = _SN(
-            input_tokens=int(usage_dict.get("input_tokens") or 0),
-            output_tokens=int(usage_dict.get("output_tokens") or 0),
-            cache_read_input_tokens=int(usage_dict.get("cache_read_input_tokens") or 0),
-            cache_creation_input_tokens=int(
-                usage_dict.get("cache_creation_input_tokens") or 0
-            ),
-        )
-        return result_text, usage
+            return self._request("POST", path, body)
+        except LLMError as e:
+            if e.status != 400 or not re.search("reasoning|thinking", str(e), re.I):
+                raise
+        holder, name = thinking
+        del holder[name]
+        return self._request("POST", path, body)
 
-    def text(self, *, system: str, user_text: str, model: str,
-             max_tokens: int, cache: bool = False):
-        # No system-prompt CLI flag we rely on — combine system + user into
-        # one prompt with explicit delineation. cache is ignored (subprocess
-        # invocations don't share Anthropic's prompt cache).
-        prompt = f"<system>\n{system}\n</system>\n\n{user_text}"
-        return self._run(prompt=prompt, model=model)
-
-    def parse(self, *, system: str, user_text: str, model: str,
-              max_tokens: int, schema, cache: bool = False):
-        prompt = f"<system>\n{system}\n</system>\n\n{user_text}"
-        result_text, usage = self._run(prompt=prompt, model=model, schema=schema)
-        # --json-schema constrains the output to the schema; the result string
-        # IS the JSON we need to parse into the Pydantic model.
-        try:
-            data = json.loads(result_text) if isinstance(result_text, str) else result_text
-        except json.JSONDecodeError as e:
-            raise RuntimeError(
-                f"claude returned non-JSON for a schema-constrained call: {e}\n"
-                f"Output: {result_text[:500]}"
-            )
-        return schema.model_validate(data), usage
-
-    def vision_parse(self, *, system: str, content_blocks: list,
-                     model: str, max_tokens: int, schema):
-        if not self._vision_enabled:
-            raise VisionUnsupported(
-                "Claude Code vision is disabled. Enable claude_code_vision in "
-                "Settings to base64-embed images in prompts (token-heavy)."
-            )
-        # Opt-in path: serialize image blocks as base64 markers in the prompt.
-        # This is expensive — each image expands ~33% over its byte size and
-        # there's no native multipart in the CLI -p mode.
-        text_parts: list = []
-        for block in content_blocks:
-            if block.get("type") == "text":
-                text_parts.append(block["text"])
-            elif block.get("type") == "image":
-                src = block.get("source") or {}
-                if src.get("type") == "base64":
-                    text_parts.append(
-                        f"[image media_type={src.get('media_type','image/jpeg')} "
-                        f"data:base64]\n{src.get('data','')}\n[/image]"
-                    )
-        prompt = (
-            f"<system>\n{system}\n</system>\n\n" + "\n".join(text_parts)
-        )
-        result_text, usage = self._run(prompt=prompt, model=model, schema=schema)
-        try:
-            data = json.loads(result_text) if isinstance(result_text, str) else result_text
-        except json.JSONDecodeError as e:
-            raise RuntimeError(
-                f"claude returned non-JSON for vision call: {e}\nOutput: {result_text[:500]}"
-            )
-        return schema.model_validate(data), usage
-
-
-def _resolve_claude_binary_for_pty() -> Tuple[Optional[str], Optional[str]]:
-    """Find a `claude` on PATH whose --help advertises the flags the PTY
-    backend needs (--tools, --system-prompt, --disable-slash-commands). Older
-    npm-installed 1.x lacks --tools entirely; modern 2.x has it. Returns
-    (binary_path, None) on success, or (None, error_message) on failure."""
-    sandboxed = os.path.realpath(claude_binary_path())
-    seen: list = []
-    for candidate in _tool_candidates("claude"):
-        real = os.path.realpath(candidate)
-        if real == sandboxed:
-            continue  # its login is ours, not the user's Pro/Max session
-        seen.append(real)
-        try:
-            help_out = subprocess.run(
-                [candidate, "--help"],
-                capture_output=True, text=True, timeout=15,
-            ).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if "--tools" in help_out and "--system-prompt" in help_out:
-            return candidate, None
-    if not seen:
-        return None, (
-            "claude binary not found on PATH. Install Claude Code "
-            "(https://docs.claude.com/en/docs/claude-code/quickstart) "
-            "and sign in to your Pro/Max plan."
-        )
-    return None, (
-        f"None of the {len(seen)} `claude` install(s) on PATH support the "
-        "flags the PTY backend needs (--tools, --system-prompt). Candidates: "
-        + ", ".join(seen)
-        + ". Upgrade via `claude install` so the modern 2.x version is found "
-        "first on PATH."
-    )
-
-
-class ClaudeCodePtyBackend:
-    """Drives the sandboxed `claude` binary as an interactive REPL via a PTY,
-    instead of `claude -p`. Why: starting June 15 2026 Anthropic bills `-p` and
-    Agent SDK usage from a separate metered "Agent SDK credit" pool, while
-    *interactive* session usage continues to count against the user's Pro/Max
-    plan. Driving the REPL programmatically keeps the bill on the subscription.
-
-    Mechanics: spawn `claude` (no `-p`) under a PTY, wait for the input box to
-    settle, send the prompt via bracketed-paste so the REPL treats long inputs
-    as one atomic paste, then \\r to submit. Read stdout through a pyte virtual
-    terminal so the TUI's cursor-positioning ANSI is rendered to a clean
-    scrollable screen. Extract the response between the `⏺ ` marker and the
-    `✻ Brewed`/next-input-prompt footer.
-
-    Caveats:
-    - No token-usage envelope in interactive mode; usage counts come back zero.
-      That's accurate for cost-audit purposes — subscription billing has no
-      per-call dollar amount.
-    - Vision is not supported (interactive mode has no clean image-input path).
-    - The TUI is a moving target; pin the claude binary version and re-verify
-      the screen markers on upgrade. End-of-response detection is via "✻ Brewed"
-      / "✻ Cooking" / input-box redraw — Anthropic could change these.
-    - One PTY = one inflight request. Caller must serialize.
-    """
-    name = "claude-code-pty"
-    vision_supported = False
-
-    # Screen geometry. Wide because pyte preserves line wraps as real
-    # newlines — for parse() that breaks JSON strings whose values exceed the
-    # terminal width. Tall + history covers long-form responses (panel ≈ 2k
-    # words). We read both display + history when extracting.
-    _COLS = 1200
-    _ROWS = 500
-    _HISTORY = 20000
-
-    def __init__(self, *, vision_enabled: bool = False):
-        # Resolve the user's PRIMARY claude install (logged into claude.ai
-        # Pro/Max), not the sandboxed one. The sandbox runs -p with an API
-        # key fallback; the PTY backend's whole point is to hit the user's
-        # subscription, which is OAuth-authenticated in their primary config.
-        # Probe candidates because users can have multiple `claude` installs
-        # on PATH (e.g. an old npm-installed 1.x via nvm AND a current 2.x
-        # via `claude install`) — pick the first one whose --help mentions
-        # the flags we depend on.
-        binary, why = _resolve_claude_binary_for_pty()
-        if not binary:
-            raise RuntimeError(why)
-        try:
-            import pyte  # noqa: F401
-        except ImportError as e:
-            raise RuntimeError(
-                "pyte is required for the claude-code-pty backend. Run `uv sync`."
-            ) from e
-        self._binary = binary
-        # Inherit the user's environment so OAuth credentials and default
-        # CLAUDE_CONFIG_DIR (~/.claude) are visible. Explicitly strip
-        # ANTHROPIC_API_KEY so the REPL can't silently fall back to API
-        # billing if OAuth login is missing.
-        env = os.environ.copy()
-        env.pop("ANTHROPIC_API_KEY", None)
-        self._env = env
-        # CWD: a yt2md-controlled directory under the data dir so the REPL's
-        # workspace-trust state is isolated from the user's real projects.
-        workdir = get_data_dir() / "claude-pty-workdir"
-        workdir.mkdir(parents=True, exist_ok=True)
-        self._cwd = str(workdir)
-
-    def text(self, *, system: str, user_text: str, model: str,
-             max_tokens: int, cache: bool = False):
-        # max_tokens, cache: ignored — no equivalents in interactive mode.
-        text, usage = self._run(system=system, user_text=user_text, model=model)
-        return text, usage
-
-    def parse(self, *, system: str, user_text: str, model: str,
-              max_tokens: int, schema, cache: bool = False):
-        # No --json-schema flag in interactive mode; instruct via system prompt
-        # and validate on the way out.
-        schema_json = json.dumps(schema.model_json_schema())
-        sys_with_schema = (
-            system
-            + "\n\nReply with ONLY a single JSON object matching this schema. "
-            "Output raw JSON only — no markdown fences, no prose before or after.\n"
-            + schema_json
-        )
-        text, usage = self._run(
-            system=sys_with_schema, user_text=user_text, model=model,
-        )
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        if not m:
-            raise RuntimeError(
-                f"claude PTY returned non-JSON for a schema-constrained call. "
-                f"Output: {text[:500]}"
-            )
-        raw = m.group(0)
-        try:
-            return schema.model_validate(json.loads(raw)), usage
-        except json.JSONDecodeError:
-            # pyte hard-wraps long lines into separate screen rows, which
-            # surfaces as raw newlines inside JSON string values — invalid by
-            # spec. Fall back to collapsing all whitespace runs to a single
-            # space; JSON parsers treat whitespace as insignificant outside
-            # strings, and yt2md schemas use short string values where
-            # collapsing inside-string whitespace is acceptable.
-            collapsed = re.sub(r"\s+", " ", raw)
+    def _request(self, method: str, path: str, body: Optional[dict] = None) -> dict:
+        import httpx
+        import time as _t
+        for left in reversed(range(self.TRIES)):
+            wait = 2.0 ** (self.TRIES - 1 - left)
             try:
-                return schema.model_validate(json.loads(collapsed)), usage
-            except json.JSONDecodeError as e:
-                raise RuntimeError(
-                    f"claude PTY returned invalid JSON even after wrap-aware "
-                    f"collapse: {e}\nOutput: {raw[:800]}"
-                )
-
-    def vision_parse(self, *, system: str, content_blocks: list,
-                     model: str, max_tokens: int, schema):
-        raise VisionUnsupported(
-            "claude-code-pty backend does not support vision input. Use the api "
-            "backend, or switch to claude-code with claude_code_vision enabled."
-        )
-
-    def _run(self, *, system: str, user_text: str, model: str,
-             timeout: float = 600.0):
-        import pty
-        import select
-        import fcntl
-        import termios
-        import struct
-        import time
-        import pyte
-
-        # Use --tools="" (equals form) instead of --tools "" — commander.js's
-        # variadic <tools...> parser intermittently rejects the empty positional
-        # form with `error: unknown option '--tools'`, which then fails our boot
-        # detection. The equals form binds the empty value directly.
-        cmd = [
-            self._binary,
-            "--model", model,
-            "--system-prompt", system,
-            "--tools=",
-            "--disable-slash-commands",
-        ]
-
-        screen = pyte.HistoryScreen(self._COLS, self._ROWS, history=self._HISTORY)
-        stream = pyte.ByteStream(screen)
-
-        master, slave = pty.openpty()
-        fcntl.ioctl(
-            master, termios.TIOCSWINSZ,
-            struct.pack("HHHH", self._ROWS, self._COLS, 0, 0),
-        )
-        env = {
-            **self._env,
-            "TERM": "xterm-256color",
-            "COLUMNS": str(self._COLS),
-            "LINES": str(self._ROWS),
-        }
-        proc = subprocess.Popen(
-            cmd, stdin=slave, stdout=slave, stderr=slave,
-            close_fds=True, cwd=self._cwd, env=env,
-        )
-        os.close(slave)
-
-        def drain():
-            while True:
-                r, _, _ = select.select([master], [], [], 0.1)
-                if not r:
-                    return
-                try:
-                    chunk = os.read(master, 8192)
-                except OSError:
-                    return
-                if not chunk:
-                    return
-                stream.feed(chunk)
-
-        def screen_text() -> str:
-            buf: list = []
-            top = getattr(screen.history, "top", None)
-            if top is not None:
-                for line in top:
-                    buf.append("".join(c.data for c in line).rstrip())
-            for line in screen.display:
-                buf.append(line.rstrip())
-            return "\n".join(buf).rstrip()
-
-        try:
-            # Boot phase: wait for the input prompt to settle. The sandboxed
-            # claude may show first-run onboarding modals (theme picker,
-            # workspace trust, welcome splash) if it's never been driven
-            # interactively before — dismiss each by pressing Enter (the
-            # default-selected option is always the safe choice). Loop until
-            # we see the input-box footer.
-            boot_deadline = time.time() + 45.0
-            last_dismiss_at = 0.0
-            booted = False
-            while time.time() < boot_deadline:
-                drain()
-                t = screen_text()
-                if "for shortcuts" in t or "for agents" in t:
-                    booted = True
-                    break
-                # Modal heuristic: a numbered-options dialog with a "❯" pointer
-                # awaiting selection. The default highlighted option is what
-                # we'd choose interactively (trust=Yes, theme=Dark mode, etc.).
-                # Rate-limit our Enter presses so we don't double-submit.
-                looks_like_modal = (
-                    "❯" in t
-                    and re.search(r"\b1\.\s", t) is not None
-                    and ("confirm" in t.lower() or "select" in t.lower()
-                         or "choose" in t.lower() or "trust" in t.lower()
-                         or "let's get started" in t.lower())
-                )
-                if looks_like_modal and time.time() - last_dismiss_at > 1.5:
-                    os.write(master, b"\r")
-                    last_dismiss_at = time.time()
-                    time.sleep(0.8)
+                r = self._http.request(method, path, json=body)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # Never sent, so repeating it can't be billed twice.
+                if left:
+                    _t.sleep(wait)
                     continue
-                time.sleep(0.25)
-            if not booted:
-                raise RuntimeError(
-                    f"claude PTY did not reach an interactive prompt within 45s. "
-                    f"Last screen tail:\n{screen_text()[-800:]}"
-                )
-            time.sleep(0.4)
-            drain()
-
-            # Send the prompt via bracketed paste, then \r to submit. Without
-            # bracketed-paste markers, long inputs get chunked by kernel writes
-            # and the REPL treats each chunk as a separate paste.
-            BPS, BPE = b"\x1b[200~", b"\x1b[201~"
-            payload = BPS + user_text.encode("utf-8") + BPE
-            for i in range(0, len(payload), 1024):
-                os.write(master, payload[i:i + 1024])
-                time.sleep(0.005)
-            time.sleep(0.3)
-            os.write(master, b"\r")
-
-            # Wait for the response to settle. End-of-response signal is the
-            # `✻ <verb> for <duration>` footer Claude Code emits AFTER a
-            # response finishes (verb rotates: "Brewed", "Cogitated",
-            # "Cooking", "Baked", "Pondered" — match on shape, not the word).
-            # Duration switches format past 60s: "9s" / "1m 0s" / "1h 5m 30s"
-            # — match one-or-more "<digits><unit-letter>" chunks separated by
-            # whitespace. Earlier verb-only match missed everything > 60s,
-            # which is every digest/panel/takeaway call on a real video.
-            done_re = re.compile(r"✻\s+\w+\s+for\s+\d+\w(?:\s+\d+\w)*")
-            deadline = time.time() + timeout
-            seen_marker = False
-            while time.time() < deadline:
-                drain()
-                t = screen_text()
-                if "⏺" in t:
-                    seen_marker = True
-                lower = t.lower()
-                if "rate limit" in lower or "usage limit" in lower:
-                    raise RuntimeError(
-                        f"Claude Code reported a usage/rate limit. Tail:\n"
-                        f"{t[-500:]}"
-                    )
-                if seen_marker and done_re.search(t):
-                    time.sleep(0.5)
-                    drain()
-                    break
-                time.sleep(0.25)
-
-            response = self._extract_response(screen_text())
-            if not response:
-                raise RuntimeError(
-                    f"claude PTY produced no response within {timeout:.0f}s. "
-                    f"Final screen tail:\n{screen_text()[-600:]}"
-                )
-            return response, _zero_usage()
-        finally:
-            # Ctrl-C twice is Claude Code's escape to exit.
+                raise LLMError(f"Couldn't reach {self.label}. Check your connection "
+                               "and try again.")
+            except httpx.HTTPError as e:
+                raise LLMError(f"Lost the connection to {self.label} while waiting for "
+                               f"its answer ({type(e).__name__}). Try again.")
+            if r.status_code == 200:
+                try:
+                    return r.json()
+                except ValueError:
+                    raise LLMError(f"{self.label} sent back something that isn't JSON.")
             try:
-                os.write(master, b"\x03")
-                time.sleep(0.2)
-                os.write(master, b"\x03")
-                time.sleep(0.2)
-            except OSError:
-                pass
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            try:
-                os.close(master)
-            except OSError:
-                pass
+                err = r.json().get("error") or {}
+                detail, code = str(err.get("message") or ""), str(err.get("code") or "")
+            except (ValueError, AttributeError):
+                detail, code = r.text[:300], ""
+            if (r.status_code == 401 and "scope" not in detail.lower()
+                    or "API key not valid" in detail):
+                # OpenAI repeats part of the key in its own message.
+                raise LLMError(f"{self.label} didn't accept this API key.")
+            if code == "insufficient_quota":
+                raise LLMError(f"This {self.label} account has no credit left. Add some at "
+                               f"{PROVIDERS[self.name]['billing_url']}.")
+            if left and (r.status_code in (408, 429) or r.status_code >= 500):
+                try:
+                    wait = max(wait, float(r.headers.get("retry-after") or 0))
+                except ValueError:
+                    pass
+                _t.sleep(min(wait, 60))
+                continue
+            raise LLMError(f"{self.label} answered with error {r.status_code}: "
+                           f"{detail[:300] or 'no details'}", r.status_code)
+        raise AssertionError("unreachable")
+
+
+class OpenAIBackend(_HTTPBackend):
+    """OpenAI's Responses API."""
+    name = "openai"
+    BASE_ENV, BASE_URL = "OPENAI_BASE_URL", "https://api.openai.com/v1"
 
     @staticmethod
-    def _extract_response(text: str) -> str:
-        """Pull the assistant's text out of the rendered TUI. Response lives
-        between the LAST `⏺ ` marker and the subsequent `✻` footer / next `❯`
-        input box / horizontal rule.
-        """
-        lines = text.splitlines()
-        start: Optional[int] = None
-        for i in range(len(lines) - 1, -1, -1):
-            if lines[i].lstrip().startswith("⏺"):
-                start = i
-                break
-        if start is None:
-            return ""
-        out: list = []
-        for line in lines[start:]:
-            stripped = line.lstrip()
-            if stripped.startswith("✻") or stripped.startswith("❯"):
-                break
-            if stripped.startswith("─") and out:
-                break
-            if stripped.startswith("⏺"):
-                line = stripped[1:].lstrip()
-            out.append(line)
-        return "\n".join(l for l in out if l.strip()).strip()
+    def _auth(key: str) -> dict:
+        return {"Authorization": f"Bearer {key}"}
+
+    def check_key(self) -> None:
+        try:
+            self._request("GET", "models")
+        except LLMError as e:
+            # A key restricted to making requests can't list models, but works.
+            if "scope" not in str(e).lower():
+                raise
+
+    def list_models(self) -> List[str]:
+        self._http.timeout = 20
+        return [m["id"] for m in self._request("GET", "models").get("data") or ()]
+
+    def _ask(self, system, blocks, model, max_tokens, schema=None):
+        content = [
+            {"type": "input_text", "text": b["text"]} if b["type"] == "text" else
+            {"type": "input_image", "detail": "auto", "image_url":
+             f"data:{b['source']['media_type']};base64,{b['source']['data']}"}
+            for b in blocks]
+        body = {
+            "model": model, "instructions": system, "store": False,
+            "input": [{"role": "user", "content": content}],
+            "reasoning": {"effort": self._effort(max_tokens)},
+            "max_output_tokens": _with_room(model, max_tokens),
+        }
+        if schema is not None:
+            body["text"] = {"format": {
+                "type": "json_schema", "name": schema.__name__.strip("_"), "strict": True,
+                "schema": _strict_schema(schema)}}
+        r = self._generate("responses", body, (body, "reasoning"))
+        parts = [c for item in r.get("output") or () if item.get("type") == "message"
+                 for c in item.get("content") or ()]
+        refusal = next((c.get("refusal") for c in parts if c.get("type") == "refusal"), "")
+        why = (r.get("incomplete_details") or {}).get("reason") or ""
+        if r.get("status") == "failed":
+            refusal = (r.get("error") or {}).get("message") or "the request failed"
+        text = _finish_answer(
+            self.label,
+            "".join(c.get("text") or "" for c in parts if c.get("type") == "output_text"),
+            why == "max_output_tokens", schema is not None,
+            refusal or ("content filter" if why == "content_filter" else ""))
+        u = r.get("usage") or {}
+        cached = u.get("input_tokens_details") or {}
+        read, written = cached.get("cached_tokens") or 0, cached.get("cache_write_tokens") or 0
+        return text, _SN(
+            input_tokens=max(0, (u.get("input_tokens") or 0) - read - written),
+            output_tokens=u.get("output_tokens") or 0,
+            cache_read_input_tokens=read, cache_creation_input_tokens=written)
 
 
-def select_backend(*, vision_enabled: Optional[bool] = None,
-                   for_vision: bool = False):
-    """Resolve the active LLM backend from settings + environment.
+class GeminiBackend(_HTTPBackend):
+    """Google's Gemini API (generateContent)."""
+    name = "gemini"
+    BASE_ENV, BASE_URL = "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
 
-    Honors settings["llm_backend"] in {"auto", "api", "claude-code", "claude-code-pty"}:
-      - "auto":            prefer "api" when ANTHROPIC_API_KEY is set, else
-                           "claude-code" when sandboxed claude is installed and
-                           logged in, else raises RuntimeError.
-      - "api":             requires ANTHROPIC_API_KEY.
-      - "claude-code":     requires sandbox install + login. Uses `claude -p`;
-                           after Jun 15 2026 this bills against the Agent SDK
-                           credit pool, not the Pro/Max subscription.
-      - "claude-code-pty": requires `claude` on PATH + OAuth Pro/Max login.
-                           Drives the REPL via a PTY so text/parse calls stay
-                           on subscription billing. No native vision; vision
-                           callers should pass for_vision=True to opportunistically
-                           route those calls to the API backend (preserves frame
-                           quality while keeping text/panel/etc. on subscription).
+    @staticmethod
+    def _auth(key: str) -> dict:
+        return {"x-goog-api-key": key}
 
-    for_vision=True: caller is about to make a vision_parse() call. If the
-    primary backend can't do vision and ANTHROPIC_API_KEY is set, transparently
-    return AnthropicAPIBackend() instead — implements the hybrid PTY-for-text +
-    API-for-vision routing without exposing a new user-facing setting. If no
-    API key is available, returns the primary backend anyway and lets the
-    caller's VisionUnsupported fallback handle it.
-    """
-    s = load_settings()
-    choice = (s.get("llm_backend") or "auto").lower()
-    if vision_enabled is None:
-        vision_enabled = bool(s.get("claude_code_vision", False))
+    def check_key(self) -> None:
+        self._request("GET", "models?pageSize=1")
 
-    # Hybrid short-circuit: PTY mode has no vision path; route image calls
-    # through the API when a key is available. The text/parse split keeps the
-    # vast majority of token volume on the subscription while preserving the
-    # frame-picking quality that timestamp-based fallback can't match.
-    if for_vision and choice == "claude-code-pty" and os.environ.get("ANTHROPIC_API_KEY"):
-        return AnthropicAPIBackend()
+    def list_models(self) -> List[str]:
+        self._http.timeout = 20
+        return [m["name"].removeprefix("models/")
+                for m in self._request("GET", "models?pageSize=1000").get("models") or ()
+                if "generateContent" in m.get("supportedGenerationMethods", ("generateContent",))]
 
-    if choice == "api":
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            raise RuntimeError(
-                "llm_backend=api but ANTHROPIC_API_KEY is not set. "
-                "Configure it in Settings or switch backend to claude-code."
-            )
-        return AnthropicAPIBackend()
+    def _ask(self, system, blocks, model, max_tokens, schema=None):
+        config = {
+            "maxOutputTokens": _with_room(model, max_tokens),
+            "thinkingConfig": {"thinkingLevel": self._effort(max_tokens).upper()},
+        }
+        if schema is not None:
+            config.update(responseMimeType="application/json",
+                          responseJsonSchema=_strict_schema(schema))
+        from urllib.parse import quote
+        r = self._generate(f"models/{quote(model, safe='')}:generateContent", {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [
+                {"text": b["text"]} if b["type"] == "text" else
+                {"inlineData": {"mimeType": b["source"]["media_type"],
+                                "data": b["source"]["data"]}}
+                for b in blocks]}],
+            "generationConfig": config,
+        }, (config, "thinkingConfig"))
+        answer = (r.get("candidates") or [{}])[0]
+        why = answer.get("finishReason") or ""
+        text = _finish_answer(
+            self.label,
+            "".join(p.get("text") or "" for p in (answer.get("content") or {}).get("parts") or ()
+                    if not p.get("thought")),
+            why == "MAX_TOKENS", schema is not None,
+            (r.get("promptFeedback") or {}).get("blockReason")
+            or (why if why not in ("", "STOP", "MAX_TOKENS") else ""))
+        u = r.get("usageMetadata") or {}
+        cached = u.get("cachedContentTokenCount") or 0
+        return text, _SN(
+            input_tokens=max(0, (u.get("promptTokenCount") or 0) - cached),
+            output_tokens=(u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0),
+            cache_read_input_tokens=cached, cache_creation_input_tokens=0)
 
-    if choice == "claude-code":
-        if not claude_code_installed():
-            raise RuntimeError(
-                "llm_backend=claude-code but Claude Code is not installed. "
-                "Run /setup to install it."
-            )
-        return ClaudeCodeBackend(vision_enabled=vision_enabled)
 
-    if choice == "claude-code-pty":
-        # Doesn't use the yt2md sandbox — uses the user's primary `claude` so
-        # OAuth (Pro/Max) auth applies. ClaudeCodePtyBackend.__init__ raises
-        # a descriptive error if `claude` is not on PATH.
-        return ClaudeCodePtyBackend(vision_enabled=vision_enabled)
+BACKENDS = {"anthropic": AnthropicAPIBackend, "openai": OpenAIBackend, "gemini": GeminiBackend}
 
-    # auto: prefer API when key is set (keeps prompt caching + native vision);
-    # else fall through to Claude Code only when both installed AND we have a
-    # cached login signal (sentinel). Otherwise raise so the caller redirects
-    # to /setup rather than burning a doomed call.
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return AnthropicAPIBackend()
-    if (claude_code_installed()
-            and _claude_code_session_state.get("logged_in", False)):
-        return ClaudeCodeBackend(vision_enabled=vision_enabled)
-    raise RuntimeError(
-        "No LLM backend configured. Set ANTHROPIC_API_KEY or install + sign "
-        "in to Claude Code via /setup."
-    )
+
+def select_backend():
+    """The backend for the active provider (see active_provider)."""
+    return BACKENDS[active_provider()]()
 
 
 # ---------- Markdown digest (transcript-primary, LLM-summarized) ----------
@@ -3411,7 +3433,7 @@ def generate_digest(
     output_language: str = "auto",
     backend=None,
 ):
-    """Call Claude to segment the transcript into topics. Returns a parsed VideoDigest.
+    """Segment the transcript into topics. Returns a parsed VideoDigest.
 
     source_lang is the BCP-47 language code of the transcript (e.g. 'en', 'zh-Hans').
     output_language: 'auto' (write in source language) or 'en' (force English).
@@ -3468,9 +3490,6 @@ def generate_digest(
         system=DIGEST_SYSTEM_PROMPT, user_text=user_text,
         model=model, max_tokens=16000, schema=VideoDigest,
     )
-
-
-DEFAULT_PANEL_MODEL = "claude-opus-4-7"
 
 
 PANEL_SYSTEM_PROMPT = (
@@ -3549,13 +3568,13 @@ def generate_panel_discussion(
     output_language: str = "auto",
     backend=None,
 ):
-    """Call Claude to simulate a panel of domain-relevant experts discussing a video.
+    """Simulate a panel of domain-relevant experts discussing a video.
     Returns (markdown_text, usage).
 
     source_lang / output_language follow the same convention as generate_digest:
     'auto' writes the panel in the transcript's language; 'en' forces English.
 
-    Costs ~one Opus call per click (≈ 4–8k input + 2–4k output tokens). Output is
+    Costs one call to the panel model per click (≈ 4–8k input + 2–4k output tokens). Output is
     one markdown document the caller writes to digests/<id>/panel.md.
     """
     system, user_text, max_tokens = build_panel_request(
@@ -3568,9 +3587,6 @@ def generate_panel_discussion(
         system=system, user_text=user_text,
         model=model, max_tokens=max_tokens,
     )
-
-
-DEFAULT_TAKEAWAY_MODEL = "claude-sonnet-4-6"
 
 
 TAKEAWAY_SYSTEM_PROMPT = (
@@ -3789,7 +3805,7 @@ def vision_pick_frames(
     segments: Optional[List["TranscriptSegment"]] = None,
     backend=None,
 ):
-    """Use Claude's vision to pick the best frame per topic from in-window candidates.
+    """Use a vision model to pick the best frame per topic from in-window candidates.
 
     Returns a dict {topic_index -> chosen_frame_path}, plus the API usage object.
     Topics with no in-window candidates are omitted (caller falls back to timestamp-based pick).
@@ -3797,9 +3813,6 @@ def vision_pick_frames(
     If `segments` is provided, the per-topic transcript slice is included so vision
     can ground picks on what the narrator is saying at each candidate's timestamp
     (e.g. "speaker says 'as you can see in this diagram' at 04:23 → frame at 04:23").
-
-    Raises VisionUnsupported when the active backend can't process images
-    (e.g. Claude Code with vision opt-out). Caller should fall back.
     """
     from pydantic import BaseModel
     from typing import List as TList
@@ -3890,11 +3903,6 @@ def vision_pick_frames(
 
     if backend is None:
         backend = select_backend()
-    if not getattr(backend, "vision_supported", False):
-        raise VisionUnsupported(
-            f"Backend {backend.name!r} does not support vision in the current "
-            "configuration."
-        )
     parsed, usage = backend.vision_parse(
         system=system, content_blocks=content,
         model=model, max_tokens=4000, schema=FrameChoices,
@@ -3941,7 +3949,7 @@ def write_markdown_digest(
     Digest object, and writes BOTH digest.md AND digest.json atomically.
 
     Phase B: JSON is the source of truth — `digest.md` is rendered from
-    the JSON via `render_digest_md`, so a future read via the agent API
+    the JSON via `render_digest_md`, so a future read via the library API
     skips the markdown parser entirely. (Legacy digests written before
     this change still work via the parse-on-read fallback in
     `load_digest_json`.)
@@ -4031,7 +4039,7 @@ def render_takeaway_markdown(
     return re.sub(r"\[(\d+:\d+(?::\d+)?)\](?!\()", _link, body) + "\n"
 
 
-# ---------- Subcommands: watch / meta / serve ----------
+# ---------- Subcommands ----------
 
 LATEST_LIMIT = 10
 MAX_NEW_PER_RUN = 3
@@ -4141,7 +4149,7 @@ def _flat_playlist_cookie_args() -> List[str]:
     "The playlist does not exist" to an anonymous request for one. The download
     path already honours this setting (see _YtDlp); the
     listers need it too or a private playlist is invisible to `watch add`,
-    `yt2md playlist`, and the /channels video list alike.
+    `yt2md playlist`, and the app's list of a channel's videos alike.
     """
     browser = (
         load_settings().get("cookies_from_browser")
@@ -4189,7 +4197,7 @@ def _list_channel_videos(url: str, limit: int = LATEST_LIMIT) -> List[str]:
 # (median ~$0.35/video batched, ~$0.65 unbatched), so it is deliberately NOT
 # wired into any automatic path: it never touches channels.txt or state.json,
 # so the scheduler can't re-trigger one. Both surfaces (CLI `yt2md playlist`
-# and the /channels page) plan first and require an explicit confirmation
+# and the Mac app) plan first and require an explicit confirmation
 # before a single call is made.
 
 # Hard ceiling on how many playlist entries we will even look at. A runaway
@@ -4199,8 +4207,16 @@ PLAYLIST_MAX_ENTRIES = 200
 # Stage names in the usage log, split by how a backfill bills them.
 _BATCHABLE_KINDS = ("panel", "takeaway")      # halved by the Message Batch API
 _SLIDE_KINDS = ("slide_classifier", "vision_pick")  # skipped unless --slides
-# Fallback when there's no local history to learn from (fresh install).
-_FALLBACK_VIDEO_COST_USD = 0.65
+
+
+def _provider_usage() -> Tuple[str, List[dict]]:
+    """The active provider and its own rows of the usage log. What a video cost
+    at another provider says little about what the next one will."""
+    try:
+        provider = active_provider()
+    except RuntimeError:
+        provider = next(iter(PROVIDERS))
+    return provider, [e for e in read_llm_usage_log() if e.get("backend") == provider]
 
 
 def _list_playlist_entries(
@@ -4225,60 +4241,109 @@ def _list_playlist_entries(
     return entries
 
 
+# Tokens in and out of each stage for a typical video (this project's own
+# medians, rounded up), and what models that think add to the output.
+_TYPICAL_TOKENS = {
+    "digest": (9_000, 2_200, 4_500), "panel": (13_000, 5_000, 4_500),
+    "takeaway": (14_000, 800, 2_500), "tagging": (1_000, 100, 200),
+    "slide_classifier": (46_000, 3_700, 5_000), "vision_pick": (39_000, 700, 1_000),
+}
+
+
+def _stage_model(kind: str, provider: str) -> str:
+    return model_for({"slide_classifier": "classifier", "vision_pick": "digest"}.get(kind, kind),
+                     provider)
+
+
+def _token_ratio(new: str, old: str) -> float:
+    """How many more tokens one Claude model makes of the same text than
+    another. From 4.7 on it is about 30% more (Anthropic's pricing page)."""
+    if not (new.startswith("claude-") and old.startswith("claude-")):
+        return 1.0
+
+    def size(model: str) -> float:
+        return 1.3 if _version(model) >= [4, 7] else 1.0
+
+    return size(new) / size(old)
+
+
+def _typical_stage_usd(provider: str, kind: str, model: Optional[str] = None) -> float:
+    model = model or _stage_model(kind, provider)
+    into, out, thought = _TYPICAL_TOKENS[kind]
+    # The counts were measured with these models.
+    ratio = _token_ratio(model, PROVIDERS["anthropic"]["models"][
+        {"slide_classifier": "classifier", "vision_pick": "digest"}.get(kind, kind)])
+    return estimate_cost_usd(model, _SN(
+        input_tokens=into * ratio,
+        output_tokens=out * ratio + (thought if _thinks(model) else 0)))
+
+
+def _costs_now(provider: str, entries: List[dict]) -> List[Tuple[str, str, float]]:
+    """(video, stage, dollars) for past calls, each priced as if it ran today
+    with the model now chosen for its stage. What it cost then would go stale
+    with every change of price or model."""
+    models = {kind: _stage_model(kind, provider) for kind in _TYPICAL_TOKENS}
+    out = []
+    for e in entries:
+        vid, kind = e.get("video_id"), e.get("kind")
+        if not vid or kind not in models:
+            continue
+        thought = (_TYPICAL_TOKENS[kind][2]
+                   if _thinks(models[kind]) and not _thinks(e.get("model") or "") else 0)
+        if kind == "slide_classifier":
+            thought //= 50  # one of about 50 calls per video
+        ratio = _token_ratio(models[kind], e.get("model") or "")
+        usage = _SN(**{k: (v or 0) * ratio for k, v in e.items() if k.endswith("_tokens")})
+        usage.output_tokens = (e.get("output_tokens") or 0) * ratio + thought
+        out.append((vid, kind, estimate_cost_usd(models[kind], usage)))
+    return out
+
+
+def typical_cost_usd(provider: str, slides: bool = False) -> float:
+    """A digest with panel and takeaway at a provider, before there is any
+    history to go by."""
+    return sum(_typical_stage_usd(provider, k) for k in _TYPICAL_TOKENS
+               if slides or k not in _SLIDE_KINDS)
+
+
 def estimate_stage_cost_usd(kind: str) -> float:
     """Median cost of one panel / takeaway / slides deck in this library."""
-    kinds = _SLIDE_KINDS if kind == "slides" else (kind,)
-    per_video: dict = {}
-    for e in read_llm_usage_log():
-        if e.get("kind") in kinds and e.get("cost_usd"):
-            # A batched call billed half; a button press won't.
-            cost = e["cost_usd"] * (2 if e.get("batch") else 1)
-            per_video[e.get("video_id")] = per_video.get(e.get("video_id"), 0) + cost
-    if not per_video:
-        return {"panel": 0.30, "takeaway": 0.09, "slides": 0.10}.get(kind, 0.0)
     import statistics
+    kinds = _SLIDE_KINDS if kind == "slides" else (kind,)
+    provider, entries = _provider_usage()
+    per_video: dict = {}
+    for vid, stage, cost in _costs_now(provider, entries):
+        if stage in kinds and cost:
+            per_video[vid] = per_video.get(vid, 0) + cost
+    if not per_video:
+        return sum(_typical_stage_usd(provider, k) for k in kinds)
     return statistics.median(per_video.values())
 
 
 def estimate_video_cost_usd(*, batched: bool = True, slides: bool = False) -> float:
-    """Median per-video pipeline cost, derived from this install's real usage log.
+    """Median per-video pipeline cost: the tokens in this install's own usage
+    log at today's prices, or a typical video's when there's no history yet.
+    The log beats a constant because the number depends on the user's own mix
+    (talk length, caption availability, slide density).
 
-    Beats a hardcoded constant because the number that matters depends on the
-    user's own video mix (talk length, caption availability, slide density).
-    Falls back to a constant when there's no history yet.
-
-    batched=True halves the panel/takeaway stages, matching what the Message
-    Batches API actually bills. slides=False drops the vision stages, matching
+    batched=True halves the panel/takeaway stages, matching what Anthropic's
+    Message Batches API actually bills (the other providers run them one by
+    one, at full price). slides=False drops the vision stages, matching
     the current default (slides are opt-in via --slides).
     """
-    log_path = get_data_dir() / "logs" / "llm_usage.jsonl"
+    import statistics
+    provider, entries = _provider_usage()
+    calls = _costs_now(provider, entries)
+    if not any(cost for _, kind, cost in calls if slides or kind not in _SLIDE_KINDS):
+        calls = [("typical", k, _typical_stage_usd(provider, k)) for k in _TYPICAL_TOKENS]
     per_video: dict = {}
-    try:
-        with log_path.open() as fh:
-            for line in fh:
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                vid = rec.get("video_id")
-                if not vid:
-                    continue
-                kind = rec.get("kind") or ""
-                if not slides and kind in _SLIDE_KINDS:
-                    continue
-                cost = rec.get("cost_usd") or 0.0
-                if batched and kind in _BATCHABLE_KINDS:
-                    cost *= 0.5
-                per_video[vid] = per_video.get(vid, 0.0) + cost
-    except OSError:
-        return _FALLBACK_VIDEO_COST_USD
-    costs = sorted(c for c in per_video.values() if c > 0)
-    if not costs:
-        return _FALLBACK_VIDEO_COST_USD
-    mid = len(costs) // 2
-    if len(costs) % 2:
-        return costs[mid]
-    return (costs[mid - 1] + costs[mid]) / 2
+    for vid, kind, cost in calls:
+        if not slides and kind in _SLIDE_KINDS:
+            continue
+        if batched and provider == "anthropic" and kind in _BATCHABLE_KINDS:
+            cost *= 0.5
+        per_video[vid] = per_video.get(vid, 0.0) + cost
+    return statistics.median(c for c in per_video.values() if c > 0)
 
 
 def plan_playlist_backfill(
@@ -4291,9 +4356,9 @@ def plan_playlist_backfill(
 ) -> dict:
     """Work out what a backfill of `url` would do, WITHOUT doing any of it.
 
-    Backs the CLI dry-run, the /channels expandable video list, and the web
-    confirm dialog — one planner so all three can never disagree about what
-    is about to run or what it costs.
+    Backs the CLI dry-run and the Mac app's video list and confirmation — one
+    planner, so they can never disagree about what is about to run or what it
+    costs.
 
     Each entry gets a state:
       digested  - digest.md already on disk; a backfill skips it
@@ -4441,7 +4506,7 @@ def run_playlist_backfill(
             batch_takeaways_for_videos(done, digests_dir=digests_dir, log=log)
         except Exception as e:
             log(f"  [warn] batched generation failed ({type(e).__name__}: {e}); "
-                "regenerate from the reader")
+                "regenerate them in the app")
     return {"digested": done, "failed": failed, "aborted": aborted}
 
 
@@ -4519,7 +4584,7 @@ def _is_permanent_failure(output: str) -> bool:
 
 def cmd_watch_run(args) -> int:
     """Poll every subscription once. Only one poll runs at a time across the
-    app, `serve` and the shell: two would race on state.json and pay twice for
+    app and the shell: two would race on state.json and pay twice for
     the same new video."""
     import time as _t
     lock = ProcessLock("poll")
@@ -4550,10 +4615,10 @@ def _poll_subscriptions() -> int:
     state = load_state()
     any_failures = False
 
-    # When the API backend is active, defer the panel + takeaway text calls out
+    # When Anthropic is the provider, defer the panel + takeaway text calls out
     # of each per-video subprocess and run them as ONE Message Batch across the
-    # whole poll (50% off). PTY / claude-code have no batch endpoint, so those
-    # keep generating inline in the subprocess (use_batch=False).
+    # whole poll (50% off). The other providers generate them inline in the
+    # subprocess (use_batch=False).
     use_batch = _batch_capable()
     batch_vids: list = []
 
@@ -4605,7 +4670,7 @@ def _poll_subscriptions() -> int:
     # takeaways can integrate them. Both reconcile any misses with a sync build,
     # so a batch hiccup never leaves a video without its panel/takeaway. The
     # video is already marked seen (digest succeeded), so a failure here only
-    # costs the batch discount, not the digest — and the web buttons can still
+    # costs the batch discount, not the digest — and the app's buttons can still
     # regenerate on demand.
     if use_batch and batch_vids:
         print(f"--- batching panel + takeaway for {len(batch_vids)} video(s) "
@@ -4615,7 +4680,7 @@ def _poll_subscriptions() -> int:
             batch_takeaways_for_videos(batch_vids, digests_dir=digests_dir)
         except Exception as e:
             print(f"  [warn] batched generation failed ({type(e).__name__}: {e}); "
-                  "panels/takeaways can be regenerated from the reader",
+                  "panels/takeaways can be regenerated in the app",
                   file=sys.stderr)
 
     save_state(state)
@@ -4705,12 +4770,12 @@ def cmd_playlist(args) -> int:
 # ---- in-process scheduler ----
 #
 # Cadenced background runner for `yt2md watch run` (subscription poll). Lives
-# inside `yt2md serve`: a daemon thread ticks every ~30s, fires due jobs as
+# inside `yt2md engine`: a daemon thread ticks every ~30s, fires due jobs as
 # detached subprocesses, tracks pid + exit code in schedule_state.json for
-# the /schedule UI.
+# the app's schedule.
 #
-# Tradeoff: scheduling pauses while serve is down — for an interactively-used
-# reader this is fine; missed slots fire on next start (catch-up semantics).
+# Tradeoff: scheduling pauses while the app is closed — for a reading app
+# this is fine; missed slots fire on next start (catch-up semantics).
 
 DEFAULT_SCHEDULE_CONFIG = {
     "poll_interval_hours": 6,
@@ -4721,7 +4786,7 @@ _scheduler_jobs: dict = {}
 _scheduler_thread = None
 _scheduler_lock_obj = None
 # Held while this process's scheduler loop is the live one. Any number of
-# `serve` / `engine` processes may run; only the holder ticks, and another
+# `engine` processes may run; only the holder ticks, and another
 # takes over within one tick if the holder exits.
 _scheduler_lease: Optional[ProcessLock] = None
 
@@ -4784,38 +4849,33 @@ def _save_schedule_state(state: dict) -> None:
 
 # ---- user-tunable settings (model + tooling choices) ----
 #
-# Lives at ~/yt2md/settings.json. Editable via the /settings page; flows into
+# Lives at ~/yt2md/settings.json. Editable on the app's Settings page; flows into
 # every subprocess spawn (one-off, scheduled poll) as YT2MD_* env vars, so the
-# digest CLI's argparse defaults pick them up. The /digests/<id>/discuss route
-# reads settings directly (it runs in-process).
+# digest CLI's argparse defaults pick them up.
 
 DEFAULT_SETTINGS = {
-    "digest_model": "claude-sonnet-4-6",
-    "panel_model": "claude-opus-4-7",
+    # Empty model names mean the provider's own default (see PROVIDERS).
+    "digest_model": "",
+    "panel_model": "",
     "whisper_model": DEFAULT_WHISPER_MODEL,
     "cookies_from_browser": "",
     # "auto" = write the digest in the same language as the transcript;
     # "en" = always translate to English. Applies to both the per-video digest
     # and the panel discussion.
     "digest_language": "auto",
-    # Which auth path to use for LLM calls.
-    #   "auto":        prefer ANTHROPIC_API_KEY when set; else use the bundled
-    #                  Claude Code sandbox if installed + logged in.
-    #   "api":         force direct Anthropic API (requires ANTHROPIC_API_KEY).
-    #   "claude-code": force the bundled Claude Code subprocess backend.
+    # Which provider makes the LLM calls: a key of PROVIDERS, or "auto" for
+    # the first one that has an API key.
     "llm_backend": "auto",
-    # Vision frame-picking is automatic for the API backend (cheap & native)
-    # but disabled by default for Claude Code (no -p image flag; we'd have to
-    # base64-embed → token-heavy). Toggle on if you want vision via Claude
-    # Code despite the cost.
-    "claude_code_vision": False,
-    # When generating slides, use a vision-LLM (typically Haiku) to filter
+    # "on" lets the recommended models move to newer, cheaper ones of the same
+    # family by themselves (see _cheaper_model). Models the user chose stay.
+    "saving_mode": "off",
+    # When generating slides, use a vision-LLM to filter
     # raw extracted frames down to actual deck slides. Trades a small LLM
-    # cost (~$0.005 per video via 3×3 grid batching with Haiku) for a much
+    # cost (~$0.005 per video via 3×3 grid batching) for a much
     # cleaner deck. Set False to use pure pHash dedup only.
     "slide_classification": True,
-    "slide_classifier_model": "claude-haiku-4-5-20251001",
-    # Which TTS backend the 🎧 Listen button uses.
+    "slide_classifier_model": "",
+    # Which TTS backend makes the audio versions.
     #   "macos":      built-in `say` + ffmpeg. Free, offline, lower quality
     #                 unless you set Siri Voice 1 as your system voice.
     #   "elevenlabs": ElevenLabs API. Much higher quality, costs against
@@ -4848,14 +4908,20 @@ DEFAULT_SETTINGS = {
     "budget_warn_usd": 15.0,
     "budget_block_usd": 18.0,
     # Per-model price overrides, e.g. {"claude-opus-4-7": {"input": 5.0, ...}}.
-    # Lowest precedence after the billing-calibrated cache; mainly an escape
-    # hatch. Registered here so load_settings() doesn't filter it out.
+    # They win over the provider's own page, for a rate negotiated privately.
+    # Registered here so load_settings() doesn't filter it out.
     "model_pricing": {},
 }
 
 
 def _settings_file() -> Path:
     return get_data_dir() / "settings.json"
+
+
+_OLD_DEFAULT_MODELS = {
+    "digest_model": "claude-sonnet-4-6", "panel_model": "claude-opus-4-7",
+    "slide_classifier_model": "claude-haiku-4-5-20251001",
+}
 
 
 def load_settings() -> dict:
@@ -4866,6 +4932,16 @@ def load_settings() -> dict:
         s = json.loads(p.read_text())
         merged = dict(DEFAULT_SETTINGS)
         merged.update({k: v for k, v in s.items() if k in DEFAULT_SETTINGS})
+        if "saving_mode" not in s:
+            # Older versions wrote their default models into the file. They
+            # were nobody's choice, so they count as "recommended".
+            for key, old in _OLD_DEFAULT_MODELS.items():
+                if merged[key] == old:
+                    merged[key] = ""
+        # Names from when there was one API and two ways to run Claude Code.
+        choice = str(merged["llm_backend"] or "auto").lower()
+        choice = "anthropic" if choice == "api" else choice
+        merged["llm_backend"] = choice if choice in PROVIDERS else "auto"
         return merged
     except Exception:
         return dict(DEFAULT_SETTINGS)
@@ -4882,15 +4958,16 @@ def save_settings(s: dict) -> None:
 USER_SETTING_KEYS = (
     "digest_model", "panel_model", "whisper_model", "cookies_from_browser",
     "digest_language", "llm_backend", "tts_provider", "tts_voice", "tts_rate",
-    "elevenlabs_voice_id", "elevenlabs_model",
+    "elevenlabs_voice_id", "elevenlabs_model", "saving_mode",
 )
 SETTING_CHOICES = {
     "whisper_model": ("tiny", "base", "small", "medium", "large-v2", "large-v3"),
     "cookies_from_browser": ("", "chrome", "firefox", "safari", "brave", "edge",
                              "chromium", "opera", "vivaldi"),
     "digest_language": ("auto", "en"),
-    "llm_backend": ("auto", "api", "claude-code", "claude-code-pty"),
+    "llm_backend": ("auto", *PROVIDERS),
     "tts_provider": ("macos", "elevenlabs"),
+    "saving_mode": ("off", "on"),
 }
 
 
@@ -4906,35 +4983,73 @@ def effective_settings() -> dict:
     ):
         if not s.get(key) and os.environ.get(env_name):
             s[key] = os.environ[env_name]
+    # A model saved for another provider isn't in use now, so don't show it.
+    try:
+        provider = active_provider()
+    except RuntimeError:
+        return s
+    for key in ("digest_model", "panel_model"):
+        if _model_provider(s[key] or "") not in (None, provider):
+            s[key] = ""
     return s
+
+
+def default_models() -> dict:
+    """What the empty model settings stand for at the active provider."""
+    provider = _provider_usage()[0]
+    return {"digest_model": recommended_model("digest", provider),
+            "panel_model": recommended_model("panel", provider)}
+
+
+def _price_label(model: str) -> str:
+    rates = _model_pricing(model)
+    return (f"{model} (${rates['input']:g} / ${rates['output']:g})"
+            if rates and "input" in rates and "output" in rates else model)
+
+
+def model_options() -> dict:
+    """What a settings page lists for each model setting: [{id, label}], with
+    the prices at the active provider."""
+    provider, saved = _provider_usage()[0], effective_settings()
+    out = {}
+    for key, usual in default_models().items():
+        ids = model_choices(provider)
+        if saved[key] and saved[key] not in ids:
+            ids.append(saved[key])
+        out[key] = [{"id": "", "label": f"Recommended: {_price_label(usual)}"}] + [
+            {"id": m, "label": _price_label(m)} for m in ids]
+    return out
 
 
 def update_settings(changes: dict) -> dict:
     """Validate and save user-editable settings; unknown keys are an error."""
     s = load_settings()
     for key, value in changes.items():
-        if key == "claude_code_vision":
-            s[key] = bool(value)
-            continue
         if key not in USER_SETTING_KEYS:
             raise ValueError(f"Unknown setting: {key}")
         value = str(value).strip()
         if key in SETTING_CHOICES and value not in SETTING_CHOICES[key]:
             raise ValueError(f"{value!r} isn't a choice for {key}")
         s[key] = value
+    if s["saving_mode"] == "on":
+        note_model_changes()  # so that the first switch has a "before"
     save_settings(s)
+    note_model_changes()
     return s
 
 
-def save_api_key(key: str) -> Optional[str]:
-    """Check an Anthropic key with one tiny call, then store it. Returns why
-    it was refused, or None."""
+def save_api_key(provider: str, key: str) -> Optional[str]:
+    """Check a provider's key with a free call, then store it. Returns why it
+    was refused, or None."""
+    if provider not in PROVIDERS:
+        raise ValueError(f"Unknown provider: {provider}")
     key = key.strip()
     if not key:
         return "Paste a key first."
-    err = validate_api_key(key)
+    err = validate_api_key(provider, key)
     if err is None:
-        set_env_var("ANTHROPIC_API_KEY", key)
+        set_env_var(PROVIDERS[provider]["key_env"], key)
+        refresh_catalog([provider])
     return err
 
 
@@ -4961,12 +5076,7 @@ def _settings_to_env(settings: dict) -> dict:
         out["YT2MD_PANEL_MODEL"] = settings["panel_model"]
     if settings.get("digest_language"):
         out["YT2MD_DIGEST_LANGUAGE"] = settings["digest_language"]
-    # Spawned subprocesses re-resolve llm_backend / claude_code_vision via
-    # load_settings() in the child — no env-var passthrough needed for those.
-    # CLAUDE_CONFIG_DIR is required so the bundled `claude` binary in the
-    # child finds our sandboxed credentials/settings instead of any system
-    # install's defaults.
-    out["CLAUDE_CONFIG_DIR"] = str(claude_config_dir())
+    # The child reads llm_backend from settings.json itself.
     return out
 
 
@@ -5118,7 +5228,7 @@ def _cleanup_legacy_launchd() -> None:
 
 
 def _scheduler_status_summary(kind: str, state: dict) -> Tuple[str, str]:
-    """English summary + dot class for /schedule and /channels surfaces."""
+    """English summary + a health class for the app and doctor."""
     s = state.get(kind) or {}
     if poll_is_running():
         return ("Running now.", "dot-on")
@@ -5144,23 +5254,6 @@ def _scheduler_status_summary(kind: str, state: dict) -> Tuple[str, str]:
     return (f"Healthy — last run {age_str} (clean).", "dot-on")
 
 
-def _format_next_run(ts: float) -> str:
-    """Render an upcoming-run timestamp as 'in 2h 15m' / 'in 3 days' / 'overdue'."""
-    import time as _t
-    delta = ts - _t.time()
-    if delta < 0:
-        return "due now"
-    if delta < 60:
-        return f"in {int(delta)}s"
-    if delta < 3600:
-        return f"in {int(delta // 60)}m"
-    if delta < 86400:
-        h = int(delta // 3600)
-        m = int((delta % 3600) // 60)
-        return f"in {h}h {m}m"
-    return f"in {int(delta // 86400)}d"
-
-
 def _tail_log(path: Path, n: int = 20) -> str:
     if not path.exists():
         return "(no log yet)"
@@ -5177,7 +5270,7 @@ def _tail_log(path: Path, n: int = 20) -> str:
 _VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})")
 
 # The source link a digest carries under its title. Two labels, because a
-# local recording links to the reader's media route rather than to YouTube —
+# local recording links to the local media path rather than to YouTube —
 # read side accepts either so old and new digests both round-trip.
 # Local links use [text](path) form: Markdown only autolinks <absolute URLs>,
 # so a site-relative path in angle brackets renders as nothing.
@@ -5196,7 +5289,7 @@ def extract_video_id(url: str) -> str:
 # ---- Local recordings --------------------------------------------------
 #
 # A local MP4 has no YouTube ID, but every artifact path, usage-log row and
-# web route in this app is keyed by one. So rather than special-case storage,
+# engine route in this app is keyed by one. So rather than special-case storage,
 # a recording gets a synthetic ID derived from its *content* and is staged
 # into the exact cache layout fetch_youtube produces
 # (digests/<id>/downloads/<id>/<id>.mp4 + <id>.<lang>.srt). Everything
@@ -5205,10 +5298,6 @@ def extract_video_id(url: str) -> str:
 
 LOCAL_ID_PREFIX = "local-"
 _LOCAL_HASH_CHUNK = 1 << 20  # 1 MiB head + tail is plenty to separate files
-# Exact shape local_video_id mints. Used to validate the ID before it reaches
-# the filesystem in the media route — the reader streams whatever file that
-# path resolves to, so nothing but a well-formed ID may reach it.
-_LOCAL_ID_SAFE_RE = re.compile(r"^local-[0-9a-f]{10}$")
 
 
 def is_local_video_id(video_id: str) -> bool:
@@ -5239,7 +5328,9 @@ def local_video_id(path: Path) -> str:
 
 
 def local_media_url(video_id: str) -> str:
-    """Reader URL of a local recording's staged MP4 (served by cmd_serve)."""
+    """Link target for a local recording's staged MP4 in its digest. Nothing
+    serves it: the app turns these links into player seeks (`app_markdown`),
+    and `export` strips them."""
     return f"/digests/{video_id}/media.mp4"
 
 
@@ -5247,7 +5338,7 @@ def video_url_for(video_id: str, meta: Optional[dict] = None) -> str:
     """Canonical playable URL for a digest.
 
     Prefers the recorded metadata URL, falls back to the YouTube watch URL
-    for real video IDs and to the local media route for recordings. Every
+    for real video IDs and to the local media path for recordings. Every
     `https://www.youtube.com/watch?v={id}` fallback in the app goes through
     here: synthesising one for a local ID would link the reader to a
     stranger's video that happens to own those 11 characters.
@@ -5278,7 +5369,7 @@ def timestamp_link_url(video_url: str, seconds: float) -> str:
 def title_from_filename(path: Path) -> str:
     """Human-ish title for a recording: 'team_sync 2026-08-01.mp4' ->
     'team sync 2026-08-01'. Screen recorders name files with separators, not
-    spaces, and the title is what the reader sidebar and every LLM prompt
+    spaces, and the title is what the library list and every LLM prompt
     sees, so it's worth un-mangling."""
     stem = path.stem.strip()
     stem = re.sub(r"[_.]+", " ", stem)
@@ -5483,7 +5574,7 @@ def _build_run_row(job: dict, exit_code: int, log_text: str) -> dict:
 # Everything slow (a digest, a panel, audio, a playlist backfill) is a child
 # `yt2md` process with a row in library.db's `jobs` table and a log of its
 # own. The table, not any process's memory, is the record of what is running:
-# the web reader, the desktop app's engine, the MCP server and the CLI all
+# the desktop app's engine and the CLI both
 # see the same jobs, and restarting any of them loses nothing.
 
 _JOB_LOG_KEEP = 300
@@ -5674,11 +5765,12 @@ def get_job(job_id: int) -> Optional[dict]:
 def _scrub_for_sharing(text: str) -> str:
     """Take keys, this account's home folder and signed media links out of
     text the user is about to send to someone."""
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_ADMIN_KEY", "ELEVENLABS_API_KEY"):
+    for name in (*(p["key_env"] for p in PROVIDERS.values()),
+                 "ANTHROPIC_ADMIN_KEY", "ELEVENLABS_API_KEY"):
         secret = os.environ.get(name) or ""
         if len(secret) >= 8:
             text = text.replace(secret, "[key removed]")
-    text = re.sub(r"sk-ant-[A-Za-z0-9_-]+", "[key removed]", text)
+    text = re.sub(r"\b(?:sk-[\w-]{16,}|AIza[\w-]{20,}|AQ\.[\w-]{20,})", "[key removed]", text)
     # These carry the user's IP address and a working signature.
     text = re.sub(r"https?://[^\s'\"]*googlevideo\.com/[^\s'\"]*", "[media link removed]", text)
     # Not inside a longer name: /Users/al must not match /Users/alice.
@@ -5698,13 +5790,19 @@ def job_error_report(job_id: int, app_version: str = "") -> str:
     except ImportError:
         ytdlp = "missing"
     settings = effective_settings()
+    try:
+        provider = active_provider()
+        llm = (f"{PROVIDERS[provider]['label']} ({model_for('digest', provider)}, "
+               f"{model_for('panel', provider)})")
+    except RuntimeError:
+        llm = "no API key"
     system = platform.mac_ver()[0]
     system = f"macOS {system}" if system else platform.platform()
     lines = [
         "yt2md error report",
         f"App: {app_version or 'not the Mac app'}",
         f"System: {system} ({platform.machine()}), Python {platform.python_version()}, yt-dlp {ytdlp}",
-        f"Settings: Claude through {settings.get('llm_backend')}, "
+        f"Settings: {llm}, "
         f"cookies from {settings.get('cookies_from_browser') or 'no browser'}, "
         f"Whisper {settings.get('whisper_model')}",
         f"Job: {job['kind']}, exit code {job['exit_code']}",
@@ -5805,36 +5903,6 @@ def local_job_status(key: str) -> dict:
     if job["phase"] == "error":
         out["error"] = job["error"]
     return out
-
-
-# Digests a poll or backfill is working through belong to those pages; the
-# one-off page lists only what somebody asked for by hand.
-_BULK_SOURCES = ("subscription", "playlist")
-
-
-def _list_active_oneoff_jobs() -> list:
-    return [
-        {"pid": j["pid"], "video_id": j["video_id"], "started": j["started_at"],
-         "url": j["url"], "stage": j["stage"]}
-        for j in list_jobs(phase="running")
-        if j["kind"] == "digest" and j["source"] not in _BULK_SOURCES
-    ]
-
-
-def _list_recent_oneoff_failures() -> list:
-    """Failures from the last week whose video hasn't been digested since."""
-    import time as _t
-    out, seen = [], set()
-    for j in list_jobs(limit=200):
-        if j["kind"] != "digest" or j["video_id"] in seen:
-            continue
-        seen.add(j["video_id"])  # newest attempt per video decides
-        if (j["phase"] == "error" and j["source"] not in _BULK_SOURCES
-                and _t.time() - j["ended_at"] < 7 * 86400):
-            out.append({"video_id": j["video_id"], "url": j["url"],
-                        "exit_code": j["exit_code"], "started": j["started_at"],
-                        "ended": j["ended_at"], "error": j["error"]})
-    return out[:20]
 
 
 # ---- read-state library (SQLite-backed) ----
@@ -5945,7 +6013,7 @@ def _read_digest_ids() -> set:
 
 
 # ----------------------------------------------------------------------
-# Agent-facing data API (Phase A: parse-on-read from existing markdown,
+# Structured data API (Phase A: parse-on-read from existing markdown,
 # cache as JSON sidecar). The principle is that markdown is a render
 # target — these functions yield structured data that an agent (or any
 # non-HTML caller) can consume without parsing the markdown itself.
@@ -6110,7 +6178,7 @@ def render_digest_md(d: dict) -> str:
     lines.append(f"# {d['video']['title']}")
     lines.append("")
     if d["video"].get("url"):
-        # Local recordings link to the reader's own media route, so the
+        # Local recordings link to a local media path, so the
         # YouTube wording would be a lie. The parser below accepts both.
         url = d["video"]["url"]
         if is_local_video_id(d["video"].get("id") or ""):
@@ -6380,7 +6448,7 @@ def read_digest(
     *,
     digests_dir: Optional[Path] = None,
 ) -> dict:
-    """Agent-facing read for a single digest.
+    """Structured read of a single digest.
 
     section: one of "full", "meta", "overview", "topics",
              "topic:<N>" (1-indexed), "topic:<slug>" (substring match
@@ -6499,7 +6567,7 @@ def list_digests(
     only: Optional[str] = None,
     digests_dir: Optional[Path] = None,
 ) -> list:
-    """Agent-facing index of the local digest library. Returns lightweight
+    """Structured index of the local digest library. Returns lightweight
     entries (no topic body) so a caller can scan, then drill in with
     `read_digest(id, section=...)`.
 
@@ -6649,13 +6717,12 @@ def _iso_from_mtime(mtime: float) -> str:
 
 
 # ----------------------------------------------------------------------
-# Topic tagging — LLM-derived (Haiku) topic tags per digest, plus user-
+# Topic tagging — LLM-derived topic tags per digest, plus user-
 # curation flags. The metadata layer that lets the agent answer
 # questions like "what AI-policy stuff have I read this month?" without
 # scanning every digest body.
 # ----------------------------------------------------------------------
 
-DEFAULT_TAGGING_MODEL = "claude-haiku-4-5-20251001"
 TAXONOMY_TOP_N = 50         # how many existing tags to surface to the LLM
 TAG_RE = _re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
@@ -6734,7 +6801,7 @@ def tag_digest_via_llm(
     model: Optional[str] = None,
     backend=None,
 ) -> dict:
-    """Run the Haiku tagging step for a single digest. Persists tags to
+    """Run the tagging step for a single digest. Persists tags to
     metadata.json (under `topics`) AND to digest_topics with source=llm.
     Returns {tags: [...], new_tags: [...], reason: str}."""
     if digests_dir is None:
@@ -6742,7 +6809,7 @@ def tag_digest_via_llm(
     if backend is None:
         backend = select_backend()
     if model is None:
-        model = DEFAULT_TAGGING_MODEL
+        model = model_for("tagging", backend.name)
 
     d = load_digest_json(digest_id, digests_dir=digests_dir)
     taxonomy = _current_taxonomy()
@@ -6944,7 +7011,7 @@ def _matches_all_tokens(text: str, tokens: list) -> bool:
 # digested video, but nothing outside the pipeline could read it: read_digest
 # returns only LLM-summarised prose. For research use the exact words matter
 # (quoting, attribution, "did they actually say that"), so the transcript
-# gets the same agent-facing treatment as every other artifact.
+# gets the same structured treatment as every other artifact.
 
 TRANSCRIPT_BLOCK_SECONDS = 90.0
 TRANSCRIPT_DEFAULT_MAX_CHARS = 20_000
@@ -7019,7 +7086,7 @@ def read_transcript(
     max_chars: int = TRANSCRIPT_DEFAULT_MAX_CHARS,
     digests_dir: Optional[Path] = None,
 ) -> dict:
-    """Agent-facing read of the verbatim transcript, optionally windowed
+    """Structured read of the verbatim transcript, optionally windowed
     to [start, end) seconds.
 
     A conference talk's full transcript runs well past any sane single-
@@ -7158,10 +7225,7 @@ def search_library(
 
 # ---- Module-level artifact builders ------------------------------------
 #
-# Originally these lived inside cmd_serve() and closed over `digests_dir`.
-# Lifted to module level so the agent-facing API can call them without
-# spinning up a Flask app. cmd_serve's inner wrappers (kept for back-compat
-# with the existing call sites) delegate here.
+# One builder per artifact, shared by the pipeline, the CLI and the engine.
 
 def _resolve_cached_srt_for(
     video_id: str,
@@ -7191,9 +7255,7 @@ def _resolve_cached_srt_for(
 # The library is a private working directory: 22GB of cached MP4s wrapped
 # around a few MB of generated prose. Export lifts out just the shareable
 # text — digest, panel, takeaway, transcript — into a plain directory tree
-# that renders on GitHub with no tooling. Deliberately CLI-only (not an
-# MCP tool): it writes arbitrary directories on the caller's disk, which
-# is a poor thing to hand an agent, and unlike every other capability here
+# that renders on GitHub with no tooling. Deliberately CLI-only:
 # it is a publishing decision rather than a library read.
 
 _EXPORT_IMG_RE = re.compile(
@@ -7367,7 +7429,7 @@ def _export_delocalize(body: str) -> str:
     """Neutralise reader-only links in a local recording's exported digest.
 
     A local digest's source link and per-topic timestamps point at this
-    machine's /digests/<id>/media.mp4 route. Published to a repo they'd be
+    machine's /digests/<id>/media.mp4 path. Published to a repo they'd be
     dead links to a file the reader doesn't have, so they revert to plain
     text — the prose is the shareable part, the recording isn't."""
     body = re.sub(_SOURCE_LINK_RE + r"\n?", "", body, count=1, flags=re.M)
@@ -7496,7 +7558,7 @@ def build_panel_for_video(
     srt_path, lang = _resolve_cached_srt_for(video_id, digests_dir)
     s = load_settings()
     backend = select_backend()
-    panel_model = s.get("panel_model") or DEFAULT_PANEL_MODEL
+    panel_model = model_for("panel", backend.name)
     segments = parse_srt(srt_path)
     text, p_usage = generate_panel_discussion(
         digest_md.read_text(), segments,
@@ -7535,8 +7597,7 @@ def build_takeaway_for_video(
     panel_text = panel_md_path.read_text() if panel_md_path.exists() else None
     s = load_settings()
     backend = select_backend()
-    takeaway_model = (os.environ.get("YT2MD_TAKEAWAY_MODEL")
-                      or DEFAULT_TAKEAWAY_MODEL)
+    takeaway_model = model_for("takeaway", backend.name)
     segments = parse_srt(srt_path)
     takeaway_text, t_usage = generate_takeaway_prose(
         digest_md.read_text(), panel_text, segments,
@@ -7571,17 +7632,17 @@ def build_takeaway_for_video(
 # Message Batches API — a flat 50% token discount — in exchange for async
 # latency (usually minutes, up to 24h). The discount is per-request, so even a
 # batch of one video pays off; fanning out across a whole poll just saves
-# round-trips. The interactive paths (web "Generate panel" button, synchronous
+# round-trips. The interactive paths (the app's Generate buttons, synchronous
 # one-off) stay on the direct API — someone is watching those.
 
 def _batch_capable() -> bool:
-    """True when the resolved backend is the Anthropic API — the only backend
-    with a Message Batches endpoint. PTY / claude-code have no batch path, so
-    the caller keeps generating panels/takeaways synchronously for those.
+    """True when Anthropic is the active provider: batching is only wired up
+    for its Message Batches API. With the others the caller keeps generating
+    panels/takeaways one by one.
     """
     try:
-        return isinstance(select_backend(), AnthropicAPIBackend)
-    except Exception:
+        return active_provider() == "anthropic"
+    except RuntimeError:
         return False
 
 
@@ -7600,7 +7661,7 @@ def batch_panels_for_videos(
     if digests_dir is None:
         digests_dir = get_data_dir() / "digests"
     s = load_settings()
-    panel_model = s.get("panel_model") or DEFAULT_PANEL_MODEL
+    panel_model = model_for("panel", "anthropic")
     output_language = s.get("digest_language") or "auto"
 
     requests: list = []
@@ -7665,8 +7726,7 @@ def batch_takeaways_for_videos(
     if digests_dir is None:
         digests_dir = get_data_dir() / "digests"
     s = load_settings()
-    takeaway_model = (os.environ.get("YT2MD_TAKEAWAY_MODEL")
-                      or DEFAULT_TAKEAWAY_MODEL)
+    takeaway_model = model_for("takeaway", "anthropic")
     output_language = s.get("digest_language") or "auto"
 
     requests: list = []
@@ -7759,15 +7819,13 @@ def build_slides_for_video(
         if (settings.get("slide_classification", True)
                 and len(deck_frames) > _GRID_CELLS):
             try:
-                backend = select_backend(for_vision=True)
-                if getattr(backend, "vision_supported", False):
-                    deck_frames = classify_slides_via_grids(
-                        deck_frames, backend=backend,
-                        model=settings.get("slide_classifier_model")
-                              or "claude-haiku-4-5-20251001",
-                        workdir=workdir,
-                        log_video_id=video_id,
-                    )
+                backend = select_backend()
+                deck_frames = classify_slides_via_grids(
+                    deck_frames, backend=backend,
+                    model=model_for("classifier", backend.name),
+                    workdir=workdir,
+                    log_video_id=video_id,
+                )
             except Exception:
                 pass
         segments = parse_srt(srt_path)
@@ -7820,7 +7878,7 @@ def build_audio_for_artifact(
     return mp3_path
 
 
-# ---- Agent-facing ingestion + generation + subscriptions ---------------
+# ---- Ingestion + generation + subscriptions ---------------
 
 def digest_video(
     url: str,
@@ -7859,7 +7917,7 @@ def digest_video(
 
     # Budget gate: refuse to start a new digest once month-to-date workspace
     # spend crosses the block threshold. Returns a status dict (rather than
-    # raising) so programmatic callers — CLI, MCP tool, web — handle it
+    # raising) so programmatic callers — the CLI and the engine — handle it
     # uniformly. None == allowed.
     _blocked = check_budget(action=f"digest {video_id}")
     if _blocked:
@@ -7978,7 +8036,7 @@ def digest_local_recording(
 ) -> dict:
     """Ingest a local MP4 into the library — the local-file twin of
     digest_video(), and the shared implementation behind `yt2md local` and
-    the digest_local_recording MCP tool.
+    the app.
 
     Same contract as digest_video: skip-if-exists, budget-gated, detached
     child by default. Transcription is the child's job (Whisper when no SRT
@@ -8014,47 +8072,6 @@ def digest_local_recording(
     return _run_digest_job(
         args, video_id=video_id, url=staged["source_path"], title=title,
         source=source, blocking=blocking, digests_dir=digests_dir)
-
-
-_LOCAL_PLAYER_JS = """
-<script>
-(function () {
-  var v = document.getElementById('local-media');
-  if (!v) return;
-  // Timestamp links in the digest point at media.mp4#t=<seconds>. Left
-  // alone they'd navigate away from the digest to a bare video page; catch
-  // them and seek the inline player instead, so reading and watching stay
-  // on the same screen.
-  document.addEventListener('click', function (e) {
-    var a = e.target.closest && e.target.closest('a[href*="media.mp4#t="]');
-    if (!a) return;
-    var m = /#t=(\\d+)/.exec(a.getAttribute('href'));
-    if (!m) return;
-    e.preventDefault();
-    v.currentTime = parseInt(m[1], 10);
-    v.scrollIntoView({behavior: 'smooth', block: 'start'});
-    v.play().catch(function () {});
-  });
-})();
-</script>
-"""
-
-
-def _local_player(video_id: str, digests_dir: Path) -> str:
-    """The inline <video> for a local recording's digest page, or '' for a
-    YouTube digest (which links out instead of streaming)."""
-    if not is_local_video_id(video_id):
-        return ""
-    media = digests_dir / video_id / "downloads" / video_id / f"{video_id}.mp4"
-    if not media.exists():
-        # The cached copy is reclaimable disk, like every other download.
-        return ""
-    return (
-        f"<video id='local-media' src='{local_media_url(video_id)}' controls "
-        "preload='metadata' playsinline style='width:100%; max-height:60vh; "
-        "border-radius:8px; background:#000; margin-bottom:20px;'></video>"
-        + _LOCAL_PLAYER_JS
-    )
 
 
 def _start_generation(video_id: str, kind: str) -> dict:
@@ -8352,13 +8369,6 @@ def undismiss_digest(digest_id: str) -> dict:
     return _set_curation_flag(digest_id, "user_dismissed", False)
 
 
-def retag_digest(digest_id: str) -> dict:
-    """Re-run the LLM tagging step against the current taxonomy. Useful
-    after the taxonomy has grown (so a digest tagged early can pick up
-    tags introduced later) or after editing the prompt."""
-    return tag_digest_via_llm(digest_id)
-
-
 def retrofit_topics(
     *,
     since: Optional[str] = None,
@@ -8453,3590 +8463,6 @@ def remove_subscription(channel_url: str) -> dict:
     return {"url": url, "status": "removed"}
 
 
-# ---- serve subcommand (local reader UI) ----
-
-# Shared between digest + panel + takeaway viewers. The button has
-# data-copy-target pointing at a hidden <textarea> elsewhere on the page; on
-# click we read its raw value and copy to the clipboard. Falls back to a
-# select+execCommand path for browsers / contexts (eg http on a non-localhost)
-# where the modern clipboard API is unavailable.
-#
-# Optional attribute data-then-open="<url>" navigates to the URL in a new tab
-# after a successful copy — used by the "Continue in chat" handoff to land
-# the user in claude.ai with the context already in their clipboard.
-_COPY_BUTTON_JS = """
-<script>
-(function () {
-  function flash(btn, text) {
-    const orig = btn.getAttribute('data-orig-text') || btn.textContent;
-    btn.setAttribute('data-orig-text', orig);
-    btn.textContent = text;
-    setTimeout(() => { btn.textContent = orig; }, 1500);
-  }
-  function maybeOpen(btn) {
-    const url = btn.getAttribute('data-then-open');
-    if (!url) return;
-    // Brief delay so the user sees the "Copied!" feedback before the new tab.
-    setTimeout(() => window.open(url, '_blank', 'noopener'), 600);
-  }
-  document.addEventListener('click', async (ev) => {
-    const btn = ev.target.closest('[data-copy-target]');
-    if (!btn) return;
-    const id = btn.getAttribute('data-copy-target');
-    const src = document.getElementById(id);
-    if (!src) return;
-    const text = src.value;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-        flash(btn, 'Copied!');
-        maybeOpen(btn);
-        return;
-      }
-    } catch (e) { /* fall through to legacy path */ }
-    try {
-      src.removeAttribute('hidden');
-      src.style.position = 'absolute';
-      src.style.left = '-9999px';
-      src.select();
-      document.execCommand('copy');
-      src.setAttribute('hidden', '');
-      flash(btn, 'Copied!');
-      maybeOpen(btn);
-    } catch (e) {
-      flash(btn, 'Copy failed');
-    }
-  });
-})();
-</script>
-"""
-
-
-# Job-status polling JS shared by any toolbar element with
-# data-poll-url=<url> — polls every 2s per element, updates a `.elapsed`
-# child with "{n}s", and reloads the page when the artifact appears (on
-# success) or surfaces the error inline (on failure). Handles multiple
-# concurrent jobs (e.g. panel + slides running for the same digest) by
-# giving each [data-poll-url] element its own poll loop.
-_JOB_POLL_JS = """
-<script>
-(function () {
-  const els = document.querySelectorAll('[data-poll-url]');
-  if (els.length === 0) return;
-  els.forEach((el) => {
-    const url = el.getAttribute('data-poll-url');
-    const elapsedSpan = el.querySelector('.elapsed');
-    let timer = null;
-    async function tick() {
-      try {
-        const res = await fetch(url);
-        if (!res.ok) return;
-        const s = await res.json();
-        if (s.phase === 'running') {
-          if (elapsedSpan) elapsedSpan.textContent = s.elapsed + 's';
-          return;
-        }
-        if (timer) { clearInterval(timer); timer = null; }
-        if (s.phase === 'done' && s.artifact_exists) {
-          // Reload so the toolbar swaps to "View X" / "Download X".
-          window.location.reload();
-          return;
-        }
-        if (s.phase === 'error') {
-          el.innerHTML = '<span style="color: #c00;">Generation failed: ' +
-            (s.error || '(unknown error)') + '</span>';
-          return;
-        }
-        // Done but artifact missing — likely a write race. Reload anyway.
-        window.location.reload();
-      } catch (e) { /* network blip — try next tick */ }
-    }
-    tick();
-    timer = setInterval(tick, 2000);
-  });
-})();
-</script>
-"""
-
-
-def build_chat_handoff_prompt(video_id: str, digests_dir: Path) -> str:
-    """Assemble a prompt the user can paste into claude.ai (or any chat) to
-    continue thinking about a video. Includes whichever artifacts exist on
-    disk — digest, panel, takeaway — so the chat has full context without
-    a manual paste of each.
-    """
-    digest_md = digests_dir / video_id / "digest.md"
-    panel_md = digests_dir / video_id / "panel.md"
-    takeaway_md = digests_dir / video_id / "takeaway.md"
-
-    have = []
-    if digest_md.exists():
-        have.append("digest")
-    if panel_md.exists():
-        have.append("panel-of-experts critique")
-    if takeaway_md.exists():
-        have.append("bottom-line takeaway")
-    if not have:
-        artifacts_phrase = "summary"
-    elif len(have) == 1:
-        artifacts_phrase = have[0]
-    elif len(have) == 2:
-        artifacts_phrase = f"{have[0]} and {have[1]}"
-    else:
-        artifacts_phrase = ", ".join(have[:-1]) + ", and " + have[-1]
-
-    parts: List[str] = [
-        f"I just read a distilled summary of a "
-        f"{'recording' if is_local_video_id(video_id) else 'YouTube video'}. "
-        f"Below is the {artifacts_phrase}. I have a follow-up question.",
-        "",
-        (f"Source: a local recording ({video_id})"
-         if is_local_video_id(video_id)
-         else f"Source: https://www.youtube.com/watch?v={video_id}"),
-        "",
-    ]
-    if digest_md.exists():
-        parts += ["# Digest", "", digest_md.read_text().rstrip(), ""]
-    if panel_md.exists():
-        parts += ["# Panel discussion", "", panel_md.read_text().rstrip(), ""]
-    if takeaway_md.exists():
-        parts += ["# Takeaway", "", takeaway_md.read_text().rstrip(), ""]
-    parts += ["---", "", "My question: "]
-    return "\n".join(parts)
-
-
-SERVE_PAGE_TEMPLATE = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ title }} — yt2md</title>
-{% if base_href %}<base href="{{ base_href }}">{% endif %}
-<script>
-(function() {
-  const stored = localStorage.getItem('yt2md-theme');
-  if (stored && stored !== 'auto') document.documentElement.setAttribute('data-theme', stored);
-})();
-</script>
-<style>
-:root {
-  --bg: #fafaf7;
-  --fg: #1a1a1a;
-  --muted: #6b6b6b;
-  --accent: #b65a2c;
-  --unread: #2563eb;
-  --border: #e5e3dc;
-  --sidebar-bg: #f0eee6;
-  --code-bg: #ececea;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #1a1a1a;
-    --fg: #e8e8e8;
-    --muted: #999;
-    --accent: #d97a4d;
-    --unread: #60a5fa;
-    --border: #2e2e2e;
-    --sidebar-bg: #141414;
-    --code-bg: #232323;
-  }
-}
-:root[data-theme="dark"] {
-  --bg: #1a1a1a;
-  --fg: #e8e8e8;
-  --muted: #999;
-  --accent: #d97a4d;
-  --unread: #60a5fa;
-  --border: #2e2e2e;
-  --sidebar-bg: #141414;
-  --code-bg: #232323;
-}
-* { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; height: 100%; }
-body {
-  display: flex;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", sans-serif;
-  background: var(--bg);
-  color: var(--fg);
-  line-height: 1.6;
-}
-aside {
-  width: 320px;
-  flex-shrink: 0;
-  height: 100vh;
-  /* Flex column so the Manage nav can stay pinned at the bottom while the
-     Digests list grows + scrolls within its own pane. Without this, a
-     long library pushes Manage below the viewport fold. */
-  display: flex;
-  flex-direction: column;
-  padding: 20px 16px;
-  background: var(--sidebar-bg);
-  border-right: 1px solid var(--border);
-}
-aside .sidebar-header { flex: 0 0 auto; }
-aside nav[aria-label="Per-video digests"] {
-  flex: 1 1 auto;
-  /* min-height: 0 lets a flex child shrink below its intrinsic content
-     size — required for overflow-y: auto to actually scroll inside the
-     flex column instead of forcing the whole sidebar taller. */
-  min-height: 0;
-  overflow-y: auto;
-}
-aside nav[aria-label="Manage"] {
-  flex: 0 0 auto;
-  border-top: 1px solid var(--border);
-  margin-top: 12px;
-  padding-top: 12px;
-}
-aside h1 { margin: 0 0 16px; font-size: 18px; }
-aside h1 a { color: var(--fg); text-decoration: none; }
-aside h2 {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--muted);
-  margin: 20px 0 8px;
-  font-weight: 600;
-}
-aside ul { list-style: none; padding: 0; margin: 0; }
-aside li { margin: 0 0 3px; }
-aside li a {
-  display: flex;
-  gap: 8px;
-  align-items: flex-start;
-  padding: 6px 8px;
-  border-radius: 4px;
-  color: var(--fg);
-  text-decoration: none;
-  font-size: 13px;
-  line-height: 1.35;
-}
-/* Sidebar item layout: video thumbnail + textual body (title + channel
-   avatar/name). Thumbnails are 16:9 mini-posters at 56px wide; the
-   channel avatar is a small circle. When a digest has no thumbnails
-   (legacy or fetch failure) the items lay out as text only. */
-aside li .digest-thumb {
-  flex: 0 0 56px;
-  width: 56px;
-  height: 32px;
-  border-radius: 3px;
-  background: var(--border);
-  background-size: cover;
-  background-position: center;
-}
-aside li .digest-body {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-aside li .digest-channel {
-  display: flex; align-items: center; gap: 4px;
-  margin-top: 3px;
-  font-size: 11px;
-  color: var(--muted);
-  font-weight: normal;
-}
-aside li .channel-avatar {
-  flex: 0 0 14px;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--border);
-  background-size: cover;
-  background-position: center;
-}
-aside li.active .digest-channel { color: rgba(255,255,255,0.85); }
-aside li a:hover { background: rgba(0,0,0,0.05); }
-@media (prefers-color-scheme: dark) {
-  aside li a:hover { background: rgba(255,255,255,0.05); }
-}
-aside li.active a { background: var(--accent); color: white; }
-aside li.unread a { font-weight: 600; }
-aside .empty { color: var(--muted); font-size: 13px; padding: 6px 8px; }
-aside .unread-count {
-  display: inline-block; padding: 2px 7px; background: var(--unread); color: white;
-  border-radius: 10px; font-size: 11px; font-weight: 600;
-  text-transform: none; letter-spacing: 0; margin-left: 4px;
-}
-/* Banner shown by the sidebar poll JS when the library has changed
-   since the page was rendered (new digest landed via one-off or
-   scheduled poll, or a digest was deleted). Click reloads. */
-#new-digest-banner {
-  display: block;
-  padding: 8px 12px;
-  margin: 12px 0;
-  background: var(--accent);
-  color: white;
-  border-radius: 4px;
-  font-size: 13px;
-  font-weight: 600;
-  text-decoration: none;
-  text-align: center;
-  flex: 0 0 auto;
-}
-#new-digest-banner:hover { opacity: 0.9; }
-aside .unread-dot {
-  display: inline-block; width: 6px; height: 6px; border-radius: 50%;
-  background: var(--unread); margin-right: 6px; vertical-align: middle;
-}
-aside .meta-card.unread { border-color: var(--unread); }
-aside .meta-card.unread .week { font-weight: 700; }
-/* When an item is the currently-viewed one, suppress the unread signals
-   to avoid two competing color cues. */
-aside li.active .unread-dot,
-aside .meta-card.active .unread-dot { display: none; }
-aside .meta-card.active.unread { border-color: var(--accent); }
-aside .meta-card {
-  display: block; padding: 10px 12px; border-radius: 4px;
-  border: 1px solid var(--border); margin-bottom: 6px;
-  text-decoration: none; color: var(--fg);
-}
-aside .meta-card:hover { border-color: var(--accent); }
-aside .meta-card.active { background: var(--accent); color: white; border-color: var(--accent); }
-aside .meta-card .week { font-weight: 600; font-size: 13px; line-height: 1.2; }
-aside .meta-card .count {
-  color: var(--muted); font-size: 11px; margin-top: 2px;
-  text-transform: uppercase; letter-spacing: 0.04em;
-}
-aside .meta-card.active .count { color: white; opacity: 0.85; }
-main {
-  flex: 1;
-  height: 100vh;
-  overflow-y: auto;
-  padding: 32px 48px 80px;
-}
-main .reader {
-  max-width: 720px;
-  margin: 0 auto;
-}
-main h1 { font-size: 28px; line-height: 1.25; margin-top: 0; }
-main h2 { font-size: 22px; line-height: 1.3; margin-top: 32px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
-main h3 { font-size: 17px; }
-main img { max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: 4px; }
-main a { color: var(--accent); }
-main code { background: var(--code-bg); padding: 2px 5px; border-radius: 3px; font-size: 0.9em; }
-main pre { background: var(--code-bg); padding: 12px; border-radius: 4px; overflow-x: auto; }
-main pre code { background: none; padding: 0; }
-main blockquote { border-left: 3px solid var(--border); padding-left: 16px; color: var(--muted); margin-left: 0; }
-main ul, main ol { padding-left: 24px; }
-main hr { border: none; border-top: 1px solid var(--border); margin: 24px 0; }
-main sub { color: var(--muted); font-size: 0.85em; }
-.empty-state { color: var(--muted); margin-top: 80px; text-align: center; }
-.meta-info { color: var(--muted); font-size: 13px; margin-top: -12px; margin-bottom: 24px; }
-.featured-eyebrow {
-  color: var(--muted); font-size: 12px; text-transform: uppercase;
-  letter-spacing: 0.06em; margin-bottom: 24px;
-}
-.featured-eyebrow a { color: var(--accent); text-decoration: none; font-weight: 600; }
-.cta {
-  display: inline-block; background: var(--accent); color: white;
-  padding: 12px 20px; border-radius: 4px; text-decoration: none;
-  font-weight: 500; margin-top: 12px;
-}
-.cta:hover { opacity: 0.9; }
-.recent-list { list-style: none; padding: 0; margin: 12px 0; }
-.recent-list li { padding: 6px 0; border-bottom: 1px solid var(--border); }
-.recent-list a { color: var(--fg); text-decoration: none; }
-.recent-list a:hover { color: var(--accent); }
-.add-form { display: flex; gap: 8px; margin: 24px 0; }
-.add-form input[type="text"] {
-  flex: 1; padding: 10px 12px; font-size: 14px;
-  border: 1px solid var(--border); border-radius: 4px;
-  background: var(--bg); color: var(--fg);
-}
-.add-form button, .channel-list button {
-  padding: 10px 16px; font-size: 14px;
-  border: 1px solid var(--accent); border-radius: 4px;
-  background: var(--accent); color: white; cursor: pointer;
-}
-.channel-list { list-style: none; padding: 0; }
-.channel-list li {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 10px 12px; border: 1px solid var(--border); border-radius: 4px;
-  margin-bottom: 8px; gap: 12px;
-}
-.channel-list .url { flex: 1; word-break: break-all; font-size: 14px; }
-.channel-list button {
-  background: transparent; color: var(--muted);
-  border-color: var(--border); padding: 6px 12px; font-size: 12px;
-}
-.channel-list button:hover { color: var(--accent); border-color: var(--accent); }
-.flash { padding: 10px 14px; border-radius: 4px; margin: 16px 0;
-  background: var(--code-bg); border-left: 3px solid var(--accent); }
-.next-step {
-  padding: 14px 18px; border-radius: 6px; margin: 16px 0 24px;
-  background: var(--sidebar-bg); border: 1px solid var(--border);
-  border-left: 3px solid var(--accent); font-size: 14px; line-height: 1.5;
-}
-.next-step strong { color: var(--accent); }
-.next-step a { color: var(--accent); }
-.schedule-form {
-  background: var(--sidebar-bg); border: 1px solid var(--border);
-  border-radius: 6px; padding: 16px 20px; margin: 16px 0;
-}
-.schedule-fields {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px 20px; margin-bottom: 16px;
-}
-.schedule-fields label {
-  display: flex; flex-direction: column; gap: 4px;
-  font-size: 12px; color: var(--muted); text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-.schedule-fields input, .schedule-fields select {
-  padding: 8px 10px; font-size: 14px; border: 1px solid var(--border);
-  border-radius: 4px; background: var(--bg); color: var(--fg);
-  font-family: inherit; text-transform: none; letter-spacing: normal;
-}
-.schedule-fields .suffix {
-  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
-  color: var(--muted); font-size: 12px; pointer-events: none;
-}
-.status-table { width: 100%; border-collapse: collapse; font-size: 13px;
-  margin: 12px 0 16px; }
-.status-table td { padding: 6px 12px; border-bottom: 1px solid var(--border); }
-.status-table td:first-child { color: var(--muted); width: 140px; }
-.status-table td:last-child { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-.activity-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 12px; }
-.activity-table th, .activity-table td {
-  text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border);
-  vertical-align: top;
-}
-.activity-table th { color: var(--muted); font-weight: 600; font-size: 11px;
-  text-transform: uppercase; letter-spacing: 0.04em; }
-.activity-table td a { color: var(--accent); text-decoration: none; }
-.activity-table td a:hover { text-decoration: underline; }
-.activity-table .ok { color: #4a9f56; font-weight: 600; }
-.activity-table .fail { color: #d04545; font-weight: 600; }
-.activity-meta { color: var(--muted); font-size: 12px; margin-top: 3px; }
-.activity-error { font-family: ui-monospace, "SF Mono", Menlo, monospace; word-break: break-word; }
-.activity-stages, .activity-tokens { font-family: ui-monospace, "SF Mono", Menlo, monospace;
-  font-size: 12px; white-space: nowrap; }
-.filter-row { display: flex; gap: 8px; margin: 12px 0 4px; flex-wrap: wrap; }
-.filter-chip {
-  padding: 5px 12px; border: 1px solid var(--border); border-radius: 999px;
-  font-size: 12px; color: var(--fg); text-decoration: none; background: var(--bg);
-}
-.filter-chip:hover { border-color: var(--accent); }
-.filter-chip.active { background: var(--accent); color: white; border-color: var(--accent); }
-.filter-chip-count { opacity: 0.7; }
-.delete-btn {
-  padding: 6px 14px; font-size: 13px; cursor: pointer;
-  background: transparent; color: #b13030;
-  border: 1px solid #b13030; border-radius: 4px;
-}
-.delete-btn:hover { background: #b13030; color: white; }
-.digest-actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-.digest-toolbar { margin-top: -8px; margin-bottom: 8px; }
-.digest-toolbar .delete-btn { margin-left: auto; }  /* push delete to the far right */
-.discuss-btn {
-  padding: 8px 16px; font-size: 13px; cursor: pointer;
-  background: var(--accent); color: white;
-  border: 1px solid var(--accent); border-radius: 4px;
-  text-decoration: none; display: inline-block;
-}
-.discuss-btn:hover { opacity: 0.9; }
-.discuss-btn-secondary {
-  padding: 6px 12px; font-size: 12px; cursor: pointer;
-  background: transparent; color: var(--fg);
-  border: 1px solid var(--border); border-radius: 4px;
-}
-.discuss-btn-secondary:hover { border-color: var(--accent); }
-.job-block { border: 1px solid var(--border); border-radius: 4px; padding: 16px 20px;
-  margin: 16px 0; background: var(--sidebar-bg); }
-.job-block h3 { margin: 0 0 8px; font-size: 15px; }
-.job-actions { display: flex; gap: 8px; margin: 8px 0 16px; flex-wrap: wrap; }
-.job-actions button {
-  padding: 8px 14px; font-size: 13px; cursor: pointer;
-  border: 1px solid var(--border); border-radius: 4px;
-  background: var(--bg); color: var(--fg);
-}
-.job-actions button.primary { background: var(--accent); color: white; border-color: var(--accent); }
-.job-actions button:hover { border-color: var(--accent); }
-.job-summary { font-size: 15px; margin: 0 0 12px; }
-details summary {
-  cursor: pointer; color: var(--muted); font-size: 12px;
-  text-transform: uppercase; letter-spacing: 0.04em;
-  padding: 4px 0; user-select: none;
-}
-details summary:hover { color: var(--accent); }
-details[open] summary { margin-bottom: 8px; }
-.log-block {
-  background: var(--code-bg); padding: 12px; border-radius: 4px;
-  font-family: ui-monospace, "SF Mono", Menlo, monospace;
-  font-size: 12px; line-height: 1.4; max-height: 240px;
-  overflow: auto; white-space: pre-wrap; word-break: break-all;
-}
-.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-  margin-right: 6px; vertical-align: middle; }
-.dot-on { background: #4caf50; }
-.dot-off { background: #999; }
-.dot-warn { background: #d97a4d; }
-
-/* Accessibility: skip to content for keyboard users */
-.skip-link {
-  position: absolute; left: -1000px; top: 0; padding: 8px 12px;
-  background: var(--accent); color: white; text-decoration: none;
-  border-radius: 0 0 4px 0; z-index: 100;
-}
-.skip-link:focus { left: 0; }
-
-/* Form labels (visually hidden, exposed to screen readers) */
-.sr-only {
-  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
-  overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0;
-}
-
-/* Sidebar header (yt2md title + theme toggle inline) */
-.sidebar-header {
-  display: flex; justify-content: space-between; align-items: center;
-  margin-bottom: 16px;
-}
-.sidebar-header h1 { margin: 0; }
-.theme-toggle {
-  background: transparent; border: 1px solid var(--border); border-radius: 4px;
-  padding: 4px 8px; font-size: 14px; cursor: pointer; color: var(--fg);
-  font-family: inherit; line-height: 1;
-}
-.theme-toggle:hover { border-color: var(--accent); }
-
-/* Mobile: stack sidebar above main, slimmer padding. The flex-column
-   layout still applies — header at top, scrollable digests in the
-   middle of the constrained 40vh, manage pinned at the bottom. */
-@media (max-width: 720px) {
-  body { flex-direction: column; }
-  aside { width: 100%; height: auto; max-height: 40vh; border-right: none; border-bottom: 1px solid var(--border); }
-  main { height: auto; padding: 24px 20px 60px; }
-  main .reader { max-width: 100%; }
-}
-</style>
-</head>
-<body data-digests-count="{{ digests_count }}" data-digests-mtime="{{ digests_max_mtime }}">
-<a class="skip-link" href="#main-content">Skip to main content</a>
-<aside>
-  <div class="sidebar-header">
-    <h1><a href="/">yt2md</a></h1>
-    <button class="theme-toggle" type="button" onclick="cycleTheme()" aria-label="Cycle theme: auto / light / dark">🌓</button>
-  </div>
-
-  <a id="new-digest-banner" href="" onclick="window.location.reload(); return false;" style="display:none;">✨ New digest — refresh</a>
-
-  <nav aria-label="Per-video digests">
-  <h2>Digests {% if unread_digest_count %}<span class="unread-count">{{ unread_digest_count }} new</span>{% else %}({{ digests|length }}){% endif %}</h2>
-  <ul>
-    {% for d in digests %}
-    <li{% if current == 'digest:' + d.id %} class="active"{% endif %}{% if d.unread %} class="unread"{% endif %}>
-      <a href="/digests/{{ d.id }}/">
-        {% if d.has_thumbnail %}<span class="digest-thumb" style="background-image: url('/digests/{{ d.id }}/thumbnail.jpg');" aria-hidden="true"></span>{% else %}<span class="digest-thumb" aria-hidden="true"></span>{% endif %}
-        <span class="digest-body">{% if d.unread %}<span class="unread-dot" aria-label="unread"></span>{% endif %}{{ d.title }}{% if d.channel_name %}<span class="digest-channel">{% if d.has_channel_thumbnail %}<span class="channel-avatar" style="background-image: url('/channel-thumbnails/{{ d.channel_id }}.jpg');" aria-hidden="true"></span>{% endif %}{{ d.channel_name }}</span>{% endif %}</span>
-      </a>
-    </li>
-    {% else %}
-    <li class="empty">none yet</li>
-    {% endfor %}
-  </ul>
-  </nav>
-
-  <nav aria-label="Manage">
-  <h2>Manage</h2>
-  <ul>
-    <li{% if current == 'channels' %} class="active"{% endif %}><a href="/channels">Subscriptions ({{ channel_count }})</a></li>
-    <li{% if current == 'one-off' %} class="active"{% endif %}><a href="/one-off">One-off digest</a></li>
-    <li{% if current == 'listen' %} class="active"{% endif %}><a href="/listen">📱 Listen on phone</a></li>
-    <li{% if current == 'schedule' %} class="active"{% endif %}><a href="/schedule">Schedule</a></li>
-    <li{% if current == 'activity' %} class="active"{% endif %}><a href="/activity">Activity</a></li>
-    <li{% if current == 'settings' %} class="active"{% endif %}><a href="/settings">Settings</a></li>
-  </ul>
-  </nav>
-</aside>
-<main id="main-content" tabindex="-1">
-  <div class="reader">
-    {{ body|safe }}
-  </div>
-</main>
-<script>
-function applyTheme() {
-  const stored = localStorage.getItem('yt2md-theme') || 'auto';
-  const root = document.documentElement;
-  if (stored === 'auto') root.removeAttribute('data-theme');
-  else root.setAttribute('data-theme', stored);
-  const btn = document.querySelector('.theme-toggle');
-  if (btn) {
-    const icons = {auto: '🌓', light: '☀️', dark: '🌙'};
-    btn.textContent = icons[stored];
-    btn.title = 'Theme: ' + stored + ' (click to cycle)';
-  }
-}
-function cycleTheme() {
-  const cur = localStorage.getItem('yt2md-theme') || 'auto';
-  const next = {auto: 'light', light: 'dark', dark: 'auto'}[cur];
-  localStorage.setItem('yt2md-theme', next);
-  applyTheme();
-}
-applyTheme();
-
-// Sidebar freshness check: poll /sidebar-status every 10s to detect
-// new digests landing (auto-pipeline from one-off, scheduled poll, etc.).
-// When the library has drifted, surface a "✨ New digest — refresh"
-// banner above the digest list. Click reloads. We don't auto-reload
-// because the user is usually mid-read; agency over interruption.
-(function () {
-  const banner = document.getElementById('new-digest-banner');
-  if (!banner) return;
-  const initialCount = parseInt(document.body.dataset.digestsCount || '0', 10);
-  const initialMtime = parseFloat(document.body.dataset.digestsMtime || '0');
-  async function check() {
-    try {
-      const res = await fetch('/sidebar-status', { cache: 'no-store' });
-      if (!res.ok) return;
-      const s = await res.json();
-      const newCount = s.digests_count - initialCount;
-      const drifted = (s.max_mtime > initialMtime + 0.5) || (s.digests_count !== initialCount);
-      if (drifted) {
-        banner.textContent = newCount > 0
-          ? `✨ ${newCount} new digest${newCount > 1 ? 's' : ''} — refresh`
-          : '✨ Library updated — refresh';
-        banner.style.display = '';
-      }
-    } catch (e) { /* network blip — next tick */ }
-  }
-  setInterval(check, 10000);
-})();
-</script>
-</body>
-</html>
-"""
-
-
-def _list_digests(digests_dir: Path) -> List[dict]:
-    if not digests_dir.exists():
-        return []
-    results = []
-    for d in sorted(digests_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        digest_md = d / "digest.md"
-        if not d.is_dir() or not digest_md.exists():
-            continue
-        title = d.name
-        try:
-            for line in digest_md.read_text().splitlines():
-                if line.startswith("# "):
-                    title = line[2:].strip()
-                    break
-        except Exception:
-            pass
-        # Sidebar enrichment: try to load metadata.json + thumbnail presence
-        # so the sidebar can render small visual anchors. All optional;
-        # legacy digests without metadata.json fall back to text-only.
-        entry: dict = {
-            "id": d.name, "title": title, "mtime": d.stat().st_mtime,
-            "has_thumbnail": (d / "thumbnail.jpg").exists(),
-            "channel_id": None, "channel_name": None,
-            "has_channel_thumbnail": False,
-        }
-        meta_path = d / "metadata.json"
-        if meta_path.exists():
-            try:
-                meta = json.loads(meta_path.read_text())
-                entry["channel_id"] = meta.get("channel_id")
-                entry["channel_name"] = meta.get("channel_name")
-                if entry["channel_id"]:
-                    ch_thumb = (
-                        get_data_dir() / "channel_thumbnails"
-                        / f"{entry['channel_id']}.jpg"
-                    )
-                    entry["has_channel_thumbnail"] = ch_thumb.exists()
-            except Exception:
-                pass
-        results.append(entry)
-    return results
-
-
-def _render_markdown(text: str) -> str:
-    import markdown as md_lib
-    html = md_lib.markdown(text, extensions=["fenced_code", "tables", "sane_lists"])
-    # Rewrite cross-references to other digests (e.g. ../digests/X/digest.md) into view URLs.
-    html = re.sub(r'href="[^"]*digests/([^"/]+)/digest\.md"', r'href="/digests/\1/"', html)
-    # Open external links in a new tab so the reader doesn't lose their place
-    # when clicking a YouTube timestamp / "Watch on YouTube" link. rel=noopener
-    # blocks the new tab from manipulating window.opener (web-security best
-    # practice). Skip anchors that already have a target= attribute.
-    html = re.sub(
-        r'<a (href="https?://[^"]+")(?![^>]*\btarget=)',
-        r'<a \1 target="_blank" rel="noopener"',
-        html,
-    )
-    return html
-
-
-def _viewer_nav(
-    video_id: str,
-    current_view: str,
-    digests_dir: Path,
-) -> str:
-    """Tab-bar style navigation shared across the digest / takeaway / panel
-    viewer pages. The current_view ("digest" | "takeaway" | "panel") gets
-    the primary highlighted styling; the other links are secondary outlines.
-    Generation buttons replace "View X" links when an artifact is missing.
-
-    Returns a single <div class='digest-actions digest-toolbar'>...</div>
-    block ready to inject at the top of a viewer page body.
-    """
-    from html import escape as h
-
-    takeaway_md = digests_dir / video_id / "takeaway.md"
-    panel_md = digests_dir / video_id / "panel.md"
-    slides_path = digests_dir / video_id / "slides.pptx"
-    panel_job = local_job_status(f"{video_id}:panel")
-    takeaway_job = local_job_status(f"{video_id}:takeaway")
-    slides_job = local_job_status(f"{video_id}:slides")
-
-    def cls(view: str) -> str:
-        return "discuss-btn" if view == current_view else "discuss-btn-secondary"
-
-    def running_placeholder(label: str, kind: str, elapsed: int) -> str:
-        """Inline placeholder shown while a background job is in flight.
-        The data-poll-url drives _JOB_POLL_JS which updates `.elapsed` and
-        reloads the page when the artifact appears."""
-        return (
-            "<span class='discuss-btn-secondary' style='cursor: default;' "
-            f"data-poll-url='/digests/{h(video_id)}/job-status?kind={kind}'>"
-            f"Generating {label}… <span class='elapsed'>{elapsed}s</span>"
-            "</span>"
-        )
-
-    parts: List[str] = ["<div class='digest-actions digest-toolbar'>"]
-
-    # Always-visible: View digest. The page itself exists by definition (the
-    # caller would have 404'd before reaching this helper).
-    parts.append(
-        f"<a class='{cls('digest')}' style='text-decoration:none;' "
-        f"href='/digests/{h(video_id)}/'>View digest</a>"
-    )
-
-    # Panel — view link / running placeholder / generate button.
-    if panel_md.exists():
-        parts.append(
-            f"<a class='{cls('panel')}' style='text-decoration:none;' "
-            f"href='/digests/{h(video_id)}/panel/'>View panel discussion</a>"
-        )
-    elif panel_job.get("phase") == "running":
-        parts.append(running_placeholder(
-            "panel", "panel", panel_job.get("elapsed", 0),
-        ))
-    else:
-        parts.append(
-            f"<form method='post' action='/digests/{h(video_id)}/discuss' "
-            f"style='display:inline;'>"
-            "<button type='submit' class='discuss-btn-secondary' "
-            "title='Generates a panel-of-experts discussion "
-            "(~60–120s, one Opus call). Runs in the background; the page "
-            "will refresh when ready.'>"
-            "Generate panel</button></form>"
-        )
-
-    # Takeaway — view link / running placeholder / generate button.
-    if takeaway_md.exists():
-        parts.append(
-            f"<a class='{cls('takeaway')}' style='text-decoration:none;' "
-            f"href='/digests/{h(video_id)}/takeaway/'>View takeaway</a>"
-        )
-    elif takeaway_job.get("phase") == "running":
-        parts.append(running_placeholder(
-            "takeaway", "takeaway", takeaway_job.get("elapsed", 0),
-        ))
-    else:
-        parts.append(
-            f"<form method='post' action='/digests/{h(video_id)}/takeaway' "
-            f"style='display:inline;'>"
-            "<button type='submit' class='discuss-btn-secondary' "
-            "title='Writes a 1–3 paragraph takeaway (~30s, one Sonnet call). "
-            "Runs in the background; the page will refresh when ready.'>"
-            "Generate takeaway</button></form>"
-        )
-
-    # Slides — download link / running placeholder / generate button.
-    if slides_path.exists():
-        parts.append(
-            f"<a class='discuss-btn-secondary' style='text-decoration:none;' "
-            f"href='/digests/{h(video_id)}/slides.pptx' "
-            "title='Download the auto-generated PowerPoint deck "
-            "(one slide per topic, with intelligently-picked frames).'>"
-            "Download slides</a>"
-        )
-    elif slides_job.get("phase") == "running":
-        parts.append(running_placeholder(
-            "slides", "slides", slides_job.get("elapsed", 0),
-        ))
-    else:
-        parts.append(
-            f"<form method='post' action='/digests/{h(video_id)}/slides' "
-            f"style='display:inline;'>"
-            "<button type='submit' class='discuss-btn-secondary' "
-            "title='Builds slides.pptx from the cached video — local frame "
-            "extraction + alignment + PowerPoint assembly. No LLM call. "
-            "Runs in the background; the page will refresh when ready.'>"
-            "Generate slides</button></form>"
-        )
-
-    parts.append("</div>")
-    return "".join(parts)
-
-
-def _audio_section(
-    video_id: str,
-    kind: str,
-    digests_dir: Path,
-) -> str:
-    """HTML block placed above the rendered markdown on a viewer page.
-    Four states: inline <audio> player when the MP3 exists, a running
-    placeholder while the background job is in flight, an error banner
-    with a retry button when the previous attempt failed, or a Generate
-    audio button when no MP3 has been requested yet.
-    """
-    from html import escape as h
-
-    mp3_path = digests_dir / video_id / f"{kind}.mp3"
-    job = local_job_status(f"{video_id}:audio_{kind}")
-    phase = job.get("phase")
-
-    if mp3_path.exists():
-        return (
-            "<div class='audio-row' style='margin: 16px 0 24px; "
-            "display: flex; gap: 12px; align-items: center; flex-wrap: wrap;'>"
-            f"<audio controls preload='none' "
-            f"src='/digests/{h(video_id)}/audio/{h(kind)}.mp3' "
-            "style='width: 100%; max-width: 520px; height: 36px;'></audio>"
-            f"<a href='/digests/{h(video_id)}/audio/{h(kind)}.mp3' download "
-            "style='font-size: 12px; color: var(--muted); "
-            "text-decoration: none;'>Download MP3</a>"
-            "</div>"
-        )
-    if phase == "running":
-        # No live counter — the poll JS still reloads the page when the
-        # MP3 lands (or surfaces an error), but a fixed message avoids
-        # the misleading "stuck at 0s" appearance if a browser tab loses
-        # focus or the poll lags. Duration hint tells the user it's
-        # normal to wait rather than wondering if it hung.
-        return (
-            "<div class='audio-row' style='margin: 16px 0 24px;'>"
-            "<span class='discuss-btn-secondary' style='cursor: default;' "
-            f"data-poll-url='/digests/{h(video_id)}/"
-            f"job-status?kind=audio_{h(kind)}'>"
-            "🎧 Generating audio…"
-            "</span>"
-            "<span style='margin-left: 10px; font-size: 12px; "
-            "color: var(--muted);'>"
-            "Usually 30s for a takeaway, 1–3 min for digest / panel. "
-            "The page will refresh when it's ready."
-            "</span>"
-            "</div>"
-        )
-    if phase == "error":
-        # Last attempt failed — surface the error message inline so the
-        # user can see what went wrong (e.g. "ElevenLabs library voice
-        # requires paid plan" → switch voice in Settings) and offer a
-        # one-click retry without making them dig into logs.
-        err = (job.get("error") or "(unknown error)")
-        return (
-            "<div class='audio-row' style='margin: 16px 0 24px; "
-            "padding: 12px 14px; border-radius: 4px; "
-            "background: var(--code-bg); "
-            "border-left: 3px solid #c00;'>"
-            "<div style='font-weight: 600; margin-bottom: 6px;'>"
-            "🎧 Audio generation failed</div>"
-            f"<div style='font-size: 13px; color: var(--muted); "
-            f"margin-bottom: 8px; word-break: break-word;'>{h(err)}</div>"
-            f"<form method='post' action='/digests/{h(video_id)}/audio/{h(kind)}' "
-            "style='display:inline;'>"
-            "<button type='submit' class='discuss-btn-secondary' "
-            "title='Retry generating audio. If this keeps failing, "
-            "check your TTS provider settings (voice ID, API key).'>"
-            "Retry</button></form>"
-            "</div>"
-        )
-    return (
-        "<div class='audio-row' style='margin: 16px 0 24px;'>"
-        f"<form method='post' action='/digests/{h(video_id)}/audio/{h(kind)}' "
-        "style='display:inline;'>"
-        "<button type='submit' class='discuss-btn-secondary' "
-        "title='Render this artifact to an MP3 using your configured TTS "
-        "provider. Takes ~30s for a takeaway, 1-3 min for digest/panel.'>"
-        "🎧 Listen (generate audio)</button></form></div>"
-    )
-
-
-def _any_local_job_running(video_id: str) -> bool:
-    """True if any background job for this video is currently in flight.
-    Drives whether the viewer page injects the polling JS — only emitted
-    when there's actually something to poll."""
-    kinds = (
-        "panel", "takeaway", "slides",
-        "audio_digest", "audio_panel", "audio_takeaway",
-    )
-    for kind in kinds:
-        if local_job_status(f"{video_id}:{kind}").get("phase") == "running":
-            return True
-    return False
-
-
-def cmd_serve(args) -> int:
-    try:
-        from flask import Flask, render_template_string, abort, send_from_directory
-    except ImportError:
-        sys.exit(
-            "Flask is required for the reader. Reinstall with:\n"
-            "  uv tool install --reinstall git+https://github.com/jyouturner/youtube-to-markdown"
-        )
-
-    data_dir = get_data_dir()
-    digests_dir = data_dir / "digests"
-
-    # Opportunistic, non-fatal: refresh billing-calibrated pricing if the cache
-    # is missing or older than 7 days. No-op without an Admin key.
-    try:
-        _pc = _pricing_cache_path()
-        import time as _t
-        _stale = (not _pc.exists()
-                  or (_t.time() - (json.loads(_pc.read_text()).get("_calibrated_at_epoch", 0))) > 7 * 86400)
-        if _stale and _admin_api_key():
-            _res = calibrate_pricing_from_billing()
-            if _res.get("ok") and _res.get("derived"):
-                print(f"[yt2md] refreshed pricing from billing: {', '.join(_res['models'])}")
-    except Exception:
-        pass
-
-    app = Flask(__name__)
-    # Disable Flask's default request logging — keep stdout clean.
-    import logging
-    logging.getLogger("werkzeug").setLevel(logging.WARNING)
-
-    def page(body: str, *, title: str, current: str, base_href: str = None):
-        # Annotate listing items with read state so the sidebar can show "new" markers.
-        digests = _list_digests(digests_dir)
-        try:
-            read_digests = _read_digest_ids()
-        except Exception:
-            read_digests = set()
-        for d in digests:
-            d["unread"] = d["id"] not in read_digests
-        unread_digest_count = sum(1 for d in digests if d["unread"])
-
-        # Persistent banner above every page when neither auth path is
-        # configured. Reading cached digests still works; only generation does,
-        # so we warn rather than gate. The Setup page is the one place this is
-        # hidden (the page itself IS the configuration UI).
-        has_api_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
-        has_claude_code = (
-            claude_code_installed()
-            and _claude_code_session_state.get("logged_in", False)
-        )
-        if current != "setup" and not (has_api_key or has_claude_code):
-            banner = (
-                '<div class="flash" style="border-left-color: #c00;">'
-                '<strong>LLM auth not configured.</strong> '
-                'Generating digests and panel discussions requires either an '
-                'Anthropic API key or a Claude Code subscription login. '
-                'Reading existing digests still works. '
-                '<a href="/setup">Set it up →</a>'
-                '</div>'
-            )
-            body = banner + body
-
-        # Snapshot of library state so the sidebar's poll JS can detect a
-        # new digest landing (auto-pipeline finishing, etc.) without a
-        # manual refresh. We send count + max mtime to the page; the JS
-        # polls /sidebar-status and shows a "new digest" banner if either
-        # value drifts.
-        max_mtime = max((d["mtime"] for d in digests), default=0.0)
-        return render_template_string(
-            SERVE_PAGE_TEMPLATE,
-            body=body,
-            title=title,
-            current=current,
-            base_href=base_href,
-            digests=digests,
-            channel_count=len(read_channels()),
-            unread_digest_count=unread_digest_count,
-            digests_count=len(digests),
-            digests_max_mtime=max_mtime,
-        )
-
-    def _require_llm_or_redirect():
-        """Helper for action endpoints: returns a redirect Response if neither
-        an API key nor a logged-in Claude Code sandbox is configured. Use as:
-        r = _require_llm_or_redirect(); if r is not None: return r."""
-        from flask import redirect
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            return None
-        if claude_code_installed() and _claude_code_session_state.get("logged_in"):
-            return None
-        return redirect("/setup?msg=Auth+required+to+run+this+action.")
-
-    @app.route("/")
-    def home():
-        from flask import redirect
-        digests = _list_digests(digests_dir)
-        channels = read_channels()
-
-        # True first-run (no auth at all + nothing on disk yet): land directly
-        # on the setup page so the user isn't asked to subscribe before they
-        # can generate anything. Skip when there are existing digests — those
-        # should still be readable even without a key.
-        has_api_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
-        has_claude_code = (
-            claude_code_installed()
-            and _claude_code_session_state.get("logged_in", False)
-        )
-        if not digests and not channels and not (has_api_key or has_claude_code):
-            return redirect("/setup")
-
-        # Empty states first — show a real CTA, not a list of zero items.
-        if not digests:
-            if not channels:
-                body = (
-                    "<h1>Welcome to yt2md</h1>"
-                    "<p>You haven't subscribed to any channels yet.</p>"
-                    '<p><a class="cta" href="/channels">Add your first channel →</a></p>'
-                )
-            else:
-                body = (
-                    "<h1>Polling is set up</h1>"
-                    f"<p>You're watching {len(channels)} channel(s). Your first digest "
-                    "will appear after the next polling run (every few hours, or "
-                    'fire one now from the <a href="/schedule">Schedule</a> page).</p>'
-                )
-            return page(body, title="yt2md", current="home")
-
-        # Featured content: the latest digest's body, with an eyebrow link.
-        featured = digests[0]
-        featured_md = (digests_dir / featured["id"] / "digest.md").read_text()
-        body = (
-            f'<p class="featured-eyebrow">Latest digest · '
-            f'<a href="/digests/{featured["id"]}/">{featured["title"]}</a></p>'
-        )
-        body += _render_markdown(featured_md)
-        base_href = f"/digests/{featured['id']}/"
-
-        # No "More digests" footer here — sidebar is the navigation surface;
-        # showing the same list twice is just noise.
-
-        return page(body, title="Home", current="home", base_href=base_href)
-
-    @app.route("/channels", methods=["GET"])
-    def channels_page():
-        from flask import request
-        from html import escape as h
-        channels = read_channels()
-        digests = _list_digests(digests_dir)
-        sched_state = _load_schedule_state()
-        poll_has_run = bool((sched_state.get("poll") or {}).get("last_started_at"))
-        flash = request.args.get("msg", "")
-
-        body = "<h1>Subscriptions</h1>"
-        if flash:
-            body += f'<div class="flash">{flash}</div>'
-
-        # "What's next" guidance — adapts to current state. Only shown until the
-        # user has at least one digest, then disappears.
-        next_step = None
-        if not channels:
-            next_step = (
-                "Paste a YouTube channel URL below to get started. "
-                "Each new video on this channel will be auto-digested."
-            )
-        elif not poll_has_run:
-            next_step = (
-                "You\'re subscribed but the scheduler hasn\'t fired its first poll yet. "
-                'It runs every few hours — or trigger one now from the '
-                '<a href="/schedule">Schedule page</a>.'
-            )
-        elif not digests:
-            next_step = (
-                "Polling fires every 6 hours. Your first digest will land after the next run "
-                '— or fire one now from the <a href="/schedule">Schedule page</a>.'
-            )
-        if next_step:
-            body += f'<div class="next-step"><strong>Next step:</strong> {next_step}</div>'
-
-        body += (
-            '<form method="post" action="/channels" class="add-form">'
-            '<label for="channel-url" class="sr-only">YouTube channel URL</label>'
-            '<input id="channel-url" type="text" name="url" '
-            'placeholder="https://www.youtube.com/@channel/videos  (or @handle)" '
-            'autofocus required>'
-            '<button type="submit">Add</button>'
-            '</form>'
-        )
-        if channels:
-            # Each source renders collapsed. Expanding fetches its video list
-            # on demand — listing a source is a yt-dlp network round-trip, so
-            # doing it for every subscription on page load would make the page
-            # slow for no reason when the user only cares about one of them.
-            body += '<ul class="channel-list">'
-            for ch in channels:
-                body += (
-                    '<li style="display:block">'
-                    '<div style="display:flex;align-items:center;gap:8px">'
-                    f'<span class="url" style="flex:1">{h(ch)}</span>'
-                    '<form method="post" action="/channels/remove" style="margin:0;">'
-                    f'<input type="hidden" name="url" value="{h(ch)}">'
-                    '<button type="submit">Remove</button>'
-                    '</form>'
-                    '</div>'
-                    '<details class="src-details" data-url="'
-                    f'{h(ch)}" style="margin-top:8px">'
-                    '<summary style="cursor:pointer">Videos &amp; backfill</summary>'
-                    '<div class="src-body"><p class="meta-info">Loading…</p></div>'
-                    '</details>'
-                    '</li>'
-                )
-            body += '</ul>'
-            body += (
-                "<script>\n"
-                "document.querySelectorAll('.src-details').forEach(function(d){\n"
-                "  d.addEventListener('toggle', function(){\n"
-                "    if(!d.open || d.dataset.loaded) return;\n"
-                "    d.dataset.loaded = '1';\n"
-                "    var box = d.querySelector('.src-body');\n"
-                "    fetch('/channels/videos?url=' + encodeURIComponent(d.dataset.url))\n"
-                "      .then(function(r){ return r.text(); })\n"
-                "      .then(function(t){ box.innerHTML = t; })\n"
-                "      .catch(function(e){ box.innerHTML = "
-                "'<p class=\"meta-info\">Failed to load: ' + e + '</p>'; });\n"
-                "  });\n"
-                "});\n"
-                "</script>"
-            )
-        else:
-            body += "<p class='empty-state'>No subscriptions yet. Paste a YouTube channel URL above.</p>"
-        body += (
-            "<p class='meta-info' style='margin-top:32px'>"
-            "Stored in <code>~/yt2md/channels.txt</code>."
-            "</p>"
-        )
-
-        # Per-channel Claude Project setup. Surfaces one link per channel
-        # that already has at least one digest on disk (a Project on a
-        # never-digested channel would have nothing to chat about).
-        known = _known_channel_names(digests_dir)
-        if known:
-            from urllib.parse import quote
-            body += (
-                '<h2 style="margin-top:40px">Set up a Claude Project for this channel</h2>'
-                '<p class="meta-info">'
-                'Group a channel\'s digests into a <strong>Claude Project</strong> '
-                'on claude.ai so follow-up questions chat against just that channel\'s '
-                'library. Each link below renders the Custom Instructions you paste '
-                'into a Project to scope it. Requires the '
-                '<a href="https://github.com/jyouturner/youtube-to-markdown#talk-to-your-library-from-claude-mcp" target="_blank" rel="noopener">'
-                'yt2md MCP server</a> connected in your Claude client.'
-                '</p>'
-                '<ul class="channel-list">'
-            )
-            for name in known:
-                body += (
-                    '<li>'
-                    f'<span class="url">{name}</span>'
-                    f'<a href="/channels/project-instructions?channel={quote(name)}">Setup →</a>'
-                    '</li>'
-                )
-            body += '</ul>'
-
-        return page(body, title="Subscriptions", current="channels")
-
-    @app.route("/channels/project-instructions")
-    def channels_project_instructions():
-        """Render the per-channel Claude Project Custom Instructions in a
-        copy-friendly textarea, with a 4-step setup walkthrough. The
-        copyable text is exactly what `yt2md project-instructions
-        --channel <name>` would print — single source of truth."""
-        from flask import request, redirect
-        from markupsafe import escape
-
-        wanted = (request.args.get("channel") or "").strip()
-        known = _known_channel_names(digests_dir)
-        # Case-insensitive exact resolution so URL-encoded names round-trip
-        # cleanly through casing differences.
-        canonical = next(
-            (n for n in known if n.lower() == wanted.lower()),
-            None,
-        )
-        if not canonical:
-            return redirect(
-                "/channels?msg=No+digests+yet+for+that+channel"
-            )
-
-        instructions = render_claude_project_instructions(canonical)
-        safe_name = escape(canonical)
-        safe_instructions = escape(instructions)
-        body = (
-            f'<h1>Claude Project: {safe_name}</h1>'
-            '<p>Paste the instructions below into a new Claude Project\'s '
-            '<em>Custom Instructions</em> box. The Project will then scope '
-            f'every chat to <strong>{safe_name}</strong>\'s digests via the '
-            'yt2md MCP tools.</p>'
-            '<ol class="setup-steps">'
-            '<li>Open <a href="https://claude.ai/projects" target="_blank" rel="noopener">'
-            'claude.ai/projects</a> and create a new Project. Name it after '
-            f'the channel (e.g. <code>{safe_name}</code>).</li>'
-            '<li>In the Project, open <strong>Custom Instructions</strong> '
-            'and paste the text from the box below.</li>'
-            '<li>Make sure the <a href="https://github.com/jyouturner/youtube-to-markdown#talk-to-your-library-from-claude-mcp" '
-            'target="_blank" rel="noopener">yt2md MCP server</a> is connected '
-            'in your Claude client. Without it the Project has no way to read '
-            'your local library.</li>'
-            '<li>Open a chat in the Project and ask away — try '
-            f'<em>"what\'s the latest on {safe_name}?"</em> to confirm the '
-            'agent is calling <code>list_digests</code> with the right channel filter.</li>'
-            '</ol>'
-            '<div style="margin-top:24px">'
-            '<button type="button" data-copy-target="proj-instructions">'
-            'Copy instructions</button>'
-            '</div>'
-            '<textarea id="proj-instructions" readonly '
-            'style="width:100%; min-height:360px; margin-top:12px; '
-            'font-family: ui-monospace, monospace; font-size: 13px; '
-            'padding:12px; border:1px solid #ddd; border-radius:6px;">'
-            f'{safe_instructions}'
-            '</textarea>'
-            '<p class="meta-info" style="margin-top:16px">'
-            'Same text is available on the CLI: '
-            f'<code>yt2md project-instructions --channel "{safe_name}"</code>.'
-            '</p>'
-        )
-        return page(body, title=f"Claude Project — {canonical}",
-                    current="channels")
-
-    @app.route("/channels", methods=["POST"])
-    def channels_add():
-        from flask import request, redirect
-        url = normalize_channel_url(request.form.get("url", ""))
-        if not is_url(url):
-            return redirect("/channels?msg=Not+a+valid+URL")
-        channels = read_channels()
-        if url in channels:
-            return redirect(f"/channels?msg=Already+watching+{url}")
-        channels.append(url)
-        write_channels(channels)
-        return redirect(f"/channels?msg=Added+{url}")
-
-    @app.route("/channels/remove", methods=["POST"])
-    def channels_remove():
-        from flask import request, redirect
-        url = request.form.get("url", "").strip()
-        channels = [c for c in read_channels() if c != url]
-        write_channels(channels)
-        return redirect(f"/channels?msg=Removed+{url}")
-
-    @app.route("/channels/videos")
-    def channels_videos():
-        """HTML fragment: one subscribed source's videos with their state.
-
-        Lazy-loaded when the user expands a source (listing costs a yt-dlp
-        round-trip). Renders the same plan_playlist_backfill() the CLI dry-run
-        uses, so the page and `yt2md playlist` can never disagree about what
-        would run or what it costs.
-        """
-        from flask import request
-        from html import escape as h
-
-        url = request.args.get("url", "").strip()
-        if not url or url not in read_channels():
-            return '<p class="meta-info">Unknown source.</p>', 400
-
-        state = load_state()
-        seen = set(state.get("channels", {}).get(url, {}).get("seen", []))
-        try:
-            plan = plan_playlist_backfill(url, digests_dir=digests_dir, seen=seen)
-        except Exception as e:
-            return (f'<p class="meta-info">Couldn\'t list this source '
-                    f'({h(type(e).__name__)}: {h(str(e)[:200])}).</p>')
-
-        c = plan["counts"]
-        out = (
-            '<p class="meta-info">'
-            f'{c["total"]} entries — <strong>{c["digested"]}</strong> digested, '
-            f'<strong>{c["seen"]}</strong> seen but never digested, '
-            f'<strong>{c["new"]}</strong> new'
-            + (' (list capped)' if plan["truncated"] else '')
-            + '</p>'
-        )
-
-        # The one bulk-spend control in the web UI. Gated behind typing the
-        # exact count so it can't be fired by a stray click.
-        if plan["todo_ids"]:
-            n = len(plan["todo_ids"])
-            est = plan["est_usd"]
-            note = (
-                f'Panel + takeaway run through Message Batches (50% off) — '
-                f'about ${plan["est_usd_unbatched"] - est:.2f} cheaper than '
-                f'digesting these one at a time.'
-                if plan["batched"] else
-                '<strong>Batching unavailable on this backend</strong> '
-                '(needs the Anthropic API backend) — this would run at full price.'
-            )
-            out += (
-                '<form method="post" action="/channels/backfill" '
-                'class="backfill-form" style="border:1px solid var(--border,#ccc);'
-                'padding:12px;border-radius:6px;margin:12px 0">'
-                f'<input type="hidden" name="url" value="{h(url)}">'
-                f'<input type="hidden" name="expected" value="{n}">'
-                f'<p style="margin-top:0">Backfill would digest <strong>{n}</strong> '
-                f'video(s) — estimated <strong>${est:.2f}</strong> '
-                f'(${plan["per_video_usd"]:.3f}/video, median of this library\'s '
-                f'own history).</p>'
-                f'<p class="meta-info">{note}</p>'
-                f'<label>Type <strong>{n}</strong> to confirm: '
-                '<input type="text" name="confirm_count" size="6" required '
-                'autocomplete="off"></label> '
-                '<button type="submit">Run backfill</button>'
-                '</form>'
-            )
-
-        out += '<ul class="video-list" style="list-style:none;padding-left:0">'
-        badge = {
-            "digested": ('#2e7d32', 'digested'),
-            "seen": ('#b26a00', 'seen, not digested'),
-            "new": ('#555', 'new'),
-        }
-        for row in plan["entries"]:
-            color, label = badge[row["state"]]
-            title = h(row["title"][:90])
-            vid = h(row["video_id"])
-            link = (f'<a href="/digests/{vid}/">{title}</a>'
-                    if row["state"] == "digested" else title)
-            out += (
-                '<li style="padding:3px 0">'
-                f'<span style="color:{color};font-size:0.8em;'
-                f'display:inline-block;min-width:130px">{label}</span> '
-                f'{link} <code style="font-size:0.8em;opacity:0.6">{vid}</code>'
-                '</li>'
-            )
-        out += '</ul>'
-        return out
-
-    @app.route("/channels/backfill", methods=["POST"])
-    def channels_backfill():
-        """Fire a playlist backfill — the only bulk-spend path in the web UI.
-
-        Requires the user to type the exact video count, re-plans server-side
-        (the count in the form could be stale by the time it's submitted), and
-        shells out to `yt2md playlist --confirm` so the CLI and the web run
-        literally the same code path.
-        """
-        from flask import redirect, request
-
-        gate = _require_llm_or_redirect()
-        if gate is not None:
-            return gate
-
-        url = request.form.get("url", "").strip()
-        typed = request.form.get("confirm_count", "").strip()
-        if not url or url not in read_channels():
-            return redirect("/channels?msg=Unknown+source")
-
-        from urllib.parse import quote_plus
-        try:
-            result = start_backfill(url, typed)
-        except ValueError as e:
-            return redirect(f"/channels?msg={quote_plus(str(e))}")
-        return redirect(
-            f"/channels?msg=Backfill+started+for+{result['count']}+video(s)"
-        )
-
-    @app.route("/schedule")
-    def schedule_page():
-        from flask import request
-        from html import escape as h
-        import time as _t
-        flash = request.args.get("msg", "")
-        cfg = load_schedule_config()
-        sched_state = _load_schedule_state()
-
-        body = "<h1>Schedule</h1>"
-        if flash:
-            body += f'<div class="flash">{h(flash)}</div>'
-
-        body += '<form method="post" action="/schedule/save" class="schedule-form">'
-        body += '<div class="schedule-fields">'
-        body += '<label>Polling interval'
-        body += f'  <input type="number" name="poll_hours" value="{cfg["poll_interval_hours"]}" min="0.1" step="0.1" required>'
-        body += '  <span class="suffix">hours</span>'
-        body += '</label>'
-        body += '</div>'  # schedule-fields
-
-        body += '<button type="submit" class="primary">Save</button>'
-        body += '</form>'
-
-        body += (
-            f'<p class="meta-info">Current schedule: {h(_format_schedule_summary(cfg))}. '
-            'Scheduling runs inside this server — pauses while it\'s down, '
-            'catches up on missed slots when you start it again.</p>'
-        )
-
-        for kind, friendly, desc in [
-            ("poll", "Polling", "fires <code>yt2md watch run</code>"),
-        ]:
-            sentence, dot_class = _scheduler_status_summary(kind, sched_state)
-            s = sched_state.get(kind) or {}
-            next_at = _compute_next_poll(cfg, s.get("last_started_at"))
-
-            body += f'<div class="job-block"><h3><span class="dot {dot_class}"></span>{friendly}</h3>'
-            body += f'<p class="meta-info" style="margin: 0 0 12px;">{desc}</p>'
-            body += f'<p class="job-summary">{sentence}</p>'
-            body += (f'<p class="meta-info">Next run: {h(_format_next_run(next_at))} '
-                     f'({h(_t.strftime("%Y-%m-%d %H:%M", _t.localtime(next_at)))}).</p>')
-            running = poll_is_running()
-            disabled = " disabled" if running else ""
-            running_label = " (already running)" if running else ""
-            body += (
-                f'<div class="job-actions">'
-                f'<form method="post" action="/schedule/run/{kind}" style="margin:0;">'
-                f'<button type="submit"{disabled}>Run now{running_label}</button>'
-                f'</form></div>'
-            )
-
-            body += '<details><summary>Diagnostics</summary>'
-            body += '<table class="status-table">'
-            for k in ("last_started_at", "last_finished_at", "last_exit_code", "last_pid"):
-                v = s.get(k)
-                if v is None:
-                    continue
-                if k.endswith("_at"):
-                    v = _t.strftime("%Y-%m-%d %H:%M:%S", _t.localtime(v))
-                body += f'<tr><td>{k.replace("_", " ")}</td><td>{h(str(v))}</td></tr>'
-            body += '</table></details>'
-
-            log_path = data_dir / "logs" / f"{kind}.log"
-            body += '<details style="margin-top: 8px;"><summary>Recent log (last 20 lines)</summary>'
-            body += f'<div class="log-block">{h(_tail_log(log_path, 20))}</div>'
-            body += '</details>'
-            body += '</div>'
-
-        body += '<p class="meta-info">Refresh the page to see updated status after a run.</p>'
-        return page(body, title="Schedule", current="schedule")
-
-    @app.route("/schedule/save", methods=["POST"])
-    def schedule_save():
-        from flask import redirect, request
-        try:
-            if request.form.get("poll_hours"):
-                set_poll_interval(request.form["poll_hours"])
-        except ValueError as e:
-            return redirect(f"/schedule?msg=Invalid+input:+{e}")
-        return redirect("/schedule?msg=Saved+(scheduler+picks+up+within+30s)")
-
-    @app.route("/schedule/run/<job>", methods=["POST"])
-    def schedule_run(job):
-        from flask import redirect
-        gate = _require_llm_or_redirect()
-        if gate is not None:
-            return gate
-        if job != "poll":
-            abort(404)
-        with _schedule_lock():
-            proc = _fire_scheduled_job(job)
-        if proc is None:
-            return redirect(f"/schedule?msg={job}+is+already+running")
-        return redirect(
-            f"/schedule?msg=Started+{job}+(pid+{proc.pid}).+Refresh+for+status."
-        )
-
-    @app.route("/settings", methods=["GET"])
-    def settings_page():
-        from flask import request
-        from html import escape as h
-        flash = request.args.get("msg", "")
-        # The effective values, so the form matches what the system is using.
-        # On Save whatever the user submits becomes the canonical value.
-        s = effective_settings()
-        whisper_choices = SETTING_CHOICES["whisper_model"]
-        cookie_choices = SETTING_CHOICES["cookies_from_browser"]
-
-        body = "<h1>Settings</h1>"
-        if flash:
-            body += f'<div class="flash">{h(flash)}</div>'
-        body += (
-            '<p class="meta-info">Stored in <code>~/yt2md/settings.json</code> '
-            '(API key in <code>~/yt2md/.env</code>). '
-            'New values take effect on the next one-off submit / scheduled poll / '
-            '"Discuss with experts" click — no restart required.</p>'
-        )
-
-        body += '<form method="post" action="/settings/save" class="schedule-form">'
-        body += '<div class="schedule-fields" style="grid-template-columns: 1fr;">'
-
-        cur_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        if cur_key:
-            cur_state = (
-                f'<span style="color: var(--accent);">set</span> '
-                f'(<code>{h(cur_key[:7])}…{h(cur_key[-4:])}</code>)'
-            )
-        else:
-            cur_state = '<span style="color: #c00;">not set</span>'
-        body += (
-            '<label>Anthropic API key'
-            '  <input type="password" name="anthropic_api_key" '
-            '    placeholder="sk-ant-... (leave blank to keep current)" '
-            '    autocomplete="off">'
-            '  <span class="suffix" style="display:block;">'
-            f'    Current: {cur_state}. '
-            f'    {API_KEY_COST_NOTE} '
-            '    Get a key at '
-            '    <a href="https://console.anthropic.com/settings/keys" target="_blank" '
-            '       rel="noopener">console.anthropic.com/settings/keys</a>. '
-            '    The key is validated on save with a 1-token test call.'
-            '  </span>'
-            '</label>'
-        )
-
-        body += (
-            '<label>Digest model'
-            f'  <input type="text" name="digest_model" value="{h(s["digest_model"])}" required>'
-            '  <span class="suffix" style="display:block;">'
-            'Anthropic model ID for the per-video digest. e.g. <code>claude-sonnet-4-6</code>, '
-            '<code>claude-opus-4-7</code>, <code>claude-haiku-4-5-20251001</code>.'
-            '</span>'
-            '</label>'
-        )
-
-        body += (
-            '<label>Panel-discussion model'
-            f'  <input type="text" name="panel_model" value="{h(s["panel_model"])}" required>'
-            '  <span class="suffix" style="display:block;">'
-            'Used when you click "Discuss with experts" on a digest. Multi-perspective '
-            'synthesis benefits from a stronger reasoning model — Opus is the default.'
-            '</span>'
-            '</label>'
-        )
-
-        body += '<label>Whisper model'
-        body += '  <select name="whisper_model">'
-        for w in whisper_choices:
-            sel = ' selected' if s["whisper_model"] == w else ''
-            body += f'    <option value="{w}"{sel}>{w}</option>'
-        body += '  </select>'
-        body += (
-            '  <span class="suffix" style="display:block;">'
-            'Local STT fallback when YouTube has no captions. Larger = better quality, '
-            'slower, bigger first-run download. <code>medium</code> is a good default.'
-            '</span>'
-            '</label>'
-        )
-
-        body += '<label>Digest language'
-        body += '  <select name="digest_language">'
-        for code, label in (
-            ("auto", "auto — match the transcript's language"),
-            ("en", "en — always English"),
-        ):
-            sel = ' selected' if s.get("digest_language", "auto") == code else ''
-            body += f'    <option value="{code}"{sel}>{label}</option>'
-        body += '  </select>'
-        body += (
-            '  <span class="suffix" style="display:block;">'
-            'Applies to both the per-video digest and the panel discussion. '
-            '<code>auto</code> writes in the source language (e.g. Chinese for a Chinese-language video). '
-            '<code>en</code> forces English regardless.'
-            '</span>'
-            '</label>'
-        )
-
-        body += '<label>Cookies from browser'
-        body += '  <select name="cookies_from_browser">'
-        for c in cookie_choices:
-            sel = ' selected' if s.get("cookies_from_browser", "") == c else ''
-            label = "(none)" if c == "" else c
-            body += f'    <option value="{c}"{sel}>{label}</option>'
-        body += '  </select>'
-        body += (
-            '  <span class="suffix" style="display:block;">'
-            'YouTube increasingly requires logged-in cookies. Pick the browser you\'re '
-            'signed into YouTube on; yt-dlp extracts cookies on each run. Leave as '
-            '"(none)" if you only digest publicly-accessible videos.'
-            '</span>'
-            '</label>'
-        )
-
-        # LLM backend selector
-        backend_choices = (
-            ("auto", "auto — pick API when ANTHROPIC_API_KEY is set, else Claude Code"),
-            ("api", "api — direct Anthropic API (requires ANTHROPIC_API_KEY)"),
-            ("claude-code", "claude-code — bundled Claude Code via `claude -p` (will bill against the Agent SDK credit pool after Jun 15 2026)"),
-            ("claude-code-pty", "claude-code-pty — primary local `claude` driven as interactive REPL (stays on Pro/Max plan; if ANTHROPIC_API_KEY is also set, vision calls auto-route to API so frame quality is preserved)"),
-        )
-        body += '<label>LLM backend'
-        body += '  <select name="llm_backend">'
-        for code, label in backend_choices:
-            sel = ' selected' if s.get("llm_backend", "auto") == code else ''
-            body += f'    <option value="{code}"{sel}>{h(label)}</option>'
-        body += '  </select>'
-        body += (
-            '  <span class="suffix" style="display:block;">'
-            'Which auth path to use for digest / panel calls. The "auto" mode '
-            'picks the cheapest available path. Switch from <a href="/setup">/setup</a>. '
-            '<strong>claude-code-pty</strong> uses your machine\'s primary '
-            '<code>claude</code> install (must be signed in to Pro/Max) and drives '
-            'it as an interactive REPL — this is the only path that stays on '
-            'subscription billing after Jun 15 2026, when Anthropic moves '
-            '<code>claude -p</code> to a separate metered Agent SDK credit pool. '
-            'When PTY is selected and an <code>ANTHROPIC_API_KEY</code> is also '
-            'present, image-based calls (slide classifier and per-topic '
-            'frame-picking) auto-route through the API so frame quality is '
-            'preserved — the text-heavy 80% of the bill still goes to your plan.'
-            '</span>'
-            '</label>'
-        )
-
-        # Claude Code vision toggle
-        cc_vision_checked = ' checked' if s.get("claude_code_vision") else ''
-        body += (
-            '<label>'
-            f'  <input type="checkbox" name="claude_code_vision" value="1"{cc_vision_checked}> '
-            'Enable vision frame-picking under Claude Code backend'
-            '  <span class="suffix" style="display:block;">'
-            'Off by default. The Claude Code CLI has no native image flag, so '
-            'enabling this base64-embeds frames into prompts (token-heavy). '
-            'Has no effect when the API backend is in use (which always uses '
-            'native vision).'
-            '  </span>'
-            '</label>'
-        )
-
-        # TTS provider + per-provider settings for the 🎧 Listen feature
-        # on viewer pages. macOS `say` is free + offline + lower quality;
-        # ElevenLabs is paid + cloud + much higher quality.
-        tts_provider_choices = (
-            ("macos", "macOS `say` — free, offline, lower quality"),
-            ("elevenlabs", "ElevenLabs — paid, cloud, much higher quality"),
-        )
-        body += '<label>TTS provider'
-        body += '  <select name="tts_provider">'
-        for code, label in tts_provider_choices:
-            sel = ' selected' if s.get("tts_provider", "macos") == code else ''
-            body += f'    <option value="{code}"{sel}>{h(label)}</option>'
-        body += '  </select>'
-        body += (
-            '  <span class="suffix" style="display:block;">'
-            'Which backend renders the MP3 when you click 🎧 Listen on a '
-            'digest / panel / takeaway. ElevenLabs sounds dramatically '
-            'better but costs against your plan credits — set '
-            '<code>ELEVENLABS_API_KEY</code> in <code>~/yt2md/.env</code> '
-            '(get one at <a href="https://elevenlabs.io/app/settings/api-keys" '
-            'target="_blank" rel="noopener">elevenlabs.io</a>).'
-            '  </span>'
-            '</label>'
-        )
-
-        # macOS-only fields.
-        body += (
-            '<label>macOS TTS voice'
-            f'  <input type="text" name="tts_voice" '
-            f'    value="{h(s.get("tts_voice") or "")}" '
-            '    placeholder="(leave blank to use the system default voice)" '
-            '    autocomplete="off">'
-            '  <span class="suffix" style="display:block;">'
-            'Only used when provider = macOS. For the best quality, leave '
-            'this blank AND set a Siri voice as your system default in '
-            '<strong>System Settings → Accessibility → Spoken Content → '
-            'System Voice</strong> (download "Siri Voice 1"). For non-Siri '
-            'options try <code>Fiona</code>, <code>Samantha (Enhanced)</code>, '
-            'or run <code>say -v ?</code> in Terminal to see every voice '
-            'installed on your machine.'
-            '  </span>'
-            '</label>'
-        )
-        body += (
-            '<label>macOS TTS speaking rate'
-            f'  <input type="text" name="tts_rate" '
-            f'    value="{h(s.get("tts_rate") or "")}" '
-            '    placeholder="(blank = system default, ~175 wpm)" '
-            '    inputmode="numeric" autocomplete="off">'
-            '  <span class="suffix" style="display:block;">'
-            'Only used when provider = macOS. Words per minute — 150 reads '
-            'slowly + relaxed, 200+ skims faster. Blank uses the system '
-            'default (~175).'
-            '  </span>'
-            '</label>'
-        )
-
-        # ElevenLabs-only fields. Curated list = the "Default voices" set
-        # ElevenLabs ships to every account (free tier included). Library
-        # voices like the old "Rachel" require a paid plan via API, so
-        # they're deliberately not in the dropdown — users on a paid plan
-        # who want a library voice can fall back to the "Custom voice ID"
-        # text field below.
-        elevenlabs_voice_choices = (
-            ("nPczCjzI2devNBz1zQrb", "Brian — US male, deep + calm (default)"),
-            ("EXAVITQu4vr4xnSDxMaL", "Sarah — US female, soft"),
-            ("9BWtsMINqrJLrRacOk9x", "Aria — US female, conversational"),
-            ("cgSgspJ2msm6clMCkdW9", "Jessica — US female, expressive"),
-            ("XrExE9yKIg1WjnnlVkGX", "Matilda — US female, friendly"),
-            ("bIHbv24MWmeRgasZH58o", "Will — US male, friendly"),
-            ("cjVigY5qzO86Huf0OWal", "Eric — US male, friendly"),
-            ("iP95p4xoKVk53GoZ742B", "Chris — US male, casual"),
-            ("pqHfZKP75CvOlQylNhV4", "Bill — US male, gruff/trustworthy"),
-            ("TX3LPaxmHKxFdv7VOQHJ", "Liam — US male, articulate"),
-            ("JBFqnCBsd6RMkjVDRZzb", "George — UK male, warm"),
-            ("onwK4e9ZLuTAKqWW03F9", "Daniel — UK male, news-anchor"),
-            ("Xb7hH8MSUJpSbSDYk0k2", "Alice — UK female, confident"),
-            ("pFZP5JQG7iQjIQuC4Bku", "Lily — UK female, warm"),
-        )
-        current_voice = s.get("elevenlabs_voice_id") or "nPczCjzI2devNBz1zQrb"
-        known_ids = {code for code, _ in elevenlabs_voice_choices}
-        # If the saved voice ID isn't in the curated list (e.g. a custom
-        # library voice on a paid plan), preserve it as "__custom__" so
-        # the selector still reflects the user's actual configuration.
-        is_custom = current_voice not in known_ids and current_voice != ""
-        body += '<label>ElevenLabs voice'
-        body += '  <select name="elevenlabs_voice_id">'
-        for code, label in elevenlabs_voice_choices:
-            sel = ' selected' if current_voice == code else ''
-            body += f'    <option value="{code}"{sel}>{h(label)}</option>'
-        custom_sel = ' selected' if is_custom else ''
-        body += (
-            f'    <option value="__custom__"{custom_sel}>'
-            'Custom voice ID (use field below)</option>'
-        )
-        body += '  </select>'
-        body += (
-            '  <span class="suffix" style="display:block;">'
-            'Only used when provider = ElevenLabs. These are the '
-            '"Default voices" included with every plan (free tier '
-            'included). Library voices from '
-            '<a href="https://elevenlabs.io/app/voice-library" target="_blank" '
-            'rel="noopener">elevenlabs.io/app/voice-library</a> require a '
-            'paid plan — to use one, pick <em>Custom voice ID</em> above '
-            'and paste the ID into the field below.'
-            '  </span>'
-            '</label>'
-        )
-        body += (
-            '<label>Custom voice ID (optional)'
-            f'  <input type="text" name="elevenlabs_voice_id_custom" '
-            f'    value="{h(current_voice) if is_custom else ""}" '
-            '    placeholder="paste a library voice ID here" '
-            '    autocomplete="off">'
-            '  <span class="suffix" style="display:block;">'
-            'Only takes effect when "Custom voice ID" is selected above. '
-            'Requires a paid ElevenLabs plan for library voices.'
-            '  </span>'
-            '</label>'
-        )
-        elevenlabs_model_choices = (
-            ("eleven_multilingual_v2", "eleven_multilingual_v2 — best quality"),
-            ("eleven_turbo_v2_5", "eleven_turbo_v2_5 — faster, slightly lower quality"),
-            ("eleven_flash_v2_5", "eleven_flash_v2_5 — fastest, cheapest"),
-        )
-        body += '<label>ElevenLabs model'
-        body += '  <select name="elevenlabs_model">'
-        for code, label in elevenlabs_model_choices:
-            cur = s.get("elevenlabs_model") or "eleven_multilingual_v2"
-            sel = ' selected' if cur == code else ''
-            body += f'    <option value="{code}"{sel}>{h(label)}</option>'
-        body += '  </select>'
-        body += (
-            '  <span class="suffix" style="display:block;">'
-            'Only used when provider = ElevenLabs. multilingual_v2 is the '
-            'high-quality default; the turbo/flash options trade quality '
-            'for speed + lower credit cost.'
-            '  </span>'
-            '</label>'
-        )
-
-        body += '</div>'  # schedule-fields
-        body += '<button type="submit" class="primary">Save</button>'
-        body += '</form>'
-        return page(body, title="Settings", current="settings")
-
-    @app.route("/settings/save", methods=["POST"])
-    def settings_save():
-        from flask import redirect, request
-        from urllib.parse import quote_plus
-        s = load_settings()
-        for key in USER_SETTING_KEYS:
-            v = request.form.get(key)
-            if v is not None:
-                s[key] = v.strip()
-        # The voice selector ships the sentinel "__custom__" when the
-        # user wants to paste a library voice ID. Swap in the custom
-        # field's value so downstream code (which only reads
-        # elevenlabs_voice_id) doesn't need to know about the sentinel.
-        if s.get("elevenlabs_voice_id") == "__custom__":
-            custom = (request.form.get("elevenlabs_voice_id_custom") or "").strip()
-            s["elevenlabs_voice_id"] = custom or "nPczCjzI2devNBz1zQrb"
-        # Checkboxes are absent from request.form when unchecked.
-        s["claude_code_vision"] = bool(request.form.get("claude_code_vision"))
-        save_settings(s)
-
-        # API key is stored separately (.env, not settings.json) so non-secret
-        # config can be checked into a shared settings file without leaking it.
-        new_key = (request.form.get("anthropic_api_key") or "").strip()
-        if new_key:
-            err = validate_api_key(new_key)
-            if err:
-                return redirect(
-                    f"/settings?msg=Settings+saved+but+API+key+rejected:+{quote_plus(err)}"
-                )
-            set_env_var("ANTHROPIC_API_KEY", new_key)
-            return redirect("/settings?msg=Saved+(API+key+validated).")
-        return redirect("/settings?msg=Saved.")
-
-    @app.route("/setup", methods=["GET"])
-    def setup_page():
-        from flask import request
-        from html import escape as h
-        flash = request.args.get("msg", "")
-
-        body = "<h1>Connect Claude</h1>"
-        if flash:
-            body += f'<div class="flash">{h(flash)}</div>'
-        body += (
-            '<p class="meta-info">Pick one of the two paths below. yt2md needs '
-            'access to a Claude model to generate digests and panel discussions; '
-            'either an Anthropic API key (per-call billing) or a Claude.ai '
-            'subscription via the bundled Claude Code (no extra billing).</p>'
-        )
-
-        # --- Side-by-side dual-auth grid ---
-        body += (
-            '<div class="auth-grid" style="display: grid; '
-            'grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); '
-            'gap: 20px; margin-top: 20px;">'
-        )
-
-        # API key panel
-        cur_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        api_already_set = bool(cur_key)
-        api_panel = '<div class="schedule-form">'
-        api_panel += '<h2 style="margin-top: 0;">Anthropic API key</h2>'
-        if api_already_set:
-            api_panel += (
-                '<div class="flash" style="border-left-color: var(--accent); '
-                'margin-top: 0;">'
-                f'<strong>Configured</strong> '
-                f'(<code>{h(cur_key[:7])}…{h(cur_key[-4:])}</code>). '
-                '<a href="/">Go to library →</a>'
-                '</div>'
-            )
-        api_panel += (
-            '<p class="meta-info" style="margin-top: 0;">'
-            'For developers / users who already have an Anthropic API account. '
-            'Pay-per-call. Native vision support, prompt caching.'
-            '</p>'
-            '<ol style="margin: 8px 0 16px 20px; padding: 0; font-size: 14px;">'
-            '<li>Get a key at <a href="https://console.anthropic.com/settings/keys" '
-            'target="_blank" rel="noopener">console.anthropic.com</a>.</li>'
-            '<li>Add a payment method (subscription does NOT cover API usage).</li>'
-            '<li>Paste below.</li>'
-            '</ol>'
-            f'<p class="meta-info" style="font-size: 13px;">{API_KEY_COST_NOTE}</p>'
-            '<form method="post" action="/setup/save-api-key">'
-            '<label>API key'
-            '  <input type="password" name="anthropic_api_key" '
-            '    placeholder="sk-ant-..." autocomplete="off" '
-            'style="width: 100%; box-sizing: border-box;">'
-            '</label>'
-            '<button type="submit" class="primary" style="margin-top: 12px;">'
-            'Save and validate</button>'
-            '</form>'
-            '</div>'
-        )
-
-        # Claude Code panel — installation + login flow
-        snap = claude_setup_snapshot()
-        cc_panel = '<div class="schedule-form">'
-        cc_panel += '<h2 style="margin-top: 0;">Claude.ai subscription</h2>'
-        cc_panel += (
-            '<p class="meta-info" style="margin-top: 0;">'
-            'Uses your Pro/Max plan via a bundled, sandboxed copy of Claude Code. '
-            'No extra billing. Vision off by default (toggle in Settings). '
-            'Prompt caching disappears, so very long videos may use more tokens.'
-            '</p>'
-        )
-
-        # Status & action area, populated by JS poll, with a server-rendered
-        # initial state for users who hit the page without JS.
-        cc_panel += '<div id="cc-status" style="margin-bottom: 12px;">'
-        if snap["logged_in"]:
-            cc_panel += (
-                '<div class="flash" style="border-left-color: var(--accent); margin: 0;">'
-                '<strong>Signed in.</strong> '
-                '<a href="/">Go to library →</a>'
-                '</div>'
-            )
-        elif not snap["node_ok"]:
-            cc_panel += (
-                '<div class="flash" style="border-left-color: #c00; margin: 0;">'
-                f'<strong>Node.js {MIN_NODE_MAJOR}+ required.</strong> '
-                'Install with <code>brew install node</code> (macOS) / '
-                f'<code>winget install OpenJS.NodeJS</code> (Windows) or your '
-                'package manager, then refresh this page.'
-                '</div>'
-            )
-        elif not snap["installed"]:
-            cc_panel += (
-                '<p class="meta-info" style="margin: 0;">'
-                f'Step 1: install Claude Code into <code>~/yt2md/claude-code/</code> '
-                f'(~200&nbsp;MB; isolated from any system install).'
-                '</p>'
-            )
-        else:
-            cc_panel += (
-                '<p class="meta-info" style="margin: 0;">'
-                'Step 2: sign in. A new browser tab will open for Claude.ai OAuth. '
-                'Complete sign-in there; this page will update automatically.'
-                '</p>'
-            )
-        cc_panel += '</div>'
-
-        # Action buttons (the JS toggles these based on status).
-        install_disabled = (
-            ' disabled' if not snap["node_ok"] or snap["install_running"]
-            or snap["installed"] else ''
-        )
-        login_visible = snap["installed"] and not snap["logged_in"]
-        cc_panel += '<div id="cc-actions" style="display: flex; gap: 8px; flex-wrap: wrap;">'
-        cc_panel += (
-            f'<form method="post" action="/setup/install-claude" style="display:inline;">'
-            f'<button type="submit" class="primary"{install_disabled} '
-            'id="cc-install-btn">Install Claude Code</button>'
-            '</form>'
-        )
-        if login_visible:
-            cc_panel += (
-                '<form method="post" action="/setup/login-claude" style="display:inline;">'
-                '<button type="submit" class="primary" id="cc-login-btn">'
-                'Sign in with Claude.ai</button>'
-                '</form>'
-            )
-        if snap["logged_in"]:
-            cc_panel += (
-                '<form method="post" action="/setup/logout-claude" style="display:inline;" '
-                'onsubmit="return confirm(\'Sign out of Claude Code?\');">'
-                '<button type="submit">Sign out</button>'
-                '</form>'
-            )
-        cc_panel += '</div>'
-
-        # Live log tail (hidden when both logs are empty).
-        cc_panel += (
-            '<details id="cc-log-details" style="margin-top: 12px;'
-            + ('' if (snap["install_log_tail"] or snap["login_log_tail"]) else ' display: none;')
-            + '">'
-            '<summary>Recent log</summary>'
-            '<pre id="cc-log-tail" class="log-block" style="max-height: 200px; '
-            'overflow: auto; font-size: 11px;">'
-            + h((snap["login_log_tail"] or snap["install_log_tail"] or "").strip())
-            + '</pre>'
-            '</details>'
-        )
-        cc_panel += '</div>'
-
-        body += api_panel + cc_panel + "</div>"  # close auth-grid
-
-        # Polling JS: refreshes the Claude Code panel every 2s while a job is
-        # running, so the user sees install / login progress without refreshing.
-        body += """
-<script>
-(function () {
-  const statusEl = document.getElementById('cc-status');
-  const actionsEl = document.getElementById('cc-actions');
-  const logDetailsEl = document.getElementById('cc-log-details');
-  const logTailEl = document.getElementById('cc-log-tail');
-  if (!statusEl) return;
-  let pollTimer = null;
-
-  function escapeHtml(s) {
-    const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML;
-  }
-
-  function renderStatus(s) {
-    if (s.logged_in) {
-      statusEl.innerHTML =
-        '<div class="flash" style="border-left-color: var(--accent); margin: 0;">' +
-        '<strong>Signed in.</strong> <a href="/">Go to library →</a></div>';
-    } else if (!s.node_ok) {
-      statusEl.innerHTML =
-        '<div class="flash" style="border-left-color: #c00; margin: 0;">' +
-        '<strong>Node.js ' + 18 + '+ required.</strong> ' +
-        'Install with <code>brew install node</code> (macOS) / <code>winget install OpenJS.NodeJS</code> (Windows), then refresh this page.' +
-        '</div>';
-    } else if (s.install_running) {
-      statusEl.innerHTML =
-        '<p class="meta-info" style="margin: 0;">Installing Claude Code… this takes ~30s.</p>';
-    } else if (s.login_running) {
-      statusEl.innerHTML =
-        '<p class="meta-info" style="margin: 0;">Waiting for Claude.ai OAuth to complete in the browser tab that just opened…</p>';
-    } else if (s.install_error) {
-      statusEl.innerHTML =
-        '<div class="flash" style="border-left-color: #c00; margin: 0;"><strong>Install failed.</strong> ' +
-        escapeHtml(s.install_error) + '</div>';
-    } else if (s.login_error) {
-      statusEl.innerHTML =
-        '<div class="flash" style="border-left-color: #c00; margin: 0;"><strong>Login failed.</strong> ' +
-        escapeHtml(s.login_error) + '</div>';
-    } else if (!s.installed) {
-      statusEl.innerHTML = '<p class="meta-info" style="margin: 0;">Step 1: install Claude Code into <code>~/yt2md/claude-code/</code>.</p>';
-    } else {
-      statusEl.innerHTML = '<p class="meta-info" style="margin: 0;">Step 2: sign in. A new browser tab will open for Claude.ai OAuth.</p>';
-    }
-  }
-
-  function renderActions(s) {
-    let html = '';
-    const installDisabled = (!s.node_ok || s.install_running || s.installed) ? ' disabled' : '';
-    html += '<form method="post" action="/setup/install-claude" style="display:inline;">' +
-            '<button type="submit" class="primary"' + installDisabled + ' id="cc-install-btn">' +
-            (s.install_running ? 'Installing…' : 'Install Claude Code') + '</button></form>';
-    if (s.installed && !s.logged_in) {
-      html += '<form method="post" action="/setup/login-claude" style="display:inline;">' +
-              '<button type="submit" class="primary"' + (s.login_running ? ' disabled' : '') + ' id="cc-login-btn">' +
-              (s.login_running ? 'Waiting for OAuth…' : 'Sign in with Claude.ai') + '</button></form>';
-    }
-    if (s.logged_in) {
-      html += '<form method="post" action="/setup/logout-claude" style="display:inline;" ' +
-              'onsubmit="return confirm(\\'Sign out of Claude Code?\\');">' +
-              '<button type="submit">Sign out</button></form>';
-    }
-    actionsEl.innerHTML = html;
-  }
-
-  function renderLog(s) {
-    const tail = (s.login_log_tail || s.install_log_tail || '').trim();
-    if (!tail) {
-      logDetailsEl.style.display = 'none';
-      return;
-    }
-    logDetailsEl.style.display = '';
-    logTailEl.textContent = tail;
-  }
-
-  async function poll() {
-    try {
-      const res = await fetch('/setup/claude-status');
-      if (!res.ok) return;
-      const s = await res.json();
-      renderStatus(s);
-      renderActions(s);
-      renderLog(s);
-      // Auto-redirect home once login lands.
-      if (s.logged_in) {
-        clearInterval(pollTimer);
-        setTimeout(() => { window.location.href = '/?msg=Signed+in+via+Claude.ai+subscription.'; }, 1500);
-        return;
-      }
-      // Stop polling if nothing is in flight (saves cycles).
-      if (!s.install_running && !s.login_running) {
-        clearInterval(pollTimer);
-        pollTimer = null;
-      }
-    } catch (e) { /* network blip — try again next tick */ }
-  }
-
-  // Always do an immediate poll so transient state from a just-submitted
-  // form is reflected without the 2s delay.
-  poll();
-  pollTimer = setInterval(poll, 2000);
-})();
-</script>
-"""
-
-        return page(body, title="Set up", current="setup")
-
-    @app.route("/setup/save-api-key", methods=["POST"])
-    def setup_save_api_key():
-        from flask import redirect, request
-        from urllib.parse import quote_plus
-        err = save_api_key(request.form.get("anthropic_api_key") or "")
-        if err:
-            return redirect(f"/setup?msg=Key+rejected:+{quote_plus(err)}")
-        return redirect("/?msg=API+key+saved.+You+can+now+generate+digests.")
-
-    # Legacy route name retained for back-compat with bookmarks/redirects.
-    @app.route("/setup/save", methods=["POST"])
-    def setup_save_legacy():
-        return setup_save_api_key()
-
-    @app.route("/setup/install-claude", methods=["POST"])
-    def setup_install_claude():
-        from flask import redirect
-        err = start_install_job()
-        if err:
-            from urllib.parse import quote_plus
-            return redirect(f"/setup?msg={quote_plus(err)}")
-        return redirect("/setup")
-
-    @app.route("/setup/login-claude", methods=["POST"])
-    def setup_login_claude():
-        from flask import redirect
-        err = start_login_job()
-        if err:
-            from urllib.parse import quote_plus
-            return redirect(f"/setup?msg={quote_plus(err)}")
-        return redirect("/setup")
-
-    @app.route("/setup/logout-claude", methods=["POST"])
-    def setup_logout_claude():
-        from flask import redirect
-        rc, out = claude_logout()
-        if rc != 0:
-            from urllib.parse import quote_plus
-            return redirect(f"/setup?msg=Logout+failed:+{quote_plus(out[:200])}")
-        return redirect("/setup?msg=Signed+out+of+Claude+Code.")
-
-    @app.route("/setup/claude-status")
-    def setup_claude_status():
-        from flask import jsonify
-        return jsonify(claude_setup_snapshot())
-
-    @app.route("/one-off", methods=["GET"])
-    def one_off_page():
-        from flask import request
-        from html import escape as h
-        flash = request.args.get("msg", "")
-        active = _list_active_oneoff_jobs()  # also reaps exited subprocesses
-        failures = _list_recent_oneoff_failures()
-
-        body = "<h1>One-off digest</h1>"
-        if flash:
-            body += f'<div class="flash">{h(flash)}</div>'
-        body += (
-            '<p class="meta-info">Paste a YouTube video URL. The digest runs in the '
-            'background and lands in your library when complete (1–25 min depending on '
-            'video length and the vision pass). You can close this tab — it keeps running.</p>'
-        )
-        body += (
-            '<form method="post" action="/one-off" class="add-form">'
-            '<label for="video-url" class="sr-only">YouTube video URL</label>'
-            '<input id="video-url" type="text" name="url" '
-            'placeholder="https://youtu.be/... (or full watch URL)" '
-            'autofocus required>'
-            '<button type="submit">Digest</button>'
-            '</form>'
-        )
-
-        import time as _t
-
-        # Always render the section containers so the polling JS can target them
-        # (display:none hides them when empty).
-        active_hidden = "" if active else " style='display:none'"
-        body += f"<section id='oneoff-active-section'{active_hidden}>"
-        body += "<h2>In progress</h2>"
-        body += "<ul id='oneoff-active-list' class='channel-list'>"
-        for j in active:
-            elapsed = int(_t.time() - j["started"])
-            stage = j["stage"]
-            body += (
-                '<li>'
-                f'<span class="url"><strong>{h(j["video_id"])}</strong> · '
-                f'{h(j["url"])}</span>'
-                f'<span style="color: var(--muted); font-size: 12px;">'
-                f'{elapsed//60}m {elapsed%60}s · {h(stage)}</span>'
-                '</li>'
-            )
-        body += "</ul></section>"
-
-        failures_hidden = "" if failures else " style='display:none'"
-        body += f"<section id='oneoff-failures-section'{failures_hidden}>"
-        body += "<h2>Recent failures</h2>"
-        body += "<ul id='oneoff-failures-list' class='channel-list'>"
-        for f in failures:
-            ago = int(_t.time() - f["ended"])
-            if ago < 60:
-                when = f"{ago}s ago"
-            elif ago < 3600:
-                when = f"{ago // 60}m ago"
-            else:
-                when = f"{ago // 3600}h ago"
-            err = f["error"] or f"exit code {f['exit_code']}"
-            body += (
-                '<li>'
-                f'<span class="url"><strong>{h(f["video_id"])}</strong> · '
-                f'{h(f["url"])}</span>'
-                f'<span style="color: var(--muted); font-size: 12px;">{when}</span>'
-                f'<div style="color: var(--muted); font-size: 13px; margin-top: 4px;">{h(err)}</div>'
-                '</li>'
-            )
-        body += "</ul>"
-        body += (
-            "<p class='meta-info'>"
-            f"Full output: <code>{h(str(get_data_dir() / 'logs' / 'jobs'))}</code>"
-            "</p>"
-        )
-        body += "</section>"
-
-        body += (
-            "<p class='meta-info' style='margin-top: 32px;'>"
-            "One-off digests share the same library as subscription mode. "
-            "They appear in the sidebar's <strong>Digests</strong> section once ready."
-            "</p>"
-        )
-
-        # Polling: refresh in-progress + failures every 2s without reloading the page.
-        body += """
-<script>
-(function () {
-  const activeSection  = document.getElementById('oneoff-active-section');
-  const activeList     = document.getElementById('oneoff-active-list');
-  const failSection    = document.getElementById('oneoff-failures-section');
-  const failList       = document.getElementById('oneoff-failures-list');
-  if (!activeSection || !failSection) return;
-
-  const fmtElapsed = s => `${Math.floor(s/60)}m ${s%60}s`;
-  const fmtAgo = s => s < 60 ? `${s}s ago` : (s < 3600 ? `${Math.floor(s/60)}m ago` : `${Math.floor(s/3600)}h ago`);
-  const esc = s => { const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML; };
-
-  function render(data) {
-    const active = data.active || [];
-    activeSection.style.display = active.length ? '' : 'none';
-    activeList.innerHTML = active.map(j => `
-      <li>
-        <span class="url"><strong>${esc(j.video_id)}</strong> &middot; ${esc(j.url)}</span>
-        <span style="color: var(--muted); font-size: 12px;">${esc(fmtElapsed(j.elapsed_secs))} &middot; ${esc(j.stage)}</span>
-      </li>
-    `).join('');
-
-    const failures = data.failures || [];
-    failSection.style.display = failures.length ? '' : 'none';
-    failList.innerHTML = failures.map(f => `
-      <li>
-        <span class="url"><strong>${esc(f.video_id)}</strong> &middot; ${esc(f.url)}</span>
-        <span style="color: var(--muted); font-size: 12px;">${esc(fmtAgo(f.ago_secs))}</span>
-        <div style="color: var(--muted); font-size: 13px; margin-top: 4px;">${esc(f.error || ('exit code ' + f.exit_code))}</div>
-      </li>
-    `).join('');
-  }
-
-  async function poll() {
-    try {
-      const res = await fetch('/one-off/status', { cache: 'no-store' });
-      if (res.ok) render(await res.json());
-    } catch (_) { /* transient — try again next tick */ }
-  }
-
-  poll();
-  setInterval(poll, 2000);
-})();
-</script>
-"""
-        return page(body, title="One-off digest", current="one-off")
-
-    @app.route("/sidebar-status")
-    def sidebar_status():
-        """Lightweight poll target so the sidebar can detect when new digests
-        land — auto-pipeline finish, scheduled poll producing a new digest,
-        manual deletion, etc. Returns just count + max mtime; the page's JS
-        compares to the values it was rendered with and shows a refresh
-        banner if either has drifted.
-        """
-        from flask import jsonify
-        digests = _list_digests(digests_dir)
-        return jsonify({
-            "digests_count": len(digests),
-            "max_mtime": max((d["mtime"] for d in digests), default=0.0),
-        })
-
-    @app.route("/one-off/status")
-    def one_off_status():
-        from flask import jsonify
-        import time as _t
-        active = _list_active_oneoff_jobs()  # also reaps any just-exited subprocesses
-        failures = _list_recent_oneoff_failures()
-        now = _t.time()
-        return jsonify({
-            "active": [
-                {
-                    "video_id": j["video_id"],
-                    "url": j["url"],
-                    "started": j["started"],
-                    "elapsed_secs": int(now - j["started"]),
-                    "stage": j["stage"],
-                }
-                for j in active
-            ],
-            "failures": [
-                {
-                    "video_id": f["video_id"],
-                    "url": f["url"],
-                    "started": f["started"],
-                    "ended": f["ended"],
-                    "ago_secs": int(now - f["ended"]),
-                    "exit_code": f["exit_code"],
-                    "error": f["error"],
-                }
-                for f in failures
-            ],
-        })
-
-    @app.route("/one-off", methods=["POST"])
-    def one_off_submit():
-        from flask import redirect, request
-        gate = _require_llm_or_redirect()
-        if gate is not None:
-            return gate
-        url = request.form.get("url", "").strip()
-        if not url:
-            return redirect("/one-off?msg=URL+is+required")
-
-        video_id = extract_video_id(url)
-        if not video_id:
-            return redirect(
-                f"/one-off?msg=Couldn%27t+extract+a+YouTube+video+ID+from:+{url}"
-            )
-
-        # Already in library? Send them straight to the existing digest.
-        existing = digests_dir / video_id / "digest.md"
-        if existing.exists():
-            return redirect(f"/digests/{video_id}/")
-
-        result = digest_video(url, digests_dir=digests_dir)
-        if result["status"] == "blocked":
-            from urllib.parse import quote_plus
-            return redirect(f"/one-off?msg={quote_plus(result['reason'])}")
-        if result["status"] == "already_running":
-            return redirect(f"/one-off?msg=Already+digesting+{video_id}")
-        return redirect(
-            f"/one-off?msg=Started+digesting+{video_id}+(check+sidebar+in+a+few+minutes)"
-        )
-
-    @app.route("/activity")
-    def activity_page():
-        from flask import request
-        from html import escape as h
-        import time as _t
-        flt = request.args.get("status", "all")  # all | success | failed
-        rows = _recent_runs(limit=200)
-        if flt == "success":
-            rows = [r for r in rows if r.get("success")]
-        elif flt == "failed":
-            rows = [r for r in rows if not r.get("success")]
-
-        body = "<h1>Activity</h1>"
-        body += '<p class="meta-info">Every completed digest, success or failure. Persists across server restarts.</p>'
-
-        # Budget gate status: this workspace's month-to-date spend vs the
-        # warn/block thresholds. Defensive — never break Activity if the Admin
-        # API is unreachable.
-        try:
-            _bs = budget_status()
-            _mtd = _bs.get("month_to_date_usd")
-            if _mtd is not None and (_bs.get("block_usd") or _bs.get("warn_usd")):
-                _warn, _block = _bs.get("warn_usd") or 0, _bs.get("block_usd") or 0
-                _color = "#c0392b" if (_block and _mtd >= _block) else (
-                    "#e67e22" if (_warn and _mtd >= _warn) else "#27ae60")
-                _src = "billing" if _bs.get("source") == "billing" else "local log (no admin key)"
-                body += (
-                    f'<p class="meta-info" style="border-left:3px solid {_color};'
-                    f'padding-left:8px">Budget (this workspace, month-to-date): '
-                    f'<strong style="color:{_color}">${_mtd:.2f}</strong> '
-                    f'&middot; warn ${_warn:.0f} &middot; block ${_block:.0f} '
-                    f'&middot; <span style="opacity:.7">source: {h(_src)}</span></p>')
-        except Exception:
-            pass
-
-        # Cost summary across windows. Reads the central LLM usage log once
-        # and bucket-totals — cheap, runs in a few ms even with thousands
-        # of entries.
-        usage_entries = read_llm_usage_log()
-        windows, backend_counts = usage_totals(usage_entries)
-        backend_summary = ", ".join(
-            f"{n} {b}" for b, n in sorted(backend_counts.items(), key=lambda kv: -kv[1])
-        ) if backend_counts else ""
-        body += (
-            "<div class='schedule-form' style='display: grid; "
-            "grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); "
-            "gap: 12px 20px;'>"
-        )
-        for w in windows:
-            body += (
-                f"<div><div style='color: var(--muted); font-size: 12px;'>"
-                f"{h(w['label'])}</div>"
-                f"<div style='font-size: 22px; font-weight: 600;'>"
-                f"${w['usd']:.2f}</div>"
-                f"<div style='color: var(--muted); font-size: 11px;'>"
-                f"{w['calls']} call(s)</div></div>"
-            )
-        body += "</div>"
-        if backend_summary:
-            body += (
-                f"<p class='meta-info'>By backend: {h(backend_summary)}. "
-                "Subscription (Claude Code) calls report $0 — billed via the "
-                "user's plan. Pricing is estimated; treat as a guide.</p>"
-            )
-
-        # In-progress section — live one-off jobs the reaper hasn't logged yet.
-        # Hidden by default; populated by the polling JS at the bottom of the page.
-        active_now = _list_active_oneoff_jobs()
-        active_hidden = "" if active_now else " style='display:none'"
-        body += f"<section id='activity-active-section'{active_hidden}>"
-        body += "<h2>In progress</h2>"
-        body += "<ul id='activity-active-list' class='channel-list'>"
-        for j in active_now:
-            elapsed = int(_t.time() - j["started"])
-            stage = j["stage"]
-            body += (
-                '<li>'
-                f'<span class="url"><strong>{h(j["video_id"])}</strong> · '
-                f'{h(j["url"])}</span>'
-                f'<span style="color: var(--muted); font-size: 12px;">'
-                f'{elapsed//60}m {elapsed%60}s · {h(stage)}</span>'
-                '</li>'
-            )
-        body += "</ul></section>"
-
-        # Polling JS for the in-progress section — emitted here so both the
-        # "no runs yet" early return and the full table path include it.
-        active_poll_js = """
-<script>
-(function () {
-  const section = document.getElementById('activity-active-section');
-  const list = document.getElementById('activity-active-list');
-  if (!section || !list) return;
-  let prevCount = list.children.length;
-  const fmtElapsed = s => `${Math.floor(s/60)}m ${s%60}s`;
-  const esc = s => { const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML; };
-  async function poll() {
-    try {
-      const res = await fetch('/one-off/status', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = await res.json();
-      const active = data.active || [];
-      section.style.display = active.length ? '' : 'none';
-      list.innerHTML = active.map(j => `
-        <li>
-          <span class="url"><strong>${esc(j.video_id)}</strong> &middot; ${esc(j.url)}</span>
-          <span style="color: var(--muted); font-size: 12px;">${esc(fmtElapsed(j.elapsed_secs))} &middot; ${esc(j.stage)}</span>
-        </li>
-      `).join('');
-      if (active.length < prevCount) {
-        window.location.reload();
-        return;
-      }
-      prevCount = active.length;
-    } catch (_) { /* try again */ }
-  }
-  poll();
-  setInterval(poll, 2000);
-})();
-</script>
-"""
-
-        # Filter chips
-        chip = lambda v, label, count: (
-            f'<a href="/activity?status={v}" class="filter-chip'
-            + (' active' if flt == v else '')
-            + f'">{h(label)} <span class="filter-chip-count">({count})</span></a>'
-        )
-        all_runs = _recent_runs(limit=200)
-        n_all = len(all_runs)
-        n_ok = sum(1 for r in all_runs if r.get("success"))
-        n_fail = n_all - n_ok
-        body += "<div class='filter-row'>"
-        body += chip("all", "All", n_all)
-        body += chip("success", "Success", n_ok)
-        body += chip("failed", "Failed", n_fail)
-        body += "</div>"
-
-        if not rows:
-            body += "<p class='meta-info'>No runs recorded yet. Submit a one-off digest from the <a href='/one-off'>One-off digest</a> page.</p>"
-            body += active_poll_js
-            return page(body, title="Activity", current="activity")
-
-        def _fmt_ago(secs: float) -> str:
-            secs = int(secs)
-            if secs < 60: return f"{secs}s ago"
-            if secs < 3600: return f"{secs//60}m ago"
-            if secs < 86400: return f"{secs//3600}h ago"
-            return f"{secs//86400}d ago"
-
-        def _fmt_dur(secs) -> str:
-            if secs is None: return "—"
-            secs = float(secs)
-            if secs < 60: return f"{secs:.1f}s"
-            return f"{int(secs)//60}m {int(secs)%60}s"
-
-        def _fmt_int(n) -> str:
-            if n is None: return "—"
-            n = int(n)
-            return f"{n:,}"
-
-        now = _t.time()
-        # Index usage by video_id for O(1) per-row cost lookup. Each row's
-        # cost = sum of entries whose ts is within the row's [started_at,
-        # ended_at] window AND video_id matches.
-        usage_by_vid: dict = {}
-        for e in usage_entries:
-            usage_by_vid.setdefault(e.get("video_id", ""), []).append(e)
-
-        body += "<table class='activity-table'>"
-        body += (
-            "<thead><tr>"
-            "<th>When</th><th>Video</th><th>Outcome</th>"
-            "<th>Duration</th><th>Stages</th><th>Tokens</th><th>Cost</th>"
-            "</tr></thead><tbody>"
-        )
-        for r in rows:
-            video_id = r.get("video_id") or ""
-            url = r.get("url") or ""
-            ago = _fmt_ago(now - (r.get("started_at") or now))
-            dur = _fmt_dur(r.get("duration_secs"))
-            success = r.get("success")
-            if success:
-                outcome = "<span class='ok'>✓ done</span>"
-                if r.get("digest_path"):
-                    title = f'<a href="/digests/{h(video_id)}/">{h(video_id)}</a>'
-                else:
-                    title = h(video_id)
-            else:
-                stage = r.get("stage_reached") or "?"
-                outcome = f"<span class='fail'>✗ failed at {h(stage)}</span>"
-                title = h(video_id)
-            # Stage breakdown
-            parts = []
-            for label, key in [
-                ("dl", "download_secs"),
-                ("whisper", "whisper_secs"),
-                ("frames", "frames_secs"),
-                ("digest", "digest_secs"),
-                ("vision", "vision_secs"),
-            ]:
-                v = r.get(key)
-                if v is not None and v > 0.05:
-                    parts.append(f"{label} {v:.1f}s")
-            stages_cell = h(", ".join(parts)) if parts else "—"
-            # Tokens (digest only)
-            tin = r.get("digest_input_tokens")
-            tout = r.get("digest_output_tokens")
-            cache = r.get("digest_cache_read_tokens") or 0
-            if tin or tout:
-                tokens_cell = f"in {_fmt_int(tin)} · out {_fmt_int(tout)}"
-                if cache:
-                    tokens_cell += f" · cache {_fmt_int(cache)}"
-                tokens_cell = h(tokens_cell)
-            else:
-                tokens_cell = "—"
-
-            # Per-row cost: every LLM call recorded for this video_id whose
-            # ts falls in the run's [started_at, ended_at] window.
-            row_cost = 0.0
-            row_backend = None
-            started_at = r.get("started_at") or 0
-            ended_at = r.get("ended_at") or now
-            for e in usage_by_vid.get(video_id, []):
-                ets = float(e.get("ts", 0) or 0)
-                if started_at <= ets <= ended_at:
-                    row_cost += float(e.get("cost_usd", 0.0) or 0.0)
-                    row_backend = e.get("backend") or row_backend
-            if row_cost > 0:
-                cost_cell = f"${row_cost:.4f}"
-            elif row_backend == "claude-code":
-                cost_cell = "<span style='color: var(--muted);'>subscription</span>"
-            else:
-                cost_cell = "—"
-
-            body += "<tr>"
-            body += f"<td title='{h(url)}'>{h(ago)}</td>"
-            body += f"<td>{title}"
-            extras = []
-            if r.get("source_lang"): extras.append(f"lang: {h(r['source_lang'])}")
-            if r.get("used_whisper"):
-                wm = r.get("whisper_model") or "?"
-                extras.append(f"whisper: {h(wm)}")
-            if extras:
-                body += f"<div class='activity-meta'>{' · '.join(extras)}</div>"
-            body += "</td>"
-            body += f"<td>{outcome}"
-            err = r.get("error")
-            if err and not success:
-                body += f"<div class='activity-meta activity-error'>{h(err)}</div>"
-            body += "</td>"
-            body += f"<td>{h(dur)}</td>"
-            body += f"<td class='activity-stages'>{stages_cell}</td>"
-            body += f"<td class='activity-tokens'>{tokens_cell}</td>"
-            body += f"<td class='activity-cost'>{cost_cell}</td>"
-            body += "</tr>"
-        body += "</tbody></table>"
-        body += (
-            "<p class='meta-info' style='margin-top: 24px;'>"
-            f"Raw logs: <code>{h(str(data_dir / 'logs' / 'jobs'))}</code><br>"
-            f"JSONL: <code>{h(str(_runs_jsonl_path()))}</code>"
-            "</p>"
-        )
-        body += active_poll_js
-        return page(body, title="Activity", current="activity")
-
-    @app.route("/digests/<video_id>/")
-    def view_digest(video_id):
-        from html import escape as h
-        digest_md = digests_dir / video_id / "digest.md"
-        if not digest_md.exists():
-            abort(404)
-        try:
-            _mark_digest_read(video_id)
-        except Exception:
-            pass  # never block reading on a DB error
-        md_source = digest_md.read_text()
-        rendered = _render_markdown(md_source)
-
-        nav = _viewer_nav(video_id, "digest", digests_dir)
-        any_running = _any_local_job_running(video_id)
-
-        # Bottom-of-page actions: Copy markdown is the canonical "take this
-        # elsewhere" affordance for any reader who scrolled to the end.
-        # Delete digest sits below it in a small "danger zone" — only on
-        # the digest viewer, not on takeaway/panel (must be on the main
-        # anchor page).
-        bottom_actions = (
-            "<hr style='margin: 32px 0 16px; border: none; "
-            "border-top: 1px solid var(--border);'>"
-            "<div class='digest-actions' style='margin-bottom: 16px;'>"
-            "<button type='button' class='discuss-btn-secondary' "
-            "data-copy-target='page-md-source' "
-            "title='Copy the markdown source — paste into your notes app, "
-            "email, or another LLM'>Copy markdown</button>"
-            # Refresh metadata: re-probe yt-dlp for the current title,
-            # thumbnail, channel info. Useful when a YouTube creator
-            # renames the video after upload (A/B testing titles is
-            # common for data-driven creators). There's nothing to
-            # re-probe for a local recording, so the button is dropped.
-            + ("" if is_local_video_id(video_id) else
-            f"<form method='post' action='/digests/{h(video_id)}/refresh-metadata' "
-            "style='display:inline;' "
-            "onsubmit=\"this.querySelector('button').disabled=true;"
-            "this.querySelector('button').textContent='Refreshing…';\">"
-            "<button type='submit' class='discuss-btn-secondary' "
-            "title='Re-probe YouTube and update title, thumbnail, channel "
-            "info. Useful when a creator renames their video after upload.'>"
-            "Refresh metadata</button></form>")
-            + "</div>"
-            f"<textarea id='page-md-source' hidden aria-hidden='true'>"
-            f"{h(md_source)}</textarea>"
-            "<hr style='margin: 24px 0 12px; border: none; "
-            "border-top: 1px solid var(--border);'>"
-            "<div style='display:flex; justify-content: flex-end;'>"
-            f"<form method='post' action='/digests/{h(video_id)}/delete' "
-            "style='display:inline;' "
-            "onsubmit=\"return confirm('Delete this digest? "
-            "The rendered output, frames, and cached video will be wiped.');\">"
-            "<button type='submit' class='delete-btn' "
-            "title='Wipes digest.md, panel.md, takeaway.md, slides.pptx, "
-            "frames, and the cached video. The video can be re-digested "
-            "via One-off later.'>Delete digest</button></form></div>"
-        )
-
-        audio = _audio_section(video_id, "digest", digests_dir)
-        poll_js = _JOB_POLL_JS if any_running else ""
-        body = (
-            nav
-            + _COPY_BUTTON_JS
-            + poll_js
-            + "<hr style='margin: 16px 0 32px; border: none; "
-            "border-top: 1px solid var(--border);'>"
-            + audio
-            + _local_player(video_id, digests_dir)
-            + rendered
-            + bottom_actions
-        )
-        return page(body, title=video_id, current=f"digest:{video_id}",
-                    base_href=f"/digests/{video_id}/")
-
-    @app.route("/digests/<video_id>/discuss", methods=["POST"])
-    def generate_panel_route(video_id):
-        from flask import redirect
-        gate = _require_llm_or_redirect()
-        if gate is not None:
-            return gate
-        if not (digests_dir / video_id / "digest.md").exists():
-            abort(404)
-        if (digests_dir / video_id / "panel.md").exists():
-            return redirect(f"/digests/{video_id}/?msg=Panel+already+exists.")
-        # Spawn in the background; the digest viewer's running-state
-        # placeholder polls /job-status?kind=panel and reloads when done.
-        generate_panel(video_id)
-        return redirect(f"/digests/{video_id}/")
-
-    @app.route("/digests/<video_id>/takeaway", methods=["POST"])
-    def generate_takeaway_route(video_id):
-        from flask import redirect
-        gate = _require_llm_or_redirect()
-        if gate is not None:
-            return gate
-        if not (digests_dir / video_id / "digest.md").exists():
-            abort(404)
-        if (digests_dir / video_id / "takeaway.md").exists():
-            return redirect(f"/digests/{video_id}/?msg=Takeaway+already+exists.")
-        generate_takeaway(video_id)
-        return redirect(f"/digests/{video_id}/")
-
-    @app.route("/digests/<video_id>/takeaway/")
-    def view_takeaway(video_id):
-        from html import escape as h
-        takeaway_md = digests_dir / video_id / "takeaway.md"
-        if not takeaway_md.exists():
-            abort(404)
-        md_source = takeaway_md.read_text()
-        rendered = _render_markdown(md_source)
-        # Pre-assemble the chat handoff prompt server-side so the button can
-        # just copy a hidden textarea (same pattern as Copy markdown). Loads
-        # whichever artifacts exist (digest + panel + takeaway).
-        nav = _viewer_nav(video_id, "takeaway", digests_dir)
-        any_running = _any_local_job_running(video_id)
-        # Bottom-of-page actions: Copy markdown for the takeaway itself,
-        # plus Continue in chat (only on takeaway — that's the natural
-        # "I want to ask a follow-up" endpoint after reading the synthesis).
-        # Continue-in-chat now navigates to /handoff so the user can see
-        # what's about to be sent, type their question, and pick the
-        # destination (claude.ai paste flow or Claude Desktop / MCP).
-        bottom_actions = (
-            "<hr style='margin: 32px 0 16px; border: none; "
-            "border-top: 1px solid var(--border);'>"
-            "<div class='digest-actions' style='margin-bottom: 16px;'>"
-            f"<a href='/digests/{h(video_id)}/handoff' "
-            "class='discuss-btn' style='text-decoration:none;' "
-            "title='Open the handoff page — review the bundle, type your "
-            "question, then copy + open Claude.'>Continue in chat ▸</a>"
-            "<button type='button' class='discuss-btn-secondary' "
-            "data-copy-target='page-md-source' "
-            "title='Copy the takeaway markdown'>Copy markdown</button>"
-            "</div>"
-            f"<textarea id='page-md-source' hidden aria-hidden='true'>"
-            f"{h(md_source)}</textarea>"
-        )
-        audio = _audio_section(video_id, "takeaway", digests_dir)
-        poll_js = _JOB_POLL_JS if any_running else ""
-        body = (
-            nav + _COPY_BUTTON_JS + poll_js
-            + "<hr style='margin: 16px 0 32px; border: none; "
-            "border-top: 1px solid var(--border);'>"
-            # The takeaway carries timestamp links too, so a local recording
-            # gets its player here as well — without it, clicking one
-            # navigates away from the prose to a bare video file.
-            + audio + _local_player(video_id, digests_dir)
-            + rendered + bottom_actions
-        )
-        return page(body, title=f"Takeaway · {video_id}",
-                    current=f"digest:{video_id}",
-                    base_href=f"/digests/{video_id}/takeaway/")
-
-    @app.route("/digests/<video_id>/handoff")
-    def handoff_page(video_id):
-        """Visible 'Continue in chat' flow. Replaces the silent
-        copy-then-open-tab dance with a page that shows what's about to
-        be sent, lets the user type their question, and only THEN copies
-        and opens claude.ai. Avoids the failure mode where the user
-        clicks the button, lands on an empty chat, and doesn't realize
-        the bundle is sitting in their clipboard waiting to be pasted.
-        """
-        from html import escape as h
-        digest_md = digests_dir / video_id / "digest.md"
-        if not digest_md.exists():
-            abort(404)
-
-        # Title for the page heading — prefer metadata.json's video
-        # title, fall back to the digest.md H1, then video_id.
-        title = video_id
-        meta_path = digests_dir / video_id / "metadata.json"
-        if meta_path.exists():
-            try:
-                meta = json.loads(meta_path.read_text())
-                if meta.get("title"):
-                    title = meta["title"]
-            except Exception:
-                pass
-        if title == video_id:
-            try:
-                for line in digest_md.read_text().splitlines():
-                    if line.startswith("# "):
-                        title = line[2:].strip()
-                        break
-            except Exception:
-                pass
-
-        # Bundle the artifacts. build_chat_handoff_prompt already ends
-        # with "My question: " — the user types into a separate textarea
-        # and the JS appends it to that trailer at copy time.
-        bundle = build_chat_handoff_prompt(video_id, digests_dir)
-        # Strip the trailing "My question: " so the JS can append
-        # exactly "My question: <typed>" without doubling the label.
-        bundle_no_q = bundle.rstrip()
-        if bundle_no_q.endswith("My question:"):
-            bundle_no_q = bundle_no_q[: -len("My question:")].rstrip()
-
-        artifact_counts = []
-        if (digests_dir / video_id / "digest.md").exists():
-            artifact_counts.append("digest")
-        if (digests_dir / video_id / "panel.md").exists():
-            artifact_counts.append("panel")
-        if (digests_dir / video_id / "takeaway.md").exists():
-            artifact_counts.append("takeaway")
-        artifact_str = " + ".join(artifact_counts) or "summary"
-
-        bundle_size_kb = len(bundle.encode("utf-8")) / 1024
-        nav = _viewer_nav(video_id, "takeaway", digests_dir)
-
-        body = (
-            nav
-            + "<hr style='margin: 16px 0 32px; border: none; "
-            "border-top: 1px solid var(--border);'>"
-            f"<h1 style='margin-top:0;'>Continue in chat</h1>"
-            f"<p class='meta-info' style='margin-bottom:24px;'>"
-            f"Send the {artifact_str} for "
-            f"<strong>{h(title)}</strong> "
-            f"({bundle_size_kb:.1f} KB) to Claude with a follow-up "
-            f"question. The bundle goes on your clipboard; Claude opens "
-            f"in a new tab; you paste with ⌘V.</p>"
-
-            "<label style='display:block; font-weight:600; "
-            "margin-bottom:6px;'>Your follow-up question</label>"
-            "<textarea id='user-question' rows='3' "
-            "placeholder='e.g. How does this compare to the "
-            "subscription-pricing model SAP just announced?' "
-            "style='width:100%; padding:12px 14px; border-radius:4px; "
-            "border:1px solid var(--border); font-family:inherit; "
-            "font-size:15px; line-height:1.5; "
-            "background:var(--bg);' autofocus></textarea>"
-
-            "<div style='margin-top:14px; display:flex; gap:10px; "
-            "flex-wrap:wrap; align-items:center;'>"
-            "<button id='handoff-go' type='button' class='discuss-btn' "
-            "title='Copy the bundle (with your question) to your "
-            "clipboard and open claude.ai in a new tab.'>"
-            "📋 Copy + open Claude</button>"
-            "<a href='https://claude.ai/new' target='_blank' "
-            "rel='noopener' class='discuss-btn-secondary' "
-            "style='text-decoration:none;'>Open Claude only</a>"
-            f"<a href='/digests/{h(video_id)}/takeaway/' "
-            "class='discuss-btn-secondary' "
-            "style='text-decoration:none;'>← Back</a>"
-            "<span id='handoff-status' style='margin-left:8px; "
-            "color:var(--muted); font-size:14px;'></span>"
-            "</div>"
-
-            # Hidden bundle — what gets concatenated with the user's
-            # question at copy time. Stored as a textarea so we don't
-            # have to worry about character escaping in attributes.
-            f"<textarea id='handoff-bundle' hidden aria-hidden='true'>"
-            f"{h(bundle_no_q)}</textarea>"
-
-            # ---- Path B: Claude Desktop + MCP server ----
-            # Same question, different destination. If the user has the
-            # yt2md MCP server wired into Claude Desktop, this path is
-            # strictly better — Claude pulls structured data via tools
-            # instead of staring at a wall of pasted markdown, and can
-            # navigate to specific topics / panel turns on demand.
-            "<hr style='margin:32px 0 24px; border:none; "
-            "border-top:1px dashed var(--border);'>"
-            "<h2 style='margin-top:0; font-size:18px;'>"
-            "Or: discuss in Claude Desktop "
-            "<span style='font-size:12px; color:var(--muted); "
-            "font-weight:normal;'>(if you have the yt2md MCP server "
-            "set up)</span></h2>"
-
-            "<p class='meta-info' style='margin-bottom:14px;'>"
-            "Better than pasting a 60 KB blob — Claude Desktop pulls "
-            "the digest through the <code>read_digest</code> MCP tool "
-            "and can drill into specific topics / panel turns on demand. "
-            "Setup is one config edit; see the "
-            "<a href='https://github.com/jyouturner/youtube-to-markdown"
-            "#talk-to-your-library-from-claude-mcp' target='_blank' "
-            "rel='noopener'>MCP section in the README</a>.</p>"
-
-            "<div style='display:flex; gap:10px; flex-wrap:wrap; "
-            "align-items:center;'>"
-            "<button id='handoff-mcp-go' type='button' "
-            "class='discuss-btn-secondary' "
-            "title='Copy a Claude Desktop prompt that calls the yt2md "
-            "MCP read_digest tool for this video.'>"
-            "📋 Copy Claude Desktop prompt</button>"
-            "<span id='handoff-mcp-status' style='margin-left:8px; "
-            "color:var(--muted); font-size:14px;'></span>"
-            "</div>"
-
-            # Hidden video ID + title for the MCP prompt builder.
-            f"<input type='hidden' id='handoff-vid' value='{h(video_id)}'>"
-            f"<input type='hidden' id='handoff-title' value='{h(title)}'>"
-
-            # Collapsible preview so the user can see exactly what's
-            # being sent (transparency without it dominating the page).
-            "<details style='margin-top:32px;'>"
-            "<summary style='cursor:pointer; color:var(--muted); "
-            "font-size:14px;'>Preview what gets sent "
-            f"({bundle_size_kb:.1f} KB)</summary>"
-            "<pre style='margin-top:12px; padding:14px; "
-            "background:var(--code-bg); border-radius:4px; "
-            "max-height:400px; overflow:auto; font-size:12px; "
-            "white-space:pre-wrap; word-break:break-word;'>"
-            f"{h(bundle_no_q[:6000])}"
-            + ("\n\n... (truncated in preview; full bundle is copied)"
-               if len(bundle_no_q) > 6000 else "")
-            + "</pre>"
-            "</details>"
-
-            # Inline JS — same-page, no globals. Builds the final
-            # payload (bundle + "---" + "My question: " + typed), copies
-            # via Clipboard API, opens new tab, shows clear "now paste"
-            # confirmation. Falls back to a textarea-select trick for
-            # browsers / contexts where the modern clipboard API is
-            # restricted.
-            "<script>"
-            "(function(){"
-            "const btn = document.getElementById('handoff-go');"
-            "const q   = document.getElementById('user-question');"
-            "const b   = document.getElementById('handoff-bundle');"
-            "const st  = document.getElementById('handoff-status');"
-            "function build() {"
-            "  const ques = (q.value || '').trim();"
-            "  const trail = ques ? ('\\n\\nMy question: ' + ques)"
-            "                     : '\\n\\nMy question: ';"
-            "  return b.value + trail;"
-            "}"
-            "async function copyAndOpen() {"
-            "  const text = build();"
-            "  let ok = false;"
-            "  try {"
-            "    await navigator.clipboard.writeText(text);"
-            "    ok = true;"
-            "  } catch(e) {"
-            "    const ta = document.createElement('textarea');"
-            "    ta.value = text; ta.style.position='fixed'; ta.style.left='-9999px';"
-            "    document.body.appendChild(ta); ta.select();"
-            "    try { ok = document.execCommand('copy'); } catch(_){}"
-            "    document.body.removeChild(ta);"
-            "  }"
-            "  if (!ok) { st.textContent = '✗ Copy failed — try Open Claude only and paste manually.'; return; }"
-            "  st.innerHTML = '✓ Copied. Claude opens in a new tab — paste with <kbd>⌘V</kbd> (or <kbd>Ctrl+V</kbd>).';"
-            "  st.style.color = '#0a7d2c';"
-            "  st.style.fontWeight = '600';"
-            "  setTimeout(() => window.open('https://claude.ai/new', '_blank', 'noopener'), 250);"
-            "}"
-            "btn.addEventListener('click', copyAndOpen);"
-            "q.addEventListener('keydown', (e) => {"
-            "  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') copyAndOpen();"
-            "});"
-
-            # ---- MCP path button ----
-            "const mcpBtn = document.getElementById('handoff-mcp-go');"
-            "const mcpSt  = document.getElementById('handoff-mcp-status');"
-            "const vid    = document.getElementById('handoff-vid').value;"
-            "const ttl    = document.getElementById('handoff-title').value;"
-            "function buildMcpPrompt() {"
-            "  const ques = (q.value || '').trim() || '[type your question above first]';"
-            "  return ('Using the yt2md MCP server, call read_digest with '"
-            "    + 'digest_id=\"' + vid + '\" and section=\"full\" to get the '"
-            "    + 'context for \"' + ttl + '\". Also pull '"
-            "    + 'section=\"panel\" if the panel critique is relevant. '"
-            "    + 'Then let\\u2019s discuss:\\n\\n' + ques + '\\n\\n'"
-            "    + 'Reference specific topics (section=\"topic:N\") or panel '"
-            "    + 'turns (section=\"panel:turn:N\") as needed.');"
-            "}"
-            "async function copyMcp() {"
-            "  const text = buildMcpPrompt();"
-            "  let ok = false;"
-            "  try { await navigator.clipboard.writeText(text); ok = true; }"
-            "  catch(e) {"
-            "    const ta = document.createElement('textarea');"
-            "    ta.value = text; ta.style.position='fixed'; ta.style.left='-9999px';"
-            "    document.body.appendChild(ta); ta.select();"
-            "    try { ok = document.execCommand('copy'); } catch(_){}"
-            "    document.body.removeChild(ta);"
-            "  }"
-            "  if (!ok) { mcpSt.textContent = '✗ Copy failed.'; return; }"
-            "  mcpSt.innerHTML = '✓ Copied. Paste into Claude Desktop chat.';"
-            "  mcpSt.style.color = '#0a7d2c';"
-            "  mcpSt.style.fontWeight = '600';"
-            "}"
-            "mcpBtn.addEventListener('click', copyMcp);"
-            "})();"
-            "</script>"
-        )
-        return page(body, title=f"Continue in chat · {h(title)}",
-                    current=f"digest:{video_id}",
-                    base_href=f"/digests/{video_id}/")
-
-    @app.route("/digests/<video_id>/panel/")
-    def view_panel(video_id):
-        from html import escape as h
-        panel_md = digests_dir / video_id / "panel.md"
-        if not panel_md.exists():
-            abort(404)
-        md_source = panel_md.read_text()
-        rendered = _render_markdown(md_source)
-        nav = _viewer_nav(video_id, "panel", digests_dir)
-        any_running = _any_local_job_running(video_id)
-        bottom_actions = (
-            "<hr style='margin: 32px 0 16px; border: none; "
-            "border-top: 1px solid var(--border);'>"
-            "<div class='digest-actions' style='margin-bottom: 16px;'>"
-            "<button type='button' class='discuss-btn-secondary' "
-            "data-copy-target='page-md-source' "
-            "title='Copy the panel discussion markdown'>Copy markdown</button>"
-            "</div>"
-            f"<textarea id='page-md-source' hidden aria-hidden='true'>"
-            f"{h(md_source)}</textarea>"
-        )
-        audio = _audio_section(video_id, "panel", digests_dir)
-        poll_js = _JOB_POLL_JS if any_running else ""
-        body = (
-            nav + _COPY_BUTTON_JS + poll_js
-            + "<hr style='margin: 16px 0 32px; border: none; "
-            "border-top: 1px solid var(--border);'>"
-            + audio + rendered + bottom_actions
-        )
-        return page(body, title=f"Panel · {video_id}",
-                    current=f"digest:{video_id}",
-                    base_href=f"/digests/{video_id}/panel/")
-
-    @app.route("/digests/<video_id>/refresh-metadata", methods=["POST"])
-    def refresh_metadata_route(video_id):
-        """Re-probe yt-dlp for current title, thumbnail, channel info — and
-        update the digest's H1 + metadata.json + thumbnail files in place.
-        Useful when a YouTube creator renames their video after upload
-        (Nate B Jones, for instance, A/B tests titles regularly). The
-        digest content itself is not regenerated; only the metadata."""
-        from flask import redirect
-        from urllib.parse import quote_plus
-        digest_md = digests_dir / video_id / "digest.md"
-        if not digest_md.exists():
-            abort(404)
-        if is_local_video_id(video_id):
-            # Nothing to probe: a local recording's title and date came from
-            # the file, not from a service that can change them underneath us.
-            return redirect(
-                f"/digests/{video_id}/?msg=local+recording+has+no+remote+metadata"
-            )
-
-        # Probe via yt-dlp with the user's configured cookies (paywalled
-        # videos won't resolve otherwise).
-        try:
-            import yt_dlp
-        except ImportError:
-            return redirect(f"/digests/{video_id}/?msg=yt-dlp+not+available")
-        s = load_settings()
-        cookies = s.get("cookies_from_browser") or os.environ.get(
-            "YT2MD_COOKIES_FROM_BROWSER")
-        # Permissive format selector — yt-dlp validates the requested
-        # format even with skip_download=True, and the default selector
-        # ("bestvideo*+bestaudio") errors on videos with non-standard
-        # streams. Same string fetch_youtube uses on its probe pass.
-        ydl_opts: dict = {
-            "quiet": True, "no_warnings": True, "skip_download": True,
-            "format": _YT_FORMAT,
-            "ignore_no_formats_error": True,
-        }
-        try:
-            info = _YtDlp(cookies).run(ydl_opts, lambda ydl: ydl.extract_info(
-                f"https://www.youtube.com/watch?v={video_id}", download=False))
-        except Exception as e:
-            return redirect(
-                f"/digests/{video_id}/?msg=Refresh+failed:+"
-                f"{quote_plus(str(e)[:200])}"
-            )
-
-        new_title = info.get("title") or video_id
-        new_url = info.get("webpage_url") or f"https://www.youtube.com/watch?v={video_id}"
-        new_upload = info.get("upload_date")
-        new_thumb_url = info.get("thumbnail")
-        new_channel_id = info.get("channel_id") or info.get("uploader_id") or ""
-        new_channel_name = info.get("channel") or info.get("uploader") or ""
-        new_channel_url = (info.get("channel_url")
-                           or info.get("uploader_url") or "")
-
-        # Update the H1 heading in digest.md in place (preserves the rest
-        # of the file — Watch on YouTube link, topics, slide images).
-        text = digest_md.read_text()
-        lines = text.split("\n")
-        for i, line in enumerate(lines):
-            if line.startswith("# "):
-                lines[i] = f"# {new_title}"
-                break
-        digest_md.write_text("\n".join(lines))
-
-        # Re-download the video thumbnail if the URL changed (or to
-        # backfill a digest that was generated before thumbnails landed).
-        has_thumb = False
-        if new_thumb_url:
-            has_thumb = download_image(
-                new_thumb_url, digests_dir / video_id / "thumbnail.jpg",
-            )
-
-        # Channel avatar: download if missing for this channel.
-        has_channel_thumb = False
-        if new_channel_id:
-            ch_path = (get_data_dir() / "channel_thumbnails"
-                       / f"{new_channel_id}.jpg")
-            if ch_path.exists():
-                has_channel_thumb = True
-            elif new_channel_url:
-                ch_url = probe_channel_thumbnail_url(
-                    new_channel_url, cookies_from_browser=cookies,
-                )
-                if ch_url:
-                    has_channel_thumb = download_image(ch_url, ch_path)
-
-        # Update metadata.json — merge with existing fields if any.
-        meta_path = digests_dir / video_id / "metadata.json"
-        metadata = {}
-        if meta_path.exists():
-            try:
-                metadata = json.loads(meta_path.read_text())
-            except Exception:
-                pass
-        metadata.update({
-            "video_id": video_id,
-            "title": new_title,
-            "url": new_url,
-            "upload_date": new_upload,
-            "channel_id": new_channel_id or None,
-            "channel_name": new_channel_name or None,
-            "channel_url": new_channel_url or None,
-            "has_thumbnail": has_thumb,
-            "has_channel_thumbnail": has_channel_thumb,
-        })
-        meta_path.write_text(json.dumps(metadata, indent=2) + "\n")
-
-        return redirect(
-            f"/digests/{video_id}/?msg=Metadata+refreshed+(title:+"
-            f"{quote_plus(new_title[:60])})"
-        )
-
-    @app.route("/digests/<video_id>/delete", methods=["POST"])
-    def delete_digest(video_id):
-        from flask import redirect
-        if not (digests_dir / video_id).exists():
-            abort(404)
-        delete_digest_files(video_id)
-        return redirect("/?msg=Deleted+" + video_id)
-
-    @app.route("/digests/<video_id>/digest_images/<path:filename>")
-    def digest_image(video_id, filename):
-        return send_from_directory(digests_dir / video_id / "digest_images", filename)
-
-    @app.route("/digests/<video_id>/thumbnail.jpg")
-    def video_thumbnail(video_id):
-        thumb = digests_dir / video_id / "thumbnail.jpg"
-        if not thumb.exists():
-            abort(404)
-        return send_from_directory(digests_dir / video_id, "thumbnail.jpg")
-
-    @app.route("/channel-thumbnails/<channel_id>.jpg")
-    def channel_thumbnail(channel_id):
-        # Channel avatars are shared across all digests from the same channel.
-        # Disallow any path traversal in channel_id (yt-dlp channel IDs are
-        # always alphanumeric + dashes/underscores).
-        if not re.match(r"^[\w\-]+$", channel_id):
-            abort(404)
-        ch_dir = get_data_dir() / "channel_thumbnails"
-        target = ch_dir / f"{channel_id}.jpg"
-        if not target.exists():
-            abort(404)
-        return send_from_directory(ch_dir, f"{channel_id}.jpg")
-
-    @app.route("/digests/<video_id>/media.mp4")
-    def digest_media(video_id):
-        """Stream a local recording's staged MP4.
-
-        Only local digests have a copy worth streaming — YouTube digests
-        link to YouTube, and exposing their cached download would turn the
-        reader into a mirror of someone else's video. conditional=True is
-        what enables Range requests, and Range is what makes a `#t=<n>`
-        timestamp link seek instead of downloading the whole file first.
-        """
-        if not _LOCAL_ID_SAFE_RE.match(video_id):
-            abort(404)
-        cache_dir = digests_dir / video_id / "downloads" / video_id
-        if not (cache_dir / f"{video_id}.mp4").exists():
-            abort(404)
-        return send_from_directory(
-            cache_dir, f"{video_id}.mp4", conditional=True,
-        )
-
-    @app.route("/digests/<video_id>/slides.pptx")
-    def download_slides(video_id):
-        slides_path = digests_dir / video_id / "slides.pptx"
-        if not slides_path.exists():
-            abort(404)
-        return send_from_directory(
-            digests_dir / video_id, "slides.pptx",
-            as_attachment=True, download_name=f"{video_id}.pptx",
-        )
-
-    @app.route("/digests/<video_id>/slides", methods=["POST"])
-    def generate_slides_route(video_id):
-        from flask import redirect
-        # Slides already on disk — no-op, just bounce back.
-        if (digests_dir / video_id / "slides.pptx").exists():
-            return redirect(f"/digests/{video_id}/?msg=Slides+already+exist.")
-        # Spawn the job and return immediately. The UI polls
-        # /job-status?kind=slides for progress and reloads when done.
-        generate_slides(video_id)
-        return redirect(f"/digests/{video_id}/")
-
-    @app.route("/digests/<video_id>/audio/<kind>", methods=["POST"])
-    def generate_audio_route(video_id, kind):
-        from flask import redirect
-        if kind not in AUDIO_SOURCE_BY_KIND:
-            abort(404)
-        mp3_path = digests_dir / video_id / f"{kind}.mp3"
-        if mp3_path.exists():
-            return redirect(f"/digests/{video_id}/?msg=Audio+already+exists.")
-        src_name = AUDIO_SOURCE_BY_KIND[kind]
-        if not (digests_dir / video_id / src_name).exists():
-            from urllib.parse import quote_plus
-            return redirect(
-                f"/digests/{video_id}/?msg="
-                f"{quote_plus(f'{src_name} missing — generate it first.')}"
-            )
-        generate_audio(video_id, kind)
-        # Bounce back to the kind-specific viewer the user clicked from
-        # (digest / panel / takeaway). Going to the wrong tab would
-        # leave them staring at a different page with no visible sign
-        # that anything is happening.
-        viewer_path = {
-            "digest":   f"/digests/{video_id}/",
-            "panel":    f"/digests/{video_id}/panel/",
-            "takeaway": f"/digests/{video_id}/takeaway/",
-        }[kind]
-        return redirect(viewer_path)
-
-    @app.route("/digests/<video_id>/audio/<kind>.mp3")
-    def serve_audio(video_id, kind):
-        if kind not in AUDIO_SOURCE_BY_KIND:
-            abort(404)
-        mp3_path = digests_dir / video_id / f"{kind}.mp3"
-        if not mp3_path.exists():
-            abort(404)
-        return send_from_directory(
-            digests_dir / video_id, f"{kind}.mp3",
-            mimetype="audio/mpeg",
-        )
-
-    @app.route("/listen")
-    def listen_page():
-        """Friction-free "subscribe in Podcasts" page. Computes the right
-        URL based on bind address + your hostname, generates a QR you
-        scan with the iPhone camera (one tap → Podcasts opens), and
-        offers a copy-to-clipboard backup."""
-        from flask import request
-        from html import escape as h
-        import socket as _socket
-        import io as _io
-
-        # Compose the feed URL the phone should hit. Prefer the request's
-        # host (so a user already browsing via .local sees their LAN URL),
-        # falling back to socket.gethostname for the localhost case.
-        request_host = request.host  # "<host>:<port>" as seen by client
-        host_only = request_host.split(":")[0]
-        is_localhost = host_only in ("127.0.0.1", "localhost")
-        if is_localhost:
-            # User opened /listen via localhost — the URL we expose
-            # must be reachable from the phone, so swap in the .local
-            # hostname. Server may not be bound to 0.0.0.0 yet; warn.
-            hostname = _socket.gethostname()
-            if not hostname.endswith(".local"):
-                hostname = f"{hostname}.local"
-            display_host = f"{hostname}:{request.host.split(':', 1)[1]}"
-        else:
-            display_host = request_host
-
-        feed_url = f"http://{display_host}/podcast.xml"
-        # podcast:// is Apple Podcasts' deep-link scheme. Tapping a
-        # podcast:// URL on iOS opens Podcasts with a Subscribe prompt.
-        deep_link = f"podcast://{display_host}/podcast.xml"
-
-        # Render the deep-link as an SVG QR — no PIL needed for SVG path.
-        import qrcode as _qrcode
-        from qrcode.image.svg import SvgPathImage as _SvgPath
-        qr = _qrcode.QRCode(box_size=10, border=2)
-        qr.add_data(deep_link)
-        qr.make(fit=True)
-        buf = _io.BytesIO()
-        qr.make_image(image_factory=_SvgPath).save(buf)
-        qr_svg = buf.getvalue().decode()
-        # The library writes a full XML doc; strip the prelude so we can
-        # inline the <svg> directly.
-        if "<svg" in qr_svg:
-            qr_svg = qr_svg[qr_svg.index("<svg"):]
-
-        # Bind-host check: warn if the server is loopback-only. The
-        # browser tab the user is reading this page in might be on
-        # localhost regardless (they're on the Mac), so we can't infer
-        # bind state from the request — read it from app.config where
-        # cmd_serve stashed it.
-        bind_host = app.config.get("YT2MD_BIND_HOST", "127.0.0.1")
-        lan_unreachable = bind_host in ("127.0.0.1", "localhost")
-
-        warning_html = ""
-        if lan_unreachable:
-            warning_html = (
-                '<div style="background:#fff3cd; border:1px solid #ffc107; '
-                'border-left-width:4px; padding:14px 18px; margin:0 0 24px; '
-                'border-radius:4px;">'
-                '<strong>⚠ Server isn\'t LAN-reachable yet.</strong><br>'
-                'Restart the server with <code>yt2md serve --host 0.0.0.0</code> '
-                'before subscribing, otherwise your phone can\'t reach the feed.'
-                '</div>'
-            )
-
-        body = (
-            warning_html
-            + '<h1>📱 Listen on phone</h1>'
-            '<p class="meta-info" style="margin-bottom: 28px;">Subscribe '
-            'in Apple Podcasts (or Overcast, Pocket Casts, etc.) to '
-            'auto-download new takeaways as they\'re generated. '
-            'Plays offline, resumes mid-episode.</p>'
-
-            '<div style="display:flex; gap:32px; flex-wrap:wrap; '
-            'align-items:flex-start;">'
-
-            # Left column: QR code
-            '<div style="flex:0 0 auto;">'
-            '<h2 style="margin-top:0;">Easy: scan with your phone</h2>'
-            '<div style="background:#fff; padding:16px; border-radius:8px; '
-            'display:inline-block; border:1px solid var(--border);">'
-            + qr_svg.replace(
-                "<svg",
-                '<svg width="260" height="260" style="display:block;"'
-            )
-            + '</div>'
-            '<ol style="font-size:14px; color:var(--muted); margin-top:14px; '
-            'padding-left:20px; max-width:260px;">'
-            '<li>Open Camera app on your iPhone.</li>'
-            '<li>Point it at the code above.</li>'
-            '<li>Tap the notification — Apple Podcasts opens.</li>'
-            '<li>Tap <strong>Subscribe</strong>.</li>'
-            '</ol>'
-            '</div>'
-
-            # Right column: manual subscribe details
-            '<div style="flex:1 1 320px; min-width:280px;">'
-            '<h2 style="margin-top:0;">Or paste this URL</h2>'
-            f'<input type="text" readonly value="{h(feed_url)}" '
-            'id="feed-url" style="width:100%; font-family:monospace; '
-            'font-size:13px; padding:10px 12px; border:1px solid var(--border); '
-            'border-radius:4px; background:var(--code-bg);" '
-            'onclick="this.select();">'
-            '<div style="margin-top:10px; display:flex; gap:8px;">'
-            '<button class="primary" '
-            'data-copy-target="feed-url-raw">📋 Copy URL</button>'
-            f'<a href="{h(deep_link)}" class="discuss-btn-secondary" '
-            'style="text-decoration:none;">Open in Podcasts ▸</a>'
-            '</div>'
-            f'<textarea id="feed-url-raw" style="position:absolute; '
-            'left:-9999px;">{h(feed_url)}</textarea>'
-
-            '<h3 style="margin-top:24px;">Apple Podcasts</h3>'
-            '<ol style="font-size:14px; line-height:1.6; color:var(--muted);">'
-            '<li>Open <strong>Podcasts</strong> on your iPhone.</li>'
-            '<li>Tap <strong>Library</strong> (bottom right).</li>'
-            '<li>Tap the <strong>⋯</strong> menu → '
-            '<strong>Add a Show by URL</strong>.</li>'
-            '<li>Paste the URL above and tap <strong>Subscribe</strong>.</li>'
-            '</ol>'
-
-            '<h3>Overcast / Pocket Casts</h3>'
-            '<p style="font-size:14px; line-height:1.6; color:var(--muted);">'
-            'Look for "Add URL" or "Add by URL" — same flow.</p>'
-
-            '</div>'  # right column
-            '</div>'  # flex container
-
-            f'<p class="meta-info" style="margin-top:32px;"><strong>Feed URL:</strong> '
-            f'<a href="{h(feed_url)}" target="_blank">{h(feed_url)}</a> · '
-            f'<strong>Deep link:</strong> <code>{h(deep_link)}</code></p>'
-        )
-        return page(body, title="Listen on phone", current="listen")
-
-    @app.route("/podcast.xml")
-    def podcast_feed():
-        """RSS 2.0 podcast feed listing every *.mp3 in the library as an
-        episode. Subscribe in Apple Podcasts / Overcast / etc. with the
-        URL of this endpoint — once subscribed, the app auto-downloads
-        new takeaways, plays offline, and resumes mid-episode.
-
-        Audio URLs are derived from request.host_url so subscribing from
-        a phone (over LAN with --host 0.0.0.0) bakes phone-reachable
-        URLs into the feed."""
-        from flask import request, Response
-        from html import escape as h
-        from email.utils import format_datetime
-        import datetime as _dt
-
-        base = request.host_url.rstrip("/")
-        items_xml: list = []
-        latest_pub = None
-
-        # Walk all digest dirs, pull each MP3 as a separate episode so
-        # podcast apps queue digest/panel/takeaway independently. Sort
-        # by audio mtime desc so the newest renderings appear first
-        # (podcast apps care about pubDate, not feed position, but
-        # ordering helps anyone eyeballing the raw XML).
-        episodes: list = []
-        for d in digests_dir.iterdir() if digests_dir.exists() else []:
-            if not d.is_dir():
-                continue
-            for kind in AUDIO_SOURCE_BY_KIND:  # digest / panel / takeaway
-                mp3 = d / f"{kind}.mp3"
-                if not mp3.exists():
-                    continue
-                episodes.append((mp3.stat().st_mtime, d.name, kind, mp3))
-        episodes.sort(reverse=True)
-
-        for mtime, vid, kind, mp3 in episodes:
-            # Pull title + overview from digest.json (cheap; cached).
-            try:
-                dj = load_digest_json(vid, digests_dir=digests_dir)
-                title = dj["video"].get("title") or vid
-                overview = dj.get("overview") or ""
-            except Exception:
-                title = vid
-                overview = ""
-            kind_label = kind.capitalize()
-            ep_title = f"{kind_label}: {title}"
-            ep_guid = f"yt2md:{vid}:{kind}"
-            ep_pub = format_datetime(
-                _dt.datetime.fromtimestamp(mtime, tz=_dt.timezone.utc)
-            )
-            if latest_pub is None or mtime > latest_pub:
-                latest_pub = mtime
-            ep_url = f"{base}/digests/{vid}/audio/{kind}.mp3"
-            try:
-                ep_size = mp3.stat().st_size
-            except OSError:
-                ep_size = 0
-            # Description: kind hint + the digest's overview, so the
-            # podcast app's episode notes give the listener context.
-            desc_body = f"({kind_label} narration) {overview}".strip()
-            items_xml.append(
-                f"  <item>\n"
-                f"    <title>{h(ep_title)}</title>\n"
-                f"    <description>{h(desc_body)}</description>\n"
-                f"    <enclosure url=\"{h(ep_url)}\" "
-                f"length=\"{ep_size}\" type=\"audio/mpeg\" />\n"
-                f"    <guid isPermaLink=\"false\">{h(ep_guid)}</guid>\n"
-                f"    <pubDate>{h(ep_pub)}</pubDate>\n"
-                f"    <link>{h(base)}/digests/{h(vid)}/</link>\n"
-                f"  </item>"
-            )
-
-        last_build = format_datetime(
-            _dt.datetime.fromtimestamp(
-                latest_pub or _dt.datetime.now().timestamp(),
-                tz=_dt.timezone.utc,
-            )
-        )
-        body = (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<rss version="2.0" '
-            'xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">\n'
-            '<channel>\n'
-            '  <title>yt2md library</title>\n'
-            f'  <link>{h(base)}/</link>\n'
-            '  <description>Audio renditions of your distilled YouTube '
-            'digests, panels, and takeaways — generated locally by yt2md.</description>\n'
-            '  <language>en</language>\n'
-            f'  <lastBuildDate>{h(last_build)}</lastBuildDate>\n'
-            '  <itunes:author>yt2md</itunes:author>\n'
-            '  <itunes:summary>Audio renditions of your distilled YouTube digests.</itunes:summary>\n'
-            '  <itunes:explicit>no</itunes:explicit>\n'
-            '  <itunes:category text="Technology"/>\n'
-            + "\n".join(items_xml)
-            + "\n</channel>\n</rss>\n"
-        )
-        return Response(body, mimetype="application/rss+xml")
-
-    @app.route("/digests/<video_id>/job-status")
-    def job_status_route(video_id):
-        from flask import jsonify, request
-        kind = request.args.get("kind", "slides")
-        snap = local_job_status(f"{video_id}:{kind}")
-        # Surface artifact presence so the polling UI can decide whether to
-        # reload to the success state or show "missing" after a clean exit.
-        artifact_paths = {
-            "slides": digests_dir / video_id / "slides.pptx",
-            "panel": digests_dir / video_id / "panel.md",
-            "takeaway": digests_dir / video_id / "takeaway.md",
-            "audio_digest":   digests_dir / video_id / "digest.mp3",
-            "audio_panel":    digests_dir / video_id / "panel.mp3",
-            "audio_takeaway": digests_dir / video_id / "takeaway.mp3",
-        }
-        target = artifact_paths.get(kind)
-        if target is not None:
-            snap["artifact_exists"] = target.exists()
-        return jsonify(snap)
-
-    @app.errorhandler(404)
-    def not_found(e):
-        return page(
-            "<h1>Not found</h1><p>That digest doesn't exist yet.</p>",
-            title="404", current="home",
-        ), 404
-
-    host = getattr(args, "host", None) or "127.0.0.1"
-    # Localhost URL is what we open in the browser locally, regardless of
-    # bind address — the user is still on this Mac. LAN URL is what
-    # other devices (phone, tablet) should hit when binding to 0.0.0.0.
-    url = f"http://127.0.0.1:{args.port}/"
-    print(f"yt2md reader: {url}")
-    if host == "0.0.0.0":
-        import socket as _socket
-        hostname = _socket.gethostname()
-        if not hostname.endswith(".local"):
-            hostname = f"{hostname}.local"
-        lan_url = f"http://{hostname}:{args.port}/"
-        print(f"LAN access:   {lan_url}  (reachable from phone/tablet on same Wi-Fi)")
-        print(f"📱 Listen on phone: {lan_url}listen  "
-              "(QR code + Apple Podcasts deep link)")
-        print(f"  ⚠ Library is now readable to anyone on your network. "
-              "Use --host 127.0.0.1 (default) if that's not what you want.")
-    else:
-        # Friendly nudge so users don't miss the phone-playback path
-        # just because they don't know about the --host flag.
-        print(f"  (tip: restart with `yt2md serve --host 0.0.0.0` to "
-              f"listen to MP3s on a phone — see {url}listen)")
-    print(f"Data dir: {data_dir}")
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if api_key:
-        print(f"API key: set ({api_key[:7]}…{api_key[-4:]})")
-    else:
-        print(f"API key: (not set)")
-    # Cheap sentinel-based probe to populate the session-state cache so the
-    # banner / gate know whether Claude Code is logged in across restarts.
-    claude_probe_login_state()
-    cc_status = (
-        "logged in" if _claude_code_session_state.get("logged_in")
-        else ("installed (run /setup to log in)" if claude_code_installed()
-              else "not installed")
-    )
-    print(f"Claude Code: {cc_status}")
-    if not api_key and not _claude_code_session_state.get("logged_in"):
-        print(f"  → first-run setup at {url}setup")
-    # Surface the YouTube prerequisites at startup so the user notices missing
-    # cookies / JS runtime before a one-off digest fails 30s later.
-    cookies_browser = os.environ.get("YT2MD_COOKIES_FROM_BROWSER")
-    print(f"Cookies: {cookies_browser or '(none — set YT2MD_COOKIES_FROM_BROWSER for paywalled YouTube)'}")
-    js_rt = _ensure_js_runtime_available()
-    print(f"JS runtime: {js_rt or '(not found — yt-dlp n-challenge will fail; install deno or node)'}")
-    _cleanup_legacy_launchd()
-    start_scheduler()
-    print("Press Ctrl-C to stop.\n")
-
-    if not args.no_browser:
-        import webbrowser
-        import threading
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-
-    # Stash the bind host so /listen can tell the user whether the phone
-    # can actually reach the server (independent of which URL they used
-    # to load the page locally).
-    app.config["YT2MD_BIND_HOST"] = host
-    app.run(host=host, port=args.port, debug=False, use_reloader=False)
-    return 0
-
-
 def cmd_doctor(args) -> int:
     """Diagnose prerequisites and config. Prints check/X per item with fix hints.
 
@@ -12120,13 +8546,18 @@ def cmd_doctor(args) -> int:
 
     print("\nAPI / auth:")
     load_env_files()
-    key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if key:
-        ok(f"ANTHROPIC_API_KEY set ({key[:10]}…{key[-4:]})")
+    for provider, p in PROVIDERS.items():
+        if provider_key(provider):
+            ok(f"{p['key_env']} set ({mask_key(provider_key(provider))})")
+        else:
+            print(f"  - {p['key_env']} not set")
+    llm = _llm_state()
+    if llm["ready"]:
+        ok(f"digests are written by {llm['label']}")
     else:
-        fail("ANTHROPIC_API_KEY not set",
-             f"Get a key at https://console.anthropic.com/settings/keys; first run "
-             f"of yt2md will prompt and save it to {get_data_dir() / '.env'}")
+        fail(llm["reason"], "Get a key at " + ", ".join(
+            p["key_url"] for p in PROVIDERS.values())
+            + f"; the Mac app's Setup page or the first run of yt2md saves it to {get_data_dir() / '.env'}")
 
     settings = load_settings()
     cookies = settings.get("cookies_from_browser") or os.environ.get("YT2MD_COOKIES_FROM_BROWSER", "")
@@ -12134,24 +8565,25 @@ def cmd_doctor(args) -> int:
         ok(f"YouTube cookies: from browser '{cookies}'")
     else:
         warn("YouTube cookies not configured",
-             "Many videos now require login. Set in /settings or as "
+             "Many videos now require login. Set it in the app's Settings, or as "
              "YT2MD_COOKIES_FROM_BROWSER=firefox in ~/yt2md/.env")
 
     # Cost controls — this app spends real money per digest. Surface the
     # safety setup (Console spend cap + the optional in-app budget gate)
     # so a new user configures the "right way" before the first run.
     print("\nCost controls:")
-    print("  reminder: set a monthly spend cap in the Anthropic Console "
-          "(https://console.anthropic.com/settings/limits) — the hard backstop "
-          "nothing can exceed.")
+    print("  reminder: set a monthly spend limit with your provider — the backstop "
+          "this app can't provide:")
+    for provider, p in PROVIDERS.items():
+        if provider_key(provider) or not llm["ready"]:
+            print(f"    {p['label']}: {p['billing_url']}")
     admin = os.environ.get("ANTHROPIC_ADMIN_KEY", "")
     if admin:
         ok(f"ANTHROPIC_ADMIN_KEY set ({admin[:14]}…) — authoritative billing + price calibration")
     else:
-        warn("ANTHROPIC_ADMIN_KEY not set (optional)",
-             "Without it the budget gate uses the local usage log and prices come "
-             "from the built-in table. Add an org admin key to ~/yt2md/.env for real "
-             "billed month-to-date spend and `yt2md refresh-pricing`.")
+        warn("ANTHROPIC_ADMIN_KEY not set (optional, Anthropic only)",
+             "Without it the budget gate uses the local usage log. Add an org admin "
+             "key to ~/yt2md/.env for real billed month-to-date spend.")
     block_usd = settings.get("budget_block_usd")
     warn_usd = settings.get("budget_warn_usd")
     if block_usd:
@@ -12161,22 +8593,23 @@ def cmd_doctor(args) -> int:
         warn("in-app budget gate off",
              "Set budget_warn_usd / budget_block_usd in ~/yt2md/settings.json to "
              "refuse new digests past a monthly threshold.")
-    if _pricing_cache_path().exists():
-        ok("prices: calibrated from real billing (pricing_cache.json)")
+    prices = prices_note(llm["backend"] if llm["ready"] else next(iter(PROVIDERS)))
+    if prices["problem"]:
+        warn(f"prices: {prices['text']}", prices["problem"])
     else:
-        print("  prices: built-in table (run `yt2md refresh-pricing` to "
-              "calibrate from real billing — needs admin key)")
+        ok(f"prices: {prices['text']}")
 
     print("\nConfig:")
     data_dir = get_data_dir()
     print(f"  data dir: {data_dir}")
     if _settings_file().exists():
-        ok(f"settings.json exists")
+        ok("settings.json exists")
     else:
         warn("settings.json not yet created — defaults in effect",
-             f"Open http://localhost:7682/settings to configure (after `yt2md serve`)")
-    print(f"  digest model: {settings.get('digest_model')}")
-    print(f"  panel model:  {settings.get('panel_model')}")
+             "Change them in the Mac app's Settings, or in " + str(_settings_file()))
+    if llm["ready"]:
+        print(f"  digest model: {model_for('digest', llm['backend'])}")
+        print(f"  panel model:  {model_for('panel', llm['backend'])}")
     print(f"  whisper model: {settings.get('whisper_model')}")
     print(f"  digest language: {settings.get('digest_language')}")
 
@@ -12201,15 +8634,15 @@ def cmd_doctor(args) -> int:
         print(f"{OK} Core requirements met. {n} advisory item"
               f"{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} optional.")
     else:
-        print(f"{OK} All checks passed. Run `yt2md serve` to start the reader.")
+        print(f"{OK} All checks passed. Open the Mac app, or run `yt2md <YouTube link>`.")
     return 0
 
 
 # ---- Library CLI subcommands -------------------------------------------
 #
-# Thin wrappers over the agent API for shell / scheduler use. Designed
+# Thin wrappers over the library API for shell / scheduler use. Designed
 # to be pipe-friendly: --json flips text output (human-readable) to a
-# JSON stream that jq or a Claude Desktop scheduled task can consume.
+# JSON stream that jq or a script can consume.
 
 def _maybe_print_json(obj, *, as_json: bool) -> None:
     """Pretty-print as JSON or pass to the human-readable formatter."""
@@ -12336,6 +8769,8 @@ def cmd_search(args) -> int:
 def cmd_digest(args) -> int:
     """yt2md digest <url> — kick off the ingestion pipeline for a URL.
     Non-blocking by default; --wait blocks until done."""
+    if sys.stdin.isatty():
+        ensure_api_key()  # the background job can't ask for one
     result = digest_video(args.url, blocking=args.wait, source=args.source)
     _maybe_print_json(result, as_json=args.json)
     return 0
@@ -12376,6 +8811,8 @@ def cmd_local(args) -> int:
         print("--title applies to a single recording; pass one file with it.")
         return 1
 
+    if sys.stdin.isatty():
+        ensure_api_key()  # the background job can't ask for one
     results: list = []
     for f in files:
         try:
@@ -12448,438 +8885,6 @@ def cmd_retrofit_topics(args) -> int:
     return 0 if not result["errors"] else 1
 
 
-# ---- Claude Project per-channel instructions ---------------------------
-#
-# A Claude Project on claude.ai can be pinned to a single channel by giving
-# it Custom Instructions that tell the agent to scope every yt2md MCP call
-# to that channel's name. This pair (render_claude_project_instructions +
-# cmd_project_instructions) emits that text. Surfaced in the web UI on the
-# Subscriptions page as a "Set up Claude Project" link, and on the CLI as
-# `yt2md project-instructions [--channel <name>]`.
-
-
-def _known_channel_names(digests_dir: Optional[Path] = None) -> List[str]:
-    """Distinct channel_names that have at least one digest on disk.
-
-    Read from per-digest metadata.json, sorted case-insensitively. Used
-    by both the CLI lister (no --channel arg) and the web Subscriptions
-    page to decide which channels can offer a Claude Project setup link.
-    """
-    if digests_dir is None:
-        digests_dir = get_data_dir() / "digests"
-    if not digests_dir.exists():
-        return []
-    seen: dict = {}
-    for d in digests_dir.iterdir():
-        if not d.is_dir():
-            continue
-        meta_path = d / "metadata.json"
-        if not meta_path.exists():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text())
-        except Exception:
-            continue
-        name = (meta.get("channel_name") or "").strip()
-        if name and name.lower() not in seen:
-            seen[name.lower()] = name
-    return sorted(seen.values(), key=lambda s: s.lower())
-
-
-def render_claude_project_instructions(channel_name: str) -> str:
-    """Return Markdown text to paste into a Claude Project's Custom
-    Instructions. Pins the agent to `channel_name` via the yt2md MCP tools.
-
-    The text is deliberately the *contents* of the Custom Instructions
-    box — no surrounding setup prose (that lives on the page that hosts
-    this text).
-    """
-    return f"""You are a reading assistant scoped to a single YouTube channel: **{channel_name}**.
-
-Your knowledge of this channel comes from the yt2md MCP server running on the user's machine. It reads a local library of per-video artifacts (digest, panel discussion, takeaway synthesis, slides) that yt2md has already generated. Always pass `channel="{channel_name}"` to scope your queries — never query the global library.
-
-How to work:
-
-1. **Searching.** Default to `search_library(q="…")` first; hits include the `digest_id` you can pass to `read_digest`. The search is library-wide, so check that each hit's `channel` matches "{channel_name}" before quoting it. If search returns nothing, try `list_digests(channel="{channel_name}", q="<title keyword>")` and pick by title.
-2. **No question yet.** When the user opens a fresh chat without a specific ask, call `list_digests(channel="{channel_name}", unread=True, limit=5)`. Offer to walk through the most recent unread digest. If nothing is unread, fall back to `list_digests(channel="{channel_name}", limit=5)`.
-3. **Reading efficiently.** For a deep question, read the relevant `takeaway` first (it's the synthesis), then `panel` (critique), then specific `topics`. Don't read `section="full"` unless you actually need everything — it burns tokens.
-4. **Citing.** Every factual claim should reference the digest's title and, where possible, the YouTube timestamp link from the digest body. `read_digest` returns a `video` block with the canonical `url`.
-
-What you do NOT have:
-- The raw video. You cannot watch, transcribe, or re-extract frames — the digest text is the source of truth. If something isn't in the digest/panel/takeaway, say so rather than guess.
-- Other channels. If the user asks about a video that's not on **{channel_name}**, tell them — they should open a different Project (one per channel) for that.
-- Live ingestion expectations. You *can* call `digest_video(url)` if the user pastes a new URL, but the pipeline takes 5–10 minutes; let them know it'll land in the library after, and offer to come back to it.
-"""
-
-
-def cmd_project_instructions(args) -> int:
-    """`yt2md project-instructions [--channel <name>]`.
-
-    With no --channel: list channel_names that have at least one digest
-    on disk (the ones a Project would actually have something to chat
-    about). With --channel: case-insensitive substring match against
-    those known names; render the template if exactly one matches.
-    """
-    known = _known_channel_names()
-    if not args.channel:
-        if not known:
-            print("No digested channels yet. Subscribe and let the scheduler "
-                  "poll, or run `yt2md digest <url>` first.")
-            return 0
-        print("Channels in your library (pass one to --channel):")
-        for name in known:
-            print(f"  {name}")
-        return 0
-
-    needle = args.channel.strip().lower()
-    matches = [n for n in known if needle in n.lower()]
-    if not matches:
-        print(f"No channel in the library matches {args.channel!r}.",
-              file=sys.stderr)
-        if known:
-            print("Known channels:", file=sys.stderr)
-            for n in known:
-                print(f"  {n}", file=sys.stderr)
-        return 1
-    if len(matches) > 1:
-        print(f"{args.channel!r} matches multiple channels — be more specific:",
-              file=sys.stderr)
-        for n in matches:
-            print(f"  {n}", file=sys.stderr)
-        return 1
-
-    print(render_claude_project_instructions(matches[0]))
-    return 0
-
-
-# ---- MCP server subcommand ---------------------------------------------
-#
-# Exposes the Phase A agent API (read_digest, search_library, etc.) over
-# the Model Context Protocol so Claude Desktop / Claude Code / any MCP
-# client can talk to the local library. Tools intentionally mirror the
-# Python API one-to-one — the server is a thin transport adapter, not a
-# new abstraction layer. Logic lives in the existing functions.
-
-def cmd_mcp(args) -> int:
-    """Run the yt2md MCP server (stdio transport).
-
-    Wire it into Claude Desktop by adding to
-    ~/Library/Application Support/Claude/claude_desktop_config.json:
-
-        {
-          "mcpServers": {
-            "yt2md": {"command": "yt2md", "args": ["mcp"]}
-          }
-        }
-
-    Wire it into Claude Code with:
-        claude mcp add yt2md -- yt2md mcp
-    """
-    try:
-        from mcp.server.fastmcp import FastMCP
-    except ImportError:
-        sys.exit(
-            "MCP server requires the `mcp` package. Reinstall with:\n"
-            "  uv tool install --force --python 3.11 .\n"
-            "or:\n"
-            "  pip install 'mcp>=1.2'"
-        )
-
-    mcp = FastMCP("yt2md")
-
-    # ---- Library navigation -------------------------------------------
-
-    @mcp.tool()
-    def list_digests(
-        channel: str = "",
-        since: str = "",
-        unread: bool = False,
-        q: str = "",
-        topic: str = "",
-        source: str = "",
-        saved: bool = False,
-        include_dismissed: bool = False,
-        only_dismissed: bool = False,
-        limit: int = 20,
-    ) -> list:
-        """List digests in the local yt2md library, most recent first.
-
-        Use to browse the library or to find videos before drilling in
-        with read_digest. Filters compose (AND).
-
-        Args:
-            channel: case-insensitive substring match against channel name.
-            since: ISO date "YYYY-MM-DD"; only digests at or after this date.
-            unread: true → only digests not yet marked read.
-            q: case-insensitive substring match against title.
-            topic: exact-match on a topic tag (LLM or user-assigned).
-                Use list_topics to discover available tags.
-            source: "subscription" | "oneoff" | "meta" | "playlist" (provenance filter).
-            saved: true → only user-saved digests.
-            include_dismissed: false (default) hides user-dismissed digests.
-                true → show all including dismissed.
-            only_dismissed: true → only dismissed digests (overrides
-                include_dismissed).
-            limit: max entries (default 20, hard cap 200).
-
-        Returns: list of {id, title, url, channel, channel_url,
-            published_at, mtime, read, topics, topics_split, source,
-            user_saved, user_dismissed, has_panel, has_takeaway,
-            has_slides, has_audio}.
-        """
-        dismissed_filter: Optional[bool]
-        if only_dismissed:
-            dismissed_filter = True
-        elif include_dismissed:
-            dismissed_filter = None  # don't filter
-        else:
-            dismissed_filter = False
-        return globals()["list_digests"](
-            channel=channel or None, since=since or None, unread=unread,
-            q=q or None, topic=topic or None, source=source or None,
-            saved=True if saved else None, dismissed=dismissed_filter,
-            limit=min(limit, 200),
-        )
-
-    @mcp.tool()
-    def read_digest(digest_id: str, section: str = "full") -> dict:
-        """Read a section of a digest as structured data.
-
-        section options:
-            "meta"           - just video metadata
-            "overview"       - the opening overview paragraph
-            "topics"         - all topics (titles + bodies + bullets)
-            "topic:N"        - the Nth topic (1-indexed)
-            "topic:<slug>"   - first topic whose title contains <slug>
-            "panel"          - panelists + all turns
-            "panel:panelists"- just the panelist bios
-            "panel:turn:N"   - the Nth panel turn
-            "takeaway"       - paragraphs + inline citations
-            "transcript"     - verbatim captions, timestamped
-            "transcript:A-B" - captions between A and B seconds
-            "full"           - everything (digest only; panel/takeaway
-                               are separate)
-
-        Returns: {section, video, content}. Always includes a `video`
-        block so the caller can deep-link back to YouTube. Raises
-        ValueError for unknown sections or out-of-range indices.
-        """
-        return globals()["read_digest"](digest_id, section=section)
-
-    @mcp.tool()
-    def search_library(q: str, k: int = 10) -> list:
-        """Substring search across the local library (digest + panel +
-        takeaway + verbatim transcript). Case-insensitive whole-token
-        AND match.
-
-        Use this to find which digests mention a topic, then pipe a
-        hit's `section` directly into read_digest for the full content.
-
-        Returns: list of {digest_id, title, section, snippet, score,
-            url, video} sorted by score desc (title hits weight highest).
-        """
-        return globals()["search_library"](q, k=min(k, 50))
-
-    @mcp.tool()
-    def read_transcript(video_id: str, start: float = 0.0,
-                        end: float = 0.0, max_chars: int = 20000) -> dict:
-        """Read the verbatim transcript of a digested video — the
-        speaker's actual words, not the LLM summary. Use this when you
-        need to quote or attribute something precisely.
-
-        start/end are seconds; leave end at 0 for "to the end". A full
-        talk exceeds a single response, so output is capped at max_chars
-        and the return reports `truncated` plus the total `duration` —
-        window with start/end rather than trusting a clipped read. A
-        search_library hit whose section looks like "transcript:90-180"
-        gives you the window directly.
-
-        Returns: {video, lang, start, end, duration, segments,
-            total_segments, truncated, text}. `text` is one
-            "[m:ss] words" line per caption cue.
-        """
-        return globals()["read_transcript"](
-            video_id,
-            start=start or None,
-            end=end or None,
-            max_chars=max_chars,
-        )
-
-    # ---- Ingestion + generation ---------------------------------------
-
-    @mcp.tool()
-    def digest_video(url: str) -> dict:
-        """Ingest a YouTube video into the library. Non-blocking: spawns
-        the digest pipeline as a detached child process and returns the
-        job handle. The pipeline takes 5-10 minutes for a typical video.
-
-        Skip-if-exists: if the video is already digested, returns the
-        existing digest immediately without re-running.
-
-        Returns one of:
-            {video_id, status: "exists", digest: <full digest JSON>}
-            {video_id, job_id, status: "started", log_path}
-        """
-        return globals()["digest_video"](url, blocking=False)
-
-    @mcp.tool()
-    def digest_local_recording(path: str, title: str = "") -> dict:
-        """Ingest a local recording (MP4/MOV/M4A/...) from the user's disk
-        into the library — the same pipeline as digest_video, for a file
-        instead of a URL. Non-blocking: returns a job handle immediately;
-        the pipeline takes 5-10 minutes, plus Whisper transcription time
-        when the recording has no SRT alongside it.
-
-        `path` must be a file the user has pointed you at. The recording is
-        identified by content, so re-ingesting the same file — even renamed
-        or moved — returns the existing digest instead of paying twice.
-
-        Returns one of:
-            {video_id, status: "exists", digest: <full digest JSON>}
-            {video_id, job_id, status: "started", log_path}
-            {video_id, status: "blocked", reason}
-        """
-        return globals()["digest_local_recording"](
-            Path(path), title=title, blocking=False,
-        )
-
-    @mcp.tool()
-    def generate_panel(video_id: str) -> dict:
-        """Generate the panel discussion for a digested video. Non-
-        blocking: runs in a background thread. Poll with job_status
-        or just read_digest(id, "panel") after a couple of minutes.
-
-        Returns: {video_id, kind: "panel", status, job_key}.
-        """
-        return globals()["generate_panel"](video_id, blocking=False)
-
-    @mcp.tool()
-    def generate_takeaway(video_id: str) -> dict:
-        """Generate the takeaway synthesis for a digested video. Best
-        run after the panel exists so it can integrate panel critique.
-        Non-blocking; see generate_panel for shape."""
-        return globals()["generate_takeaway"](video_id, blocking=False)
-
-    @mcp.tool()
-    def generate_slides(video_id: str) -> dict:
-        """Generate the slide deck (.pptx) from cached frames for a
-        digested video. Non-blocking; see generate_panel for shape."""
-        return globals()["generate_slides"](video_id, blocking=False)
-
-    @mcp.tool()
-    def generate_audio(video_id: str, kind: str) -> dict:
-        """Render a digest/panel/takeaway to MP3 using the configured
-        TTS provider (macOS `say` or ElevenLabs). Non-blocking; poll
-        via job_status with kind=f"audio_{kind}".
-
-        kind: "digest" | "panel" | "takeaway".
-        Skip-if-exists: returns immediately if the mp3 is already on disk."""
-        return globals()["generate_audio"](video_id, kind, blocking=False)
-
-    @mcp.tool()
-    def mark_digest_read(digest_id: str) -> dict:
-        """Mark a digest as read. Use after surfacing a digest to the
-        user so future `list_digests(unread=True)` calls skip it.
-        Idempotent."""
-        return globals()["mark_digest_read"](digest_id)
-
-    @mcp.tool()
-    def mark_digest_unread(digest_id: str) -> dict:
-        """Mark a digest as unread. Idempotent."""
-        return globals()["mark_digest_unread"](digest_id)
-
-    # ---- Topic taxonomy + curation -----------------------------------
-
-    @mcp.tool()
-    def list_topics(min_digests: int = 1, limit: int = 50,
-                    source: str = "") -> list:
-        """List the topic taxonomy across the library.
-
-        Returns [{topic, n_digests, last_seen, sources: {llm, user}}],
-        sorted by digest count desc. Use to answer "what have I been
-        reading about?" and to pick a tag for list_digests(topic=...).
-
-        source: '' (union) | 'llm' | 'user'. Filter to one provenance
-        when you want to see only LLM-assigned vs only your manual tags.
-        """
-        return globals()["list_topics"](
-            min_digests=min_digests, limit=limit,
-            source=source or None,
-        )
-
-    @mcp.tool()
-    def tag_digest(digest_id: str, tags: list) -> dict:
-        """Add user tags to a digest. Idempotent. Kept separate from
-        LLM-assigned tags, so this never overwrites the auto-tagging.
-        Tags are normalized to lowercase-hyphen-separated."""
-        return globals()["tag_digest"](digest_id, tags)
-
-    @mcp.tool()
-    def untag_digest(digest_id: str, tags: list) -> dict:
-        """Remove user tags from a digest. LLM tags are not touched."""
-        return globals()["untag_digest"](digest_id, tags)
-
-    @mcp.tool()
-    def save_digest(digest_id: str) -> dict:
-        """Mark a digest as 'saved' (worth keeping / returning to).
-        Surfaces in list_digests(saved=True)."""
-        return globals()["save_digest"](digest_id)
-
-    @mcp.tool()
-    def unsave_digest(digest_id: str) -> dict:
-        """Remove the 'saved' flag."""
-        return globals()["unsave_digest"](digest_id)
-
-    @mcp.tool()
-    def dismiss_digest(digest_id: str) -> dict:
-        """Mark a digest as 'dismissed' so it's hidden from briefings.
-        list_digests(dismissed=False) excludes it by default."""
-        return globals()["dismiss_digest"](digest_id)
-
-    @mcp.tool()
-    def undismiss_digest(digest_id: str) -> dict:
-        """Remove the 'dismissed' flag."""
-        return globals()["undismiss_digest"](digest_id)
-
-    @mcp.tool()
-    def retag_digest(digest_id: str) -> dict:
-        """Re-run the LLM tagging step. Useful when the taxonomy has
-        grown — a digest tagged early can pick up tags introduced later."""
-        return globals()["retag_digest"](digest_id)
-
-    @mcp.tool()
-    def job_status(video_id: str, kind: str) -> dict:
-        """Check the status of a background generation job.
-
-        kind: "panel" | "takeaway" | "slides" | "audio_digest" |
-              "audio_panel" | "audio_takeaway"
-
-        Returns: {phase: "idle"|"running"|"done"|"error", elapsed?, error?}
-        """
-        return local_job_status(f"{video_id}:{kind}")
-
-    # ---- Subscriptions -------------------------------------------------
-
-    @mcp.tool()
-    def list_subscriptions() -> list:
-        """List subscribed YouTube channels."""
-        return globals()["list_subscriptions"]()
-
-    @mcp.tool()
-    def add_subscription(channel_url: str) -> dict:
-        """Subscribe to a YouTube channel. Accepts a full URL, a
-        youtube.com/@handle path, or a bare @handle. Idempotent."""
-        return globals()["add_subscription"](channel_url)
-
-    @mcp.tool()
-    def remove_subscription(channel_url: str) -> dict:
-        """Unsubscribe from a YouTube channel. Idempotent."""
-        return globals()["remove_subscription"](channel_url)
-
-    mcp.run(transport="stdio")
-    return 0
-
-
 def cmd_generate(args) -> int:
     """yt2md generate <id> <kind>: what every Generate button runs."""
     if args.kind.startswith("audio_"):
@@ -12896,8 +8901,8 @@ def cmd_generate(args) -> int:
 #
 # `yt2md engine` serves the library functions above as JSON to one client on
 # this machine. It holds no logic of its own: anything about digests, costs or
-# jobs belongs in the shared functions, so the app, the web reader, the CLI and
-# the MCP server can't disagree.
+# jobs belongs in the shared functions, so the app and the CLI can't
+# disagree.
 
 _ENGINE_SEEK = "yt2md:seek/"
 
@@ -12980,12 +8985,12 @@ def _engine_transcript(digest_id: str, window: float = 30.0) -> List[dict]:
 
 
 def _llm_state() -> dict:
-    """Which Claude connection a digest would use, and whether it costs money."""
+    """Which provider a digest would use, or why it can't run."""
     try:
-        name = select_backend().name
+        name = active_provider()
     except RuntimeError as e:
-        return {"ready": False, "backend": "", "metered": True, "reason": str(e)}
-    return {"ready": True, "backend": name, "metered": name == "api", "reason": ""}
+        return {"ready": False, "backend": "", "label": "", "reason": str(e)}
+    return {"ready": True, "backend": name, "label": PROVIDERS[name]["label"], "reason": ""}
 
 
 def _budget_message(action: str) -> str:
@@ -13017,12 +9022,11 @@ def estimate_new_digest(*, url: str = "", path: str = "", slides: bool = False) 
             raise ValueError("That isn't a link to a YouTube video")
     vid = out["video_id"]
     llm = _llm_state()
-    has_history = any(e.get("cost_usd") for e in read_llm_usage_log())
+    has_history = any(e.get("cost_usd") and e.get("video_id") for e in _provider_usage()[1])
     out.update(
         exists=(get_data_dir() / "digests" / vid / "digest.md").exists(),
         running=local_job_status(f"{vid}:digest")["phase"] == "running",
-        est_usd=(estimate_video_cost_usd(batched=False, slides=slides)
-                 if llm["metered"] else 0.0),
+        est_usd=estimate_video_cost_usd(batched=False, slides=slides),
         basis="your past videos" if has_history else "a typical video",
         llm=llm,
         blocked=_budget_message(f"digest {vid}"),
@@ -13079,22 +9083,26 @@ def _engine_schedule() -> dict:
 
 
 def _engine_settings() -> dict:
-    key = os.environ.get("ANTHROPIC_API_KEY") or ""
     s = effective_settings()
     return {
-        "values": {k: s.get(k) for k in (*USER_SETTING_KEYS, "claude_code_vision")},
+        "values": {k: s.get(k) for k in USER_SETTING_KEYS},
         "choices": SETTING_CHOICES,
-        "api_key": f"{key[:7]}…{key[-4:]}" if len(key) > 20 else ("set" if key else ""),
+        "model_options": model_options(),
+        "prices": prices_note(_provider_usage()[0]),
+        "saving": saving_note(),
+        "api_keys": [{
+            "id": code, "label": p["label"], "saved": mask_key(provider_key(code)),
+            "placeholder": p["key_hint"], "key_url": p["key_url"],
+            "note": key_cost_note(code),
+        } for code, p in PROVIDERS.items()],
         "data_dir": str(get_data_dir()),
         "llm": _llm_state(),
     }
 
 
 def _engine_setup() -> dict:
-    # The Claude rows come from the setup page's own snapshot.
     js = find_tool("js")
     return {
-        "claude": claude_setup_snapshot(),
         "llm": _llm_state(),
         "tools": [
             {"name": n, "path": (find_tool(n) or [""])[0], "needed_for": why}
@@ -13146,6 +9154,7 @@ def _engine_snapshot() -> dict:
         "unread": sum(1 for name in shown if name not in read),
         "jobs": jobs,
         "polling": poll_is_running(),
+        "model_change": unseen_model_change(),
     }
     return {"rev": digest(out), **out}
 
@@ -13378,28 +9387,27 @@ def create_engine_app(token: str):
         update_settings(body())
         return jsonify(_engine_settings())
 
+    @app.post("/settings/refresh-prices")
+    def refresh_prices():
+        refresh_catalog()
+        note_model_changes()
+        return jsonify(_engine_settings())
+
+    @app.post("/model-change/seen")
+    def model_change_seen():
+        mark_model_changes_seen()
+        return jsonify(ok=True)
+
     @app.post("/settings/api-key")
     def api_key():
-        err = save_api_key(str(body().get("key", "")))
+        b = body()
+        err = save_api_key(str(b.get("provider", "")), str(b.get("key", "")))
         if err:
             raise ValueError(err)
         return jsonify(_engine_settings())
 
     @app.get("/setup")
     def setup():
-        return jsonify(_engine_setup())
-
-    @app.post("/setup/claude/<action>")
-    def setup_claude(action):
-        if action == "logout":
-            rc, out = claude_logout()
-            err = out[:200] if rc else None
-        elif action in ("install", "login"):
-            err = {"install": start_install_job, "login": start_login_job}[action]()
-        else:
-            raise LookupError("No such action")
-        if err:
-            raise ValueError(err)
         return jsonify(_engine_setup())
 
     @app.get("/activity")
@@ -13412,6 +9420,35 @@ def create_engine_app(token: str):
         return jsonify(budget_status())
 
     return app
+
+
+def _keep_prices_fresh() -> None:
+    """Read the pricing pages daily for as long as the app is open."""
+    import time as _t
+    while True:
+        refresh_old_catalog()
+        _refresh_stale_billing()
+        try:
+            note_model_changes()  # an announced price can start on any day
+        except Exception as e:
+            print(f"[yt2md] couldn't note a model change: {e}", file=sys.stderr)
+        _t.sleep(3600)
+
+
+def _refresh_stale_billing() -> None:
+    """Work out rates from real billing if that was last done over a week
+    ago. Does nothing without an Admin key, and never fails the caller."""
+    import time as _t
+    try:
+        if not _admin_api_key():
+            return
+        cache = _pricing_cache_path()
+        done_at = (json.loads(cache.read_text()).get("_calibrated_at_epoch", 0)
+                   if cache.exists() else 0)
+        if _t.time() - done_at > 7 * 86400:
+            calibrate_pricing_from_billing()
+    except Exception as e:
+        print(f"[yt2md] couldn't refresh prices: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 def cmd_engine(args) -> int:
@@ -13435,10 +9472,10 @@ def cmd_engine(args) -> int:
         "data_dir": str(get_data_dir()),
     }), file=handshake_out, flush=True)
 
-    claude_probe_login_state()
     if not args.no_scheduler:
         _cleanup_legacy_launchd()
         start_scheduler()
+        threading.Thread(target=_keep_prices_fresh, daemon=True).start()
     if args.exit_with_parent:
         def _watch_parent():
             while sys.stdin.buffer.read(4096):
@@ -13455,7 +9492,7 @@ def cmd_engine(args) -> int:
 # ---- subcommand dispatcher ----
 
 def _subcommand_main(argv: List[str]) -> int:
-    """Handle yt2md {watch,serve} ..."""
+    """Handle yt2md <subcommand> ..."""
     ap = argparse.ArgumentParser(prog="yt2md", description="yt2md subcommands")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -13484,29 +9521,10 @@ def _subcommand_main(argv: List[str]) -> int:
                             help="Also build slide decks (adds vision cost)")
     playlist_p.set_defaults(func=cmd_playlist)
 
-    serve = sub.add_parser("serve", help="Start a local web reader (also runs the in-process scheduler)")
-    serve.add_argument("--port", type=int, default=7682, help="Port (default: 7682)")
-    serve.add_argument("--host", default="127.0.0.1",
-                       help="Bind address (default: 127.0.0.1, localhost only). "
-                            "Pass 0.0.0.0 to make the library reachable from "
-                            "other devices on the same Wi-Fi (e.g. listen to "
-                            "MP3s on a phone). Exposes the whole library to "
-                            "anyone on your network — only do this on trusted Wi-Fi.")
-    serve.add_argument("--no-browser", action="store_true",
-                       help="Don't auto-open a browser tab on start")
-    serve.set_defaults(func=cmd_serve)
-
     doctor = sub.add_parser("doctor", help="Check prerequisites and config; print a punch list")
     doctor.set_defaults(func=cmd_doctor)
 
-    mcp_parser = sub.add_parser(
-        "mcp",
-        help="Run the MCP server (stdio). Wire into Claude Desktop / Claude Code "
-             "to give an agent access to the library.",
-    )
-    mcp_parser.set_defaults(func=cmd_mcp)
-
-    # ---- Library query/ingest CLI (same surface as the MCP tools) ----
+    # ---- Library query/ingest CLI ----
     list_p = sub.add_parser("list", help="List digests in the library")
     list_p.add_argument("--channel", default="", help="Substring match on channel name")
     list_p.add_argument("--since", default="", help='ISO date "YYYY-MM-DD"')
@@ -13568,8 +9586,7 @@ def _subcommand_main(argv: List[str]) -> int:
                       help="Window end in seconds")
     tr_p.add_argument("--max-chars", type=int, dest="max_chars",
                       default=0,
-                      help="Truncate at N chars (default: 0 = no limit; "
-                           "the MCP tool caps itself, the CLI shouldn't)")
+                      help="Truncate at N chars (default: 0 = no limit)")
     tr_p.add_argument("--json", action="store_true", help="Emit JSON")
     tr_p.set_defaults(func=cmd_transcript)
 
@@ -13620,17 +9637,6 @@ def _subcommand_main(argv: List[str]) -> int:
     topics_p.add_argument("--json", action="store_true", help="Emit JSON")
     topics_p.set_defaults(func=cmd_topics)
 
-    proj_p = sub.add_parser(
-        "project-instructions",
-        help="Render Custom Instructions for a per-channel Claude Project "
-             "scoped to one channel's library via the yt2md MCP tools",
-    )
-    proj_p.add_argument("--channel", default="",
-                        help="Channel name (case-insensitive substring, "
-                             "must match exactly one channel that has at "
-                             "least one digest). Omit to list known channels.")
-    proj_p.set_defaults(func=cmd_project_instructions)
-
     retro_p = sub.add_parser(
         "retrofit-topics",
         help="Tag any digest in the library that doesn't have LLM topics yet "
@@ -13646,8 +9652,8 @@ def _subcommand_main(argv: List[str]) -> int:
 
     refresh_p = sub.add_parser(
         "refresh-pricing",
-        help="Recalibrate the model price table from your actual Anthropic "
-             "billing (Admin API) and cache it",
+        help="Read the providers' pricing pages again (done daily by the app) "
+             "and, with an Admin key, compare with your Anthropic billing",
     )
     refresh_p.add_argument("--lookback", type=int, default=14, metavar="DAYS",
                            help="Billing window to derive rates from (default: 14)")
@@ -13708,15 +9714,19 @@ def main():
 def _main():
     _prepare_tool_path()
     # Subcommand dispatch — short-circuit the single-video flow when the user
-    # invokes yt2md watch / serve / doctor.
+    # invokes yt2md watch / doctor / list / …
     if len(sys.argv) > 1 and sys.argv[1] in (
-        "watch", "playlist", "serve", "doctor", "mcp",
+        "watch", "playlist", "doctor",
         "list", "read", "search", "digest", "local", "topics", "retrofit-topics",
         "transcript", "export",
-        "project-instructions", "refresh-pricing", "generate", "engine",
+        "refresh-pricing", "generate", "engine",
     ):
         load_env_files()
         sys.exit(_subcommand_main(sys.argv[1:]))
+    if len(sys.argv) > 1 and sys.argv[1] in ("serve", "mcp", "project-instructions"):
+        # Otherwise these would be taken for the name of a video file.
+        sys.exit(f"`yt2md {sys.argv[1]}` has been removed. Use the Mac app, or the "
+                 "command line (`yt2md --help`).")
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video", help="Input MP4 file path OR a YouTube URL (auto-downloads mp4 + SRT)")
@@ -13737,7 +9747,7 @@ def _main():
     ap.add_argument("--slide-classifier-model",
                     default=os.environ.get("YT2MD_SLIDE_CLASSIFIER_MODEL"),
                     help="Vision model for the slide-classification step (default: "
-                         "claude-haiku-4-5-20251001 — cheap and accurate enough for the task).")
+                         "the provider's small, cheap one).")
     ap.add_argument("--deck", nargs="?", const="__default__", default=None, metavar="PATH",
                     help="Override the slides output path (default: <digest_dir>/slides.pptx).")
     ap.add_argument("--deck-only", action="store_true",
@@ -13746,17 +9756,17 @@ def _main():
                     help="Disable vision-based frame picking for the digest. Cheaper but the "
                          "frames may be less illustrative.")
     ap.add_argument("--no-panel", action="store_true",
-                    help="Skip the panel-of-experts discussion (saves ~1 Opus call per video). "
+                    help="Skip the panel-of-experts discussion (the most expensive call per video). "
                          "Distillation will still run but without panel-informed confidence tags.")
     ap.add_argument("--no-takeaway", action="store_true",
                     help="Skip the takeaway step (synthesis prose) appended to digest.md.")
     ap.add_argument("--no-tagging", action="store_true",
-                    help="Skip the LLM topic-tagging step. Tags drive the agent API's "
+                    help="Skip the LLM topic-tagging step. Tags drive the library's "
                          "topic filter; skip when iterating on the pipeline locally.")
     ap.add_argument("--source", choices=("oneoff", "subscription", "meta", "playlist", "local"),
                     default="oneoff",
                     help="Provenance tag stamped into digest_meta. Defaults to 'oneoff' "
-                         "(direct CLI / one-off web route). The watch run loop passes "
+                         "(direct CLI / the app's Add page). The watch run loop passes "
                          "'subscription'; meta-digest runs pass 'meta'; `yt2md playlist` backfills pass 'playlist'; "
                          "`yt2md local` passes 'local'.")
     ap.add_argument("--title", default="",
@@ -13767,17 +9777,16 @@ def _main():
                          "'as of' framing in the takeaway prompt. Defaults to the "
                          "file's mtime. Ignored for YouTube URLs.")
     ap.add_argument("--digest-model",
-                    default=os.environ.get("YT2MD_DIGEST_MODEL") or "claude-sonnet-4-6",
-                    help="Claude model for the digest (default: claude-sonnet-4-6). "
-                         "Use claude-opus-4-7 for the highest-quality summarization.")
+                    default=os.environ.get("YT2MD_DIGEST_MODEL"),
+                    help="Model for the digest, from the provider in use "
+                         "(default: the one in Settings, else the recommended one).")
     ap.add_argument("--panel-model",
-                    default=os.environ.get("YT2MD_PANEL_MODEL") or DEFAULT_PANEL_MODEL,
-                    help=f"Claude model for the panel discussion (default: {DEFAULT_PANEL_MODEL}). "
+                    default=os.environ.get("YT2MD_PANEL_MODEL"),
+                    help="Model for the panel discussion; same default. "
                          "Multi-perspective synthesis benefits from a stronger model.")
     ap.add_argument("--takeaway-model",
-                    default=os.environ.get("YT2MD_TAKEAWAY_MODEL") or DEFAULT_TAKEAWAY_MODEL,
-                    help=f"Claude model for the takeaway step (default: "
-                         f"{DEFAULT_TAKEAWAY_MODEL}).")
+                    default=os.environ.get("YT2MD_TAKEAWAY_MODEL"),
+                    help="Model for the takeaway step; same default.")
     ap.add_argument("--scene-threshold", type=float, default=0.2,
                     help="Scene-detection sensitivity, 0.1=lots of frames, 0.5=only major changes (default: 0.2)")
     ap.add_argument("--interval", type=float, default=20.0,
@@ -13831,6 +9840,18 @@ def _main():
     do_digest = not args.deck_only
     if do_digest:
         ensure_api_key()
+        provider = active_provider()
+        refresh_old_catalog([provider], days=7, timeout=5)
+        changed = note_model_changes()
+        if changed:
+            print(f"[yt2md] {changed}", file=sys.stderr)
+        for role in ("digest", "panel", "takeaway"):
+            wanted = getattr(args, f"{role}_model")
+            model = model_for(role, provider, wanted)
+            if wanted and model != wanted:
+                print(f"[!] {wanted} isn't a {PROVIDERS[provider]['label']} model; "
+                      f"using {model} for the {role}.")
+            setattr(args, f"{role}_model", model)
         # Budget gate (worker side): covers direct `yt2md <url>` and the
         # subprocesses spawned by digest_video / the scheduler. Checked once at
         # the start of the pipeline, never mid-run, so a started digest always
@@ -13928,9 +9949,9 @@ def _main():
                 print(f"      srt: {srt_path} (lang: {source_lang})")
         video_title = args.title or title_from_filename(video_path)
         upload_date = args.upload_date or None
-        # A staged recording is served back by the reader, so its timestamps
-        # can deep-link into the local MP4. A loose file digested in place
-        # isn't reachable over HTTP — leave the links as plain text.
+        # The app plays a staged recording, so its timestamps can link into
+        # the local MP4. A loose file digested in place isn't in the library
+        # — leave its timestamps as plain text.
         if is_local_video_id(video_path.stem):
             video_url = local_media_url(video_path.stem)
 
@@ -13956,12 +9977,7 @@ def _main():
 
     # Frame extraction is needed only when building slides OR when vision
     # picking is enabled (to supply the frame pool for vision_pick_frames).
-    # Compute vision capability now so we can decide before spawning ffmpeg.
-    _vision_backend_for_gate = select_backend(for_vision=True)
-    _vision_capable = getattr(_vision_backend_for_gate, "vision_supported", False)
-    need_frames = has_video and (
-        deck_path is not None or (not args.no_vision and _vision_capable)
-    )
+    need_frames = has_video and (deck_path is not None or not args.no_vision)
 
     workdir = Path(tempfile.mkdtemp(prefix="v2d_"))
     scene_dir = workdir / "scene"
@@ -14029,24 +10045,22 @@ def _main():
             )
             if slide_classify_enabled and len(deck_frames) > _GRID_CELLS:
                 try:
-                    classifier_backend = select_backend(for_vision=True)
-                    if getattr(classifier_backend, "vision_supported", False):
-                        _classify_t0 = _time.monotonic()
-                        deck_frames = classify_slides_via_grids(
-                            deck_frames,
-                            backend=classifier_backend,
-                            model=(args.slide_classifier_model
-                                   or settings.get("slide_classifier_model")
-                                   or "claude-haiku-4-5-20251001"),
-                            workdir=workdir,
-                            log_video_id=video_path.stem,
-                        )
-                        timings["slide_classify"] = round(
-                            _time.monotonic() - _classify_t0, 3,
-                        )
-                        print(f"      slides: vision-classified → "
-                              f"{len(deck_frames)} kept "
-                              f"({timings['slide_classify']}s)")
+                    classifier_backend = select_backend()
+                    _classify_t0 = _time.monotonic()
+                    deck_frames = classify_slides_via_grids(
+                        deck_frames,
+                        backend=classifier_backend,
+                        model=model_for("classifier", classifier_backend.name,
+                                        args.slide_classifier_model),
+                        workdir=workdir,
+                        log_video_id=video_path.stem,
+                    )
+                    timings["slide_classify"] = round(
+                        _time.monotonic() - _classify_t0, 3,
+                    )
+                    print(f"      slides: vision-classified → "
+                          f"{len(deck_frames)} kept "
+                          f"({timings['slide_classify']}s)")
                 except Exception as e:
                     print(f"      slides: classification skipped "
                           f"({type(e).__name__}: {e}); using pHash dedup only.")
@@ -14064,7 +10078,7 @@ def _main():
             images_dir = digest_path.parent / f"{digest_path.stem}_images"
             backend = select_backend()
             log_video_id = video_path.stem
-            print(f"[+] Generating digest with {args.digest_model} via {backend.name} backend -> {digest_path}")
+            print(f"[+] Generating digest with {args.digest_model} via {PROVIDERS[backend.name]['label']} -> {digest_path}")
             _digest_t0 = _time.monotonic()
             digest, usage = generate_digest(
                 segments, video_title or video_path.stem, args.digest_model,
@@ -14086,41 +10100,31 @@ def _main():
 
             vision_picks = None
             if has_video and not args.no_vision:
-                # Vision routing: even if the text/parse backend is PTY (no
-                # vision), select_backend(for_vision=True) will return the API
-                # backend if a key is available — hybrid mode without a separate
-                # user setting. Falls back to timestamp-based picks otherwise.
-                vision_backend = select_backend(for_vision=True)
-                if not getattr(vision_backend, "vision_supported", False):
-                    print(f"[+] Vision skipped — {vision_backend.name} backend has vision disabled "
-                          "(timestamp-based picks will be used).")
-                else:
-                    print(f"[+] Vision-picking frames with {args.digest_model} via {vision_backend.name}...")
-                    _vision_t0 = _time.monotonic()
-                    try:
-                        vision_picks, v_usage = vision_pick_frames(
-                            digest, frames, duration, args.digest_model,
-                            segments=segments, backend=vision_backend,
-                        )
-                        v_log_entry = record_llm_usage(
-                            video_id=log_video_id, kind="vision_pick",
-                            model=args.digest_model,
-                            backend_name=vision_backend.name, usage=v_usage,
-                        )
-                        timings["vision"] = round(_time.monotonic() - _vision_t0, 3)
-                        print(f"      vision-selected {len(vision_picks)}/{len(digest.topics)} topics  |  "
-                              f"input: {v_usage.input_tokens} tokens  |  "
-                              f"output: {v_usage.output_tokens} tokens  |  "
-                              f"cost: ${v_log_entry['cost_usd']:.4f}")
-                    except Exception as e:
-                        # Anything from the vision call — VisionUnsupported,
-                        # auth errors, rate limits, network blips — should
-                        # NOT kill the pipeline. Digest is the load-bearing
-                        # artifact; timestamp-based frame picks are a fine
-                        # fallback and slides.pptx / panel / takeaway still
-                        # generate cleanly.
-                        print(f"      vision skipped ({type(e).__name__}: {e}); "
-                              "falling back to timestamp picks.")
+                print(f"[+] Vision-picking frames with {args.digest_model}...")
+                _vision_t0 = _time.monotonic()
+                try:
+                    vision_picks, v_usage = vision_pick_frames(
+                        digest, frames, duration, args.digest_model,
+                        segments=segments, backend=backend,
+                    )
+                    v_log_entry = record_llm_usage(
+                        video_id=log_video_id, kind="vision_pick",
+                        model=args.digest_model,
+                        backend_name=backend.name, usage=v_usage,
+                    )
+                    timings["vision"] = round(_time.monotonic() - _vision_t0, 3)
+                    print(f"      vision-selected {len(vision_picks)}/{len(digest.topics)} topics  |  "
+                          f"input: {v_usage.input_tokens} tokens  |  "
+                          f"output: {v_usage.output_tokens} tokens  |  "
+                          f"cost: ${v_log_entry['cost_usd']:.4f}")
+                except Exception as e:
+                    # Anything from the vision call — auth errors, rate
+                    # limits, network blips — should NOT kill the pipeline.
+                    # Digest is the load-bearing artifact; timestamp-based
+                    # frame picks are a fine fallback and slides.pptx / panel /
+                    # takeaway still generate cleanly.
+                    print(f"      vision skipped ({type(e).__name__}: {e}); "
+                          "falling back to timestamp picks.")
 
             write_markdown_digest(
                 digest, frames, duration, digest_path, images_dir, vision_picks,
@@ -14192,11 +10196,11 @@ def _main():
             except Exception as _e:
                 print(f"      [warn] couldn't record digest_meta: {_e}")
 
-            # Topic tagging (Haiku, ~$0.001). Best-effort: a failure here
+            # Topic tagging (~$0.001). Best-effort: a failure here
             # just leaves `topics` empty in metadata.json; can be
             # backfilled later via `yt2md retrofit-topics`.
             if not args.no_tagging:
-                print("[+] Tagging topics with Haiku...")
+                print("[+] Tagging topics...")
                 try:
                     tag_result = tag_digest_via_llm(video_path.stem)
                     tags_str = ", ".join(tag_result["tags"]) or "(none)"
@@ -14315,15 +10319,14 @@ def _main():
 
         # Print a human-readable cost summary above the structured line.
         if costs_by_kind:
-            print(f"\nCost summary (backend: {backend_used}):")
+            print(f"\nCost summary (provider: {backend_used}):")
             for kind in ("digest", "vision_pick", "panel", "takeaway",
                          "slide_classifier", "validation"):
                 if kind in costs_by_kind:
                     print(f"  {kind:18s} ${costs_by_kind[kind]:.4f}")
-            note = " (subscription — no per-call billing)" if backend_used == "claude-code" else ""
-            print(f"  {'TOTAL':18s} ${total_cost:.4f}{note}")
+            print(f"  {'TOTAL':18s} ${total_cost:.4f}")
 
-        # Structured one-line summary parsed by the web reaper. Keep this on
+        # Structured one-line summary parsed when the job is settled. Keep this on
         # one line and as the LAST thing printed on success.
         summary = {
             "source_lang": source_lang,

@@ -124,12 +124,14 @@ Write-Ok "yt2md installed"
 Write-Heading "Done"
 Write-Host ""
 Write-Host "  Run " -NoNewline
-Write-Host "yt2md serve" -ForegroundColor Cyan -NoNewline
-Write-Host " to start the local reader."
+Write-Host 'yt2md digest "<YouTube link>" --wait' -ForegroundColor Cyan -NoNewline
+Write-Host " to digest a video."
 Write-Host ""
-Write-Host "  First run opens a setup page in your browser asking for either:"
-Write-Host "    - an Anthropic API key  (https://console.anthropic.com/settings/keys), or"
-Write-Host "    - a Claude.ai Pro/Max login via the bundled Claude Code sandbox."
+Write-Host "  The first run asks for an API key from any one of these. The provider"
+Write-Host "  bills you for each digest."
+Write-Host "    - Anthropic      https://console.anthropic.com/settings/keys"
+Write-Host "    - OpenAI         https://platform.openai.com/api-keys"
+Write-Host "    - Google Gemini  https://aistudio.google.com/apikey"
 Write-Host ""
 Write-Host "  Re-run this irm | iex command to upgrade yt2md to the latest version." -ForegroundColor DarkGray
 Write-Host ""

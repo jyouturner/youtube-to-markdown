@@ -117,13 +117,12 @@ pub struct Backfill {
 
 #[derive(Default)]
 pub struct Edits {
-    pub api_key: TextEdit,
+    /// One box per provider, in the order of `settings.api_keys`.
+    pub keys: [TextEdit; 3],
     pub voice: TextEdit,
     pub rate: TextEdit,
     pub eleven_voice: TextEdit,
     pub eleven_model: TextEdit,
-    pub digest_model: TextEdit,
-    pub panel_model: TextEdit,
 }
 
 pub struct App {
@@ -170,7 +169,9 @@ pub struct App {
     pub settings: Value,
     pub setup: Value,
     pub edits: Edits,
-    pub saving_key: bool,
+    pub saving_key: Option<usize>,
+    pub checking_prices: bool,
+    model_change: String,
     pub select: Option<&'static str>,
     pub login_item: Option<bool>,
 
@@ -219,7 +220,9 @@ impl App {
             settings: Value::Null,
             setup: Value::Null,
             edits: Edits::default(),
-            saving_key: false,
+            saving_key: None,
+            checking_prices: false,
+            model_change: String::new(),
             select: None,
             login_item: None,
             notice: None,
@@ -307,14 +310,13 @@ impl App {
         let of = |key: &str| {
             TextEdit::new(v.get(key).map_or(String::new(), |x| x.as_str().map_or_else(|| x.to_string(), str::to_owned)))
         };
+        let keys = std::mem::take(&mut self.edits.keys);
         self.edits = Edits {
-            api_key: TextEdit::new(""),
+            keys,
             voice: of("tts_voice"),
             rate: of("tts_rate"),
             eleven_voice: of("elevenlabs_voice_id"),
             eleven_model: of("elevenlabs_model"),
-            digest_model: of("digest_model"),
-            panel_model: of("panel_model"),
         };
     }
 
@@ -333,6 +335,9 @@ impl App {
             self.library_rev = rev;
             self.refresh_library();
         }
+        if let Some(change) = v.get("model_change").filter(|c| !c.is_null()) {
+            self.model_changed(change);
+        }
         let jobs: Vec<Job> = list(v, "jobs").iter().map(Job::from).collect();
         let ended: Vec<Job> = if self.jobs_seen {
             let was_running = |id| self.jobs.iter().any(|j| j.id == id && j.running());
@@ -348,6 +353,22 @@ impl App {
         if self.route == Route::Activity {
             self.load_activity();
         }
+    }
+
+    /// Says once that a recommended model has changed, and what that does to the cost.
+    fn model_changed(&mut self, change: &Value) {
+        if self.model_change == st(change, "id") {
+            return;
+        }
+        self.model_change = st(change, "id").to_owned();
+        let text = st(change, "text").to_owned();
+        if self.handle.is_some() && !rune_notify::app_focused() && rune_notify::available() {
+            let note = rune_notify::Notification::new("models", "yt2md changed a model").body(text.clone()).info("settings", "1");
+            let _ = rune_notify::post(&note);
+        }
+        self.tell(text, Tone::Good, None);
+        self.fill("/settings", |s| &mut s.settings);
+        self.post("/model-change/seen", obj([]), |_, _| {});
     }
 
     fn job_ended(&mut self, job: &Job) {
@@ -1014,50 +1035,40 @@ impl App {
         });
     }
 
-    pub fn save_key(&mut self) {
-        let key = self.edits.api_key.text.trim().to_owned();
-        if key.is_empty() || self.saving_key {
+    /// Reads the providers' pricing pages again.
+    pub fn check_prices(&mut self) {
+        if std::mem::replace(&mut self.checking_prices, true) {
             return;
         }
-        self.saving_key = true;
-        self.post("/settings/api-key", obj([("key", Value::from(key))]), |s, r| {
-            s.saving_key = false;
+        self.post("/settings/refresh-prices", obj([]), |s, r| {
+            s.checking_prices = false;
             match r {
-                Ok(v) => {
-                    s.settings = v;
-                    s.edits.api_key = TextEdit::new("");
-                    s.tell("API key saved", Tone::Good, None);
-                    s.fill("/setup", |s| &mut s.setup);
-                }
+                Ok(v) => s.settings = v,
                 Err(e) => s.fail(e),
             }
         });
     }
 
-    pub fn claude(&mut self, action: &'static str) {
-        self.post(format!("/setup/claude/{action}"), obj([]), |s, r| match r {
-            Ok(v) => {
-                s.setup = v;
-                s.watch_setup();
+    /// Checks and saves the key typed for one provider, numbered as in `settings.api_keys`.
+    pub fn save_key(&mut self, i: usize) {
+        let key = self.edits.keys[i].text.trim().to_owned();
+        let Some(provider) = list(&self.settings, "api_keys").get(i).map(|p| st(p, "id").to_owned()) else { return };
+        if key.is_empty() || self.saving_key.is_some() {
+            return;
+        }
+        self.saving_key = Some(i);
+        let body = obj([("provider", Value::from(provider)), ("key", Value::from(key))]);
+        self.post("/settings/api-key", body, move |s, r| {
+            s.saving_key = None;
+            match r {
+                Ok(v) => {
+                    s.settings = v;
+                    s.edits.keys[i] = TextEdit::new("");
+                    s.tell("API key saved", Tone::Good, None);
+                    s.fill("/setup", |s| &mut s.setup);
+                }
+                Err(e) => s.fail(e),
             }
-            Err(e) => s.fail(e),
-        });
-    }
-
-    /// While Claude Code installs or signs in, look again every two seconds.
-    pub fn watch_setup(&mut self) {
-        let busy = self.setup.get("claude").is_some_and(|c| flag(c, "install_running") || flag(c, "login_running"));
-        let (true, Some(handle)) = (busy && self.route == Route::Setup, self.handle.clone()) else { return };
-        let _ = rune::task::spawn("setup watch", move || {
-            std::thread::sleep(Duration::from_secs(2));
-            handle.update(|s, _| {
-                s.get("/setup", |s, r| {
-                    if let Ok(v) = r {
-                        s.setup = v;
-                        s.watch_setup();
-                    }
-                });
-            });
         });
     }
 

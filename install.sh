@@ -99,11 +99,13 @@ else
 fi
 ok "yt2md installed at $(command -v yt2md 2>/dev/null || echo "(uv tool dir)")"
 
-# Done. Print the next step prominently — `yt2md serve` is the entry point.
+# Done. Print the next step prominently.
 heading "Done"
-printf "\n  Run %s%syt2md serve%s to start the local reader.\n\n" \
+printf "\n  Run %s%syt2md digest \"<YouTube link>\" --wait%s to digest a video.\n\n" \
     "$BOLD" "$CYAN" "$RESET"
-printf "  First run opens a setup page in your browser asking for either:\n"
-printf "    • an Anthropic API key  (https://console.anthropic.com/settings/keys), or\n"
-printf "    • a Claude.ai Pro/Max login via the bundled Claude Code sandbox.\n\n"
+printf "  The first run asks for an API key from any one of these. The provider\n"
+printf "  bills you for each digest.\n"
+printf "    • Anthropic      https://console.anthropic.com/settings/keys\n"
+printf "    • OpenAI         https://platform.openai.com/api-keys\n"
+printf "    • Google Gemini  https://aistudio.google.com/apikey\n\n"
 printf "  ${DIM}Re-run this curl-bash command to upgrade yt2md to the latest version.${RESET}\n\n"

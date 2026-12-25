@@ -84,7 +84,7 @@ fn budget(s: &App, k: &Kit) -> El {
     let spent = num_opt(b, "month_to_date_usd").map_or("Unknown".to_owned(), usd);
     let from = match st(b, "source") {
         "" => String::new(),
-        "billing" => " (from Anthropic billing)".to_owned(),
+        "billing" => " (Anthropic billing, plus this Mac's log for other providers)".to_owned(),
         _ => " (from this Mac's usage log)".to_owned(),
     };
     col()

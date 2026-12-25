@@ -13,16 +13,15 @@ pub fn view(s: &App, k: &Kit) -> El {
     c = c.child(if ready {
         Callout::success()
             .title("Ready to digest videos")
-            .description(v.get("llm").map_or(String::new(), |l| format!("Using {}.", backend_name(st(l, "backend")).replacen("The", "the", 1))))
+            .description(v.get("llm").map_or(String::new(), |l| format!("Using {}.", st(l, "label"))))
             .build(k)
     } else {
         Callout::warning()
-            .title("yt2md needs Claude to write digests")
-            .description("Use an Anthropic API key, which is billed per digest, or your Claude subscription through Claude Code.")
+            .title("yt2md needs an AI provider to write digests")
+            .description("Add an API key from Anthropic, OpenAI or Google Gemini. One is enough. The provider bills you for each digest.")
             .build(k)
     });
-    c = c.child(col().w_full().gap(10.0).child(heading(k, "Anthropic API key")).child(settings::key_field(s, k)));
-    c = c.child(claude(v, k));
+    c = c.child(col().w_full().gap(14.0).child(heading(k, "API keys")).child(settings::key_fields(s, k)));
     let tools = list(v, "tools").iter().map(|t| {
         let path = st(t, "path");
         let found = !path.is_empty();
@@ -40,49 +39,4 @@ pub fn view(s: &App, k: &Kit) -> El {
         c = c.child(row().child(button(k, "setup-done", "Go to the library", ButtonVariant::Contrast, |s, _| s.go(Route::Library))));
     }
     scrolling("setup", c)
-}
-
-pub fn backend_name(id: &str) -> &str {
-    match id {
-        "auto" => "Whichever is ready",
-        "api" => "The Anthropic API",
-        "claude-code" => "Claude Code",
-        "claude-code-pty" => "Claude Code, on your subscription",
-        other => other,
-    }
-}
-
-fn claude(v: &rune_json::Value, k: &Kit) -> El {
-    let Some(c) = v.get("claude") else { return rune::el() };
-    let (installing, signing) = (flag(c, "install_running"), flag(c, "login_running"));
-    let mut head = row().w_full().gap(10.0).items_center();
-    let status = if installing {
-        "Installing"
-    } else if signing {
-        "Finish signing in, in your browser"
-    } else if !flag(c, "installed") {
-        "Not installed for yt2md"
-    } else if flag(c, "logged_in") {
-        "Installed and signed in"
-    } else {
-        "Installed, not signed in"
-    };
-    head = head.child(stretch(note(k, status)));
-    if installing || signing {
-        head = head.child(Spinner::new().size(14.0).build(k));
-    } else if !flag(c, "installed") {
-        head = head.child(button(k, "claude-install", "Install", ButtonVariant::Neutral, |s, _| s.claude("install")));
-    } else if flag(c, "logged_in") {
-        head = head.child(button(k, "claude-logout", "Sign out", ButtonVariant::Ghost, |s, _| s.claude("logout")));
-    } else {
-        head = head.child(button(k, "claude-login", "Sign in", ButtonVariant::Neutral, |s, _| s.claude("login")));
-    }
-    let mut out = col().w_full().gap(10.0).child(heading(k, "Claude Code")).child(head);
-    for key in ["install_error", "login_error"] {
-        let why = st(c, key);
-        if !why.is_empty() {
-            out = out.child(Callout::danger().title(if key == "install_error" { "Installing failed" } else { "Signing in failed" }).description(why).build(k));
-        }
-    }
-    out
 }

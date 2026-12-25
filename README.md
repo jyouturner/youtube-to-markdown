@@ -1,18 +1,15 @@
 # yt2md — Read YouTube without watching
 
-A local web app that turns long YouTube videos into something you can
-actually consume in a few minutes. Paste a URL or subscribe to channels;
-yt2md downloads the video, transcribes it, and generates four useful
-artifacts for each one — accessible from a tab-bar at the top of every
-page:
+A Mac app and command-line tool that turn long YouTube videos into
+something you can actually consume in a few minutes. Paste a URL or
+subscribe to channels; yt2md downloads the video, transcribes it, and
+generates four useful artifacts for each one:
 
 ### Digest
 
 Topic-segmented summary of what the video says, with the most
 representative slide / frame embedded under each topic. Click any
 timestamp to jump straight to that moment in the original video.
-
-<img src="docs/img/digest.jpg" alt="Digest viewer showing the tab-bar (View digest highlighted), the video title, a Watch on YouTube link, the overview, and the first topic with an embedded slide" width="720">
 
 ### Panel discussion
 
@@ -22,16 +19,12 @@ brain talk, an SRE for an operations talk, etc.) push back on what the
 speaker glossed over, bring contrary readings, and connect to adjacent
 ideas.
 
-<img src="docs/img/panel.jpg" alt="Panel discussion view introducing four named panelists chosen specifically for the video's subject — a memory neuroscientist, a distributed systems engineer, an ML continual-learning researcher, and a staff SRE — followed by the moderator's opening framing question" width="720">
-
 ### Takeaway
 
 A 1–3 paragraph synthesis written like a friend telling you what they
 got out of the talk. Integrates the panel's pushback into a single
 bottom-line read, with inline timestamp links to specific moments
 worth verifying.
-
-<img src="docs/img/takeaway.jpg" alt="Takeaway viewer showing the synthesis prose with inline clickable timestamps grounding specific claims in the source video" width="720">
 
 ### Slides
 
@@ -43,13 +36,22 @@ becomes ~25–40 slides instead of hundreds of stills.
 ---
 
 Everything runs on your machine — your videos, your transcripts, your
-markdown. The only thing that leaves is the prompts sent to Claude.
+markdown. The only thing that leaves is the prompts sent to the AI provider you choose
+(Anthropic, OpenAI or Google Gemini).
 
 ---
 
 ## Get it running
 
-One command for your platform:
+### The Mac app
+
+The app has a reader, a video player and background subscription checks from
+the menu bar. It needs an Apple silicon Mac with macOS 14 or later. There's no
+ready-made download yet: build it with `desktop/package.sh`, as described in
+[desktop/README.md](desktop/README.md). The app carries everything it needs,
+so you can skip the command-line install below.
+
+### The command line
 
 **macOS** — needs [Homebrew](https://brew.sh):
 
@@ -73,160 +75,83 @@ script](install.sh) · [See the Windows script](install.ps1))
 > are platform-aware but no one's verified end-to-end on a real Windows
 > box. If something breaks, please open an issue.
 
-Then start the app:
+Then digest a video:
 
 ```bash
-yt2md serve
+yt2md digest "https://youtu.be/..." --wait
 ```
 
-That opens [http://localhost:7682](http://localhost:7682) in your
-browser. The first time you load it, you'll land on a setup page to
-configure auth — pick one of:
+### An API key
 
-- **API key (simpler, pay-per-call).** Sign in to
-  [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys),
-  add a payment method, paste the key. Typical cost ~$0.20 per 25-min
-  video.
-- **Claude.ai Pro/Max via Claude Code.** Click "Install Claude Code"
-  and yt2md sets up a sandboxed copy on your Mac. No per-call billing —
-  usage counts against your plan's rate limits.
+The app's Setup page, or your first digest in a terminal, asks for an API key.
+Any one of these is enough:
 
-> **If you picked the API key, set a spend cap first.** This app spends
+| Provider | Get a key | A typical video |
+| --- | --- | --- |
+| Anthropic | [console.anthropic.com](https://console.anthropic.com/settings/keys) | ~$0.31 |
+| OpenAI | [platform.openai.com](https://platform.openai.com/api-keys) | ~$0.63 |
+| Google Gemini | [aistudio.google.com](https://aistudio.google.com/apikey) | ~$0.35 |
+
+Those are December 2026 prices, without a slide deck; the app shows today's.
+The provider bills you for what each video uses; a ChatGPT, Claude or
+Gemini chat subscription doesn't cover it. With more than one key, choose
+who writes your digests in Settings.
+
+> **Set a spend cap first.** This app spends
 > real money per video. Before your first digest, set a monthly spend
-> limit in the [Anthropic Console](https://console.anthropic.com/settings/limits) —
+> limit in your provider's console
+> (for Anthropic, [here](https://console.anthropic.com/settings/limits)) —
 > it's the hard backstop nothing can exceed. See **Budget controls**
 > below for the optional in-app budget gate on top of it.
 
 ---
 
-## Once it's running
+## In the app
 
-The sidebar has two sections:
+- **Library** — every video you've processed, with search and filters.
+  Unread digests are marked.
+- **Add** — paste a YouTube link or choose a recording. The whole pipeline
+  runs in the background (5–10 minutes for a typical video).
+- **Subscriptions** — add a YouTube channel (its URL or `@handle`). New videos
+  get digested in the background while the app is running, every 6 hours
+  unless you change it.
+- **Activity** — what ran, what failed and what it cost.
 
-- **Digests** (top) — every video you've ever processed. Click any one to
-  read it. Unread digests get a small dot.
-- **Manage** (bottom, always visible) — Subscriptions, One-off digest,
-  Schedule, Activity, Settings.
-
-To process a video:
-
-- **One-off** — paste a YouTube URL into the One-off digest page. The
-  whole pipeline runs in the background (5–10 minutes for a typical
-  video). You can close the tab; come back later. Activity will show you
-  when it's done.
-- **Subscriptions** — add a YouTube channel (paste the channel URL or
-  `@handle`). New videos from that channel get auto-digested in the
-  background according to your Schedule (default: every 6 hours).
-
-When you click on a digest, the page has a tab-bar:
-**View digest · View panel · View takeaway · Download slides**. The
-button for the page you're on is highlighted. If an artifact didn't
-generate (rare — happens when an LLM call fails mid-pipeline), the
-button shows "Generate X" instead and you can retry with one click.
-
-There's also a **Continue in chat** button on the takeaway page. It
-copies the digest + panel + takeaway to your clipboard and opens
-claude.ai in a new tab — paste, and you're in a fresh chat with full
-context. Useful when you finish reading and have a follow-up question.
+A digest opens with its panel, takeaway, slides and transcript beside it.
+Audio versions of the texts play in the app and are saved as MP3 files in the
+digest's folder. If a part is missing, its Generate button makes it.
 
 ---
 
-## Listen on your phone (podcast feed)
+## From the command line
 
-yt2md generates MP3s of each digest's takeaway, panel, and digest as
-they're built. Subscribe in Apple Podcasts and they auto-download —
-plays offline, resumes mid-episode, queues nicely.
-
-```bash
-yt2md serve --host 0.0.0.0    # bind to all interfaces (LAN-reachable)
-```
-
-Then open <http://localhost:7682/listen> in your Mac browser. The
-page shows a QR code — scan it with your iPhone camera and Apple
-Podcasts opens with a Subscribe prompt. That's it. If you can't scan,
-the page also has a copy-to-clipboard URL and step-by-step manual
-instructions.
-
-> Warning: `--host 0.0.0.0` makes your whole digest library readable
-> to anyone on the same Wi-Fi. Fine on your home network; don't do it
-> on coffee-shop Wi-Fi. Default is `127.0.0.1` (localhost only).
-
----
-
-## Talk to your library from Claude (MCP)
-
-yt2md exposes its library as an MCP server, so Claude Desktop / Claude
-Code can read, search, ingest, and trigger generation against your local
-digests without a browser.
-
-**Claude Desktop** — add to
-`~/Library/Application Support/Claude/claude_desktop_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "yt2md": {
-      "command": "yt2md",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-**Claude Code** — one command:
-
-```bash
-claude mcp add yt2md -- yt2md mcp
-```
-
-Restart the client. Once connected, the agent has these tools:
-
-| Tool | What it does |
-| --- | --- |
-| `list_digests` | Browse the library (filters: channel, since-date, unread, title query) |
-| `read_digest` | Read a specific section: overview, a topic, the panel, a single panel turn, the takeaway, or the full digest |
-| `search_library` | Substring search across digest + panel + takeaway with scored snippets |
-| `digest_video` | Ingest a YouTube URL (skips if already digested) |
-| `generate_panel` / `generate_takeaway` / `generate_slides` | Backfill missing artifacts |
-| `job_status` | Poll a background generation job |
-| `list_subscriptions` / `add_subscription` / `remove_subscription` | Manage watched channels |
-
-Reads are structured JSON (not markdown). The agent does the formatting
-for chat, so you can ask things like *"summarize the panel's pushback
-in the Salesforce digest"* or *"what have I read this month about
-distributed systems?"* without yt2md guessing what format you want.
-
-The same surface is available from the shell, so cron / Claude Desktop's
-schedule feature / any script can drive the library too:
+The same library is available from the shell, so cron or any script can drive
+it too:
 
 ```bash
 yt2md list --unread --since 2026-05-01 --json    # browse
 yt2md read <video-id> --section takeaway --json  # read a slice
+yt2md transcript <video-id>                      # the exact words
 yt2md search "agent pricing" -k 5                # search
 yt2md digest "https://youtu.be/..." --wait       # ingest (blocking)
+yt2md local recording.mp4                        # ingest your own recording
+yt2md generate <video-id> slides                 # make a missing part
+yt2md watch add "https://youtube.com/@channel"   # subscribe
+yt2md watch run                                  # check subscriptions once
 
 yt2md topics                                     # taxonomy across library
 yt2md list --topic ai-policy                     # filter by tag
 yt2md list --saved                               # only digests you saved
-yt2md retrofit-topics --dry-run                  # tag old digests (Haiku)
+yt2md retrofit-topics --dry-run                  # tag old digests
 ```
 
 ### Topic tags + curation
 
 Each digest gets 2-5 topic tags from a Haiku call after generation
 (reuses the existing taxonomy where possible, marks new tags so you can
-spot vocabulary drift). On top of those, you (or the agent) can add
-user-tags, save, or dismiss digests:
-
-- `tag_digest(id, [tags])` / `untag_digest(id, [tags])` — user tags are
-  kept separate from LLM tags; the LLM never overwrites yours.
-- `save_digest(id)` / `unsave_digest(id)` — for things worth returning to.
-- `dismiss_digest(id)` / `undismiss_digest(id)` — hidden from default
-  briefings.
-- `list_topics()` — taxonomy with counts, grounding the LLM's tagging
-  prompt on each new digest.
-- Filters compose on `list_digests`: `topic`, `source`
-  (`subscription` / `oneoff` / `meta`), `saved`, `dismissed`.
+spot vocabulary drift). In the app you can add your own tags, which are kept
+separate and never overwritten, save the digests worth returning to, and
+dismiss the ones you don't want to see.
 
 Backfill the topic layer for existing digests:
 
@@ -239,40 +164,53 @@ yt2md retrofit-topics               # actually do it (~$0.001/digest)
 
 ## What it costs
 
-You can see your actual spend on the **Activity** page —
+You can see your actual spend on the app's **Activity** page —
 today / 7d / 30d / all-time, plus per-run cost in the table. Every LLM
 call gets logged with tokens and dollar estimate.
 
-Rough numbers for a 25-minute slide-heavy tech talk with the default
-models (Sonnet 4.6 + Opus 4.7):
+Rough numbers for a 25-minute slide-heavy tech talk with Anthropic's
+recommended models (Sonnet 4.6 + Opus 4.7), at December 2026 prices:
 
 | Step | What it does | Cost |
 | --- | --- | --- |
 | Digest | Topic segmentation | ~$0.06 |
-| Vision frame-picking | Picks one frame per topic | ~$0.13 |
-| Panel discussion | Opus, multi-expert critique | ~$0.20 |
-| Takeaway | Synthesis prose | ~$0.06 |
-| Slide classifier | Filters frames to real slides | ~$0.01 |
-| **Total** | | **~$0.46** |
+| Panel discussion | Opus, multi-expert critique | ~$0.19 |
+| Takeaway | Synthesis prose | ~$0.05 |
+| **Total** | | **~$0.31** |
+| Slide deck (optional) | Finds the slides, picks a frame per topic | ~$0.19 more |
 
-Subscription users (Claude Code path): no per-call dollars, but each
-generation step counts against your plan's rate limits. The Activity
-page tags those calls as "subscription" instead of a dollar amount.
+OpenAI and Gemini follow the same pattern with their own prices. Only
+Anthropic gets the 50% batch discount on subscribed channels.
 
-Most cost goes to the panel — Opus produces the deepest critique. You
-can swap the panel to Sonnet in Settings to trim that line (and ~15–20%
-off the total). The dollar figures on the Activity page come from a
-built-in price table; if you add an admin key (see **Budget controls**
-below) yt2md recalibrates those rates from your *actual* Anthropic
-billing so they never drift.
+Most cost goes to the panel, which uses each provider's strongest model.
+Settings lists every model that can do the job with its price, so you can
+swap in a cheaper one.
+
+**Where prices come from.** yt2md reads the models and prices from the
+providers' own pricing pages
+([Anthropic](https://platform.claude.com/docs/en/about-claude/pricing),
+[OpenAI](https://developers.openai.com/api/docs/pricing),
+[Google](https://ai.google.dev/gemini-api/docs/pricing)) once a day while
+the app is open, and weekly from the terminal. Settings shows the date of
+the last read and has a **Check now** button. If a page can't be read, or
+its prices look wrong, the last good ones stay in use and Settings says so.
+
+**Saving mode** (off by default, in Settings under the models). New models
+often cost less than the ones they replace. With saving mode on, yt2md moves
+a job to a newer model of the same family when the whole job would be at
+least 10% cheaper, and tells you what changed and roughly how much it saves.
+It compares the cost of the job and not just the price per token, because
+newer models can use more tokens for the same work. Models you picked
+yourself are never changed, and turning it off goes back to the usual ones.
 
 ### Budget controls
 
 Because this spends real money per call, set up at least the first of
 these before your first digest:
 
-1. **A Console spend cap (do this first — the hard backstop).** In the
-   [Anthropic Console](https://console.anthropic.com/settings/limits),
+1. **A spend cap at your provider (do this first — the hard backstop).**
+   In its console (for example the
+   [Anthropic Console](https://console.anthropic.com/settings/limits)),
    set a monthly spend limit. When you hit it, the API stops — nothing
    yt2md does can exceed it. This alone makes the app safe to run.
 2. **The in-app budget gate (optional, for early warning).** yt2md can
@@ -281,18 +219,19 @@ these before your first digest:
    `~/yt2md/settings.json`: `budget_warn_usd` (default 15) warns,
    `budget_block_usd` (default 18) blocks new digests. A running digest
    is never interrupted.
-3. **An admin key (optional, unlocks #2's authoritative numbers +
-   self-calibrating prices).** Create an
+3. **An Anthropic admin key (optional, unlocks #2's authoritative
+   numbers).** Create an
    [Admin API key](https://console.anthropic.com/settings/admin-keys)
    (requires an organization) and add it to `~/yt2md/.env` as
    `ANTHROPIC_ADMIN_KEY=sk-ant-admin…`. With it, the budget gate reads
    your *real* billed month-to-date spend (not just the local estimate),
-   and `yt2md refresh-pricing` recalibrates the price table from your
-   actual invoice. Without it, the gate falls back to the local usage
-   log and prices come from the built-in table.
+   and `yt2md refresh-pricing` also works out what you were actually
+   charged per token. Without it, the gate falls back to the local usage
+   log. OpenAI and Gemini spend
+   always comes from the local log.
 
 ```bash
-yt2md refresh-pricing      # recalibrate prices from real billing (needs admin key)
+yt2md refresh-pricing      # read the providers' pricing pages now (free)
 ```
 
 Tip: for clean per-app cost tracking, point yt2md's API key at a
@@ -305,11 +244,16 @@ then its spend is isolated from your other API usage.
 
 Everything stays on your machine, under `~/yt2md/`:
 
-- `~/yt2md/.env` — your Anthropic credentials (`ANTHROPIC_API_KEY`, and
-  optionally `ANTHROPIC_ADMIN_KEY` for the budget gate / price calibration)
+- `~/yt2md/.env` — your API keys (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, `GEMINI_API_KEY`, and optionally `ANTHROPIC_ADMIN_KEY` for the budget gate)
 - `~/yt2md/settings.json` — model preferences, language, cookies, budget thresholds
-- `~/yt2md/pricing_cache.json` — price table calibrated from your real
-  billing (written by `yt2md refresh-pricing`; falls back to a built-in table)
+- `~/yt2md/model_catalog.json` — models and prices last read from the
+  providers' pricing pages. To correct a price yourself, add it under
+  `model_pricing` in `settings.json`
+- `~/yt2md/model_changes.json` — which models are recommended now and when
+  that changed
+- `~/yt2md/pricing_cache.json` — rates worked out from your real Anthropic
+  billing (only with an admin key)
 - `~/yt2md/channels.txt` — your subscriptions
 - `~/yt2md/digests/<video-id>/` — per-video artifacts:
   - `digest.md` — the reading
@@ -337,23 +281,23 @@ Override the location by setting `YT2MD_DATA=/some/path` before launch.
   Settings if you want faster (slightly less accurate) transcription.
 - **Frame extraction is slow** (5+ minutes on a 25-minute video). This
   is normal for a slide-heavy talk — ffmpeg has to decode the whole
-  video. The job runs in the background; you can navigate away.
+  video. The job runs in the background.
 - **An artifact didn't generate.** The auto-pipeline catches transient
   failures (rate limits, network blips) and continues with the next
-  step. Open the digest's page; the missing artifact will show a
-  `Generate X` button. One click retries that step in the background.
+  step. Open the digest in the app; the missing artifact will show a
+  Generate button. One click retries that step in the background. From a
+  terminal, `yt2md generate <video-id> panel` does the same.
 - **First run on a new channel doesn't backfill.** Only videos posted
-  *after* you subscribe get digested. Use One-off for videos you want
-  from before you added the channel.
+  *after* you subscribe get digested. Add the video's own link for
+  anything from before you subscribed.
 
 ---
 
 ## What this isn't
 
 - **It's not a chat tool.** The reading-and-distillation pipeline is the
-  product. If you want to ask follow-up questions, the "Continue in
-  chat" button hands you off to claude.ai — yt2md doesn't try to
-  duplicate Claude.
+  product. For follow-up questions, paste a digest into the chat tool of
+  your choice.
 - **It's not a cloud service.** You install it locally because YouTube
   blocks datacenter IPs from downloading videos. Side benefit: your
   reading library never leaves your Mac.
@@ -361,13 +305,6 @@ Override the location by setting `YT2MD_DATA=/some/path` before launch.
   yt-dlp to pull them.
 
 ---
-
-## A Mac app
-
-`desktop/` holds a native Mac app for the same library, with a reader, a
-video player and background subscription checks from the menu bar. Build it
-with `desktop/package.sh`; [desktop/README.md](desktop/README.md) has the
-details. The web reader, the command line and MCP keep working beside it.
 
 ## Build from source (developers)
 
@@ -379,8 +316,8 @@ cd youtube-to-markdown
 ./run.sh
 ```
 
-`run.sh` checks ffmpeg, installs uv if missing, syncs dependencies, and
-launches the reader from the local checkout. Edits to
-`youtube_to_markdown.py` are picked up on the next `./run.sh`.
+`run.sh` checks ffmpeg, installs uv if missing, syncs dependencies and asks
+for an API key. Then run commands from the checkout with `uv run yt2md …`;
+edits to `youtube_to_markdown.py` take effect on the next command.
 
 Uninstall the curl-bash install with `uv tool uninstall youtube-to-markdown`.

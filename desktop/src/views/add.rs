@@ -128,7 +128,7 @@ fn pick(i: usize, p: &Pick, k: &Kit) -> El {
             } else if llm.is_some_and(|l| !flag(l, "ready")) {
                 c = c.child(
                     Callout::warning()
-                        .title("Claude isn't set up")
+                        .title("No AI provider is set up")
                         .description(llm.map_or("", |l| st(l, "reason")))
                         .action(button(k, "pick-setup", "Open setup", ButtonVariant::Neutral, |s, _| {
                             s.add.open = false;

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# One-command bootstrap + launch for youtube-to-markdown.
+# One-command setup for youtube-to-markdown from a source checkout.
 #
-# Idempotent: safe to run on every start. Steps that already passed are skipped.
+# Idempotent: safe to run again at any time. Steps that already passed are skipped.
 #
 # 1. Check ffmpeg/ffprobe (can't safely auto-install system tools)
 # 2. Install uv if missing (with confirmation prompt)
 # 3. uv sync (installs Python deps; no-op if already in sync)
-# 4. Prompt for ANTHROPIC_API_KEY if not set (saves to ~/yt2md/.env).
+# 4. Prompt for an Anthropic, OpenAI or Gemini API key if none is set
+#    (saves to ~/yt2md/.env).
 # 5. yt2md doctor (verifies the rest — Node 20+ for yt-dlp, YouTube cookies,
 #    etc.). If anything blocks, print its output and bail.
-# 6. yt2md serve (launches the local web reader on http://localhost:7682)
+# 6. Prints how to digest a video and how to build the Mac app.
 #
 # Usage:  ./run.sh
 
@@ -22,7 +23,7 @@ green()  { printf '\033[32m%s\033[0m\n' "$*"; }
 yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
 red()    { printf '\033[31m%s\033[0m\n' "$*"; }
 
-bold "==> yt2md: bootstrap + launch"
+bold "==> yt2md: setup"
 
 # ---- 1. ffmpeg / ffprobe ----
 missing_system=()
@@ -78,12 +79,15 @@ if ! uv run yt2md doctor; then
     echo
     echo "Common fixes:"
     echo "  • Node 20+ missing: brew install deno  (or  brew install node@20)"
-    echo "  • ANTHROPIC_API_KEY missing: yt2md prompts on first interactive run,"
-    echo "    or set it in ~/yt2md/.env directly:"
-    echo "      echo 'ANTHROPIC_API_KEY=sk-ant-…' >> ~/yt2md/.env"
+    echo "  • API key missing: yt2md prompts on first interactive run, or add one of"
+    echo "    these to ~/yt2md/.env yourself:"
+    echo "      ANTHROPIC_API_KEY=…   OPENAI_API_KEY=…   GEMINI_API_KEY=…"
     exit 1
 fi
 
-# ---- 6. Launch the web reader ----
-bold "==> Launching reader on http://localhost:7682/"
-exec uv run yt2md serve
+# ---- 6. What to do next ----
+bold "==> Ready"
+echo "  Digest a video:     uv run yt2md digest \"https://youtu.be/…\" --wait"
+echo "  Read it:            uv run yt2md read <video-id>"
+echo "  Everything else:    uv run yt2md --help"
+echo "  Build the Mac app:  see desktop/README.md"

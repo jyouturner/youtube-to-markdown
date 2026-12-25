@@ -1,7 +1,7 @@
 # yt2md for Mac
 
-A native window onto the same `~/yt2md` library as the command line, the MCP
-server and `yt2md serve`. It is written in Rust with
+A native window onto the same `~/yt2md` library as the command line. It is
+written in Rust with
 [Rune](https://github.com/anomalyco/rune), and starts the Python code as a
 local engine.
 
@@ -48,7 +48,7 @@ target/debug/yt2md-desktop --list-scenes
 target/debug/yt2md-desktop --snap reader.png --scene reader --settle --size 1120x780
 ```
 
-The engine check uses a throwaway library and a stand-in for Claude, so it is
+The engine check uses a throwaway library and stand-ins for the AI providers, so it is
 free. Scenes read whatever library `YT2MD_DATA` points at.
 
 ## Package it
@@ -94,6 +94,4 @@ Every Rune crate in `Cargo.toml` must use the same commit, and so must
 - Apple silicon and macOS 14 or later only.
 - macOS can't play WebM. The reader offers to make a playable copy, for free.
 - Budget limits are shown, not edited: change them in `settings.json`.
-- Listening on a phone stays with `yt2md serve`.
-- Installing Claude Code from the Setup page needs Node.js 20 or later.
 - There are no automatic updates.
