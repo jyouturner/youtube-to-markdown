@@ -28,6 +28,7 @@ icon!(UNREAD, "yt-unread", r##"<circle cx="8" cy="8" r="4.5" fill="none" stroke=
 icon!(COMPASS, "yt-compass", r##"<circle cx="8" cy="8" r="5.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.6 5.4L9.1 9.1L5.4 10.6L6.9 6.9z" fill="currentColor"/>"##);
 icon!(PLAY, "yt-play", r##"<path d="M5 2.8v10.4a.6.6 0 0 0 .9.5l8-5.2a.6.6 0 0 0 0-1l-8-5.2a.6.6 0 0 0-.9.5z" fill="currentColor"/>"##);
 icon!(PAUSE, "yt-pause", r##"<rect x="3.6" y="2.8" width="3.2" height="10.4" rx="1" fill="currentColor"/><rect x="9.2" y="2.8" width="3.2" height="10.4" rx="1" fill="currentColor"/>"##);
+icon!(SLIDES, "yt-slides", r##"<rect x="2" y="3" width="12" height="8" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 11v2.5M5.5 13.5h5M5 6h4M5 8.2h6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"##);
 icon!(CHART, "yt-chart", r##"<path d="M3 13V8M8 13V3M13 13V6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"##);
 icon!(FEED, "yt-feed", r##"<path d="M3 12.5h.01M3 8a5 5 0 0 1 5 5M3 3.5A9.5 9.5 0 0 1 12.5 13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"##);
 icon!(SLIDERS, "yt-sliders", r##"<path d="M2.5 5h6M12.5 5h1M2.5 11h1M7.5 11h6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="10.5" cy="5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="5.5" cy="11" r="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/>"##);

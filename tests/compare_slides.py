@@ -22,7 +22,7 @@ already inspected and trusts as ground truth.
 
 Usage:
     uv run python tests/compare_slides.py REFERENCE.pptx CANDIDATE.pptx
-    uv run python tests/compare_slides.py tests/fixtures/igO8iyca2_g.pptx ~/yt2md/digests/igO8iyca2_g/slides.pptx
+    uv run python tests/compare_slides.py tests/fixtures/igO8iyca2_g.pptx ~/yt2md/digests/igO8iyca2_g/*slides.pptx
 
 Exits 0 if recall ≥ threshold (default 0.90), non-zero otherwise — so it
 can be wired into a CI gate later if useful.

@@ -238,10 +238,16 @@ pub enum Tab {
     Panel,
     Takeaway,
     Transcript,
+    Slides,
+    Audio,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Digest, Tab::Panel, Tab::Takeaway, Tab::Transcript];
+    pub const ALL: [Tab; 6] = [Tab::Digest, Tab::Panel, Tab::Takeaway, Tab::Transcript, Tab::Slides, Tab::Audio];
+    /// The ones that are text, which a Markdown file can hold.
+    pub const TEXTS: [Tab; 4] = [Tab::Digest, Tab::Panel, Tab::Takeaway, Tab::Transcript];
+    /// The texts that can be read aloud.
+    pub const SPOKEN: [Tab; 3] = [Tab::Digest, Tab::Panel, Tab::Takeaway];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -249,16 +255,20 @@ impl Tab {
             Tab::Panel => "Panel",
             Tab::Takeaway => "Takeaway",
             Tab::Transcript => "Transcript",
+            Tab::Slides => "Slides",
+            Tab::Audio => "Audio",
         }
     }
 
-    /// Its name in the engine's `documents`.
+    /// Its name in the engine.
     pub fn key(self) -> &'static str {
         match self {
             Tab::Digest => "digest",
             Tab::Panel => "panel",
             Tab::Takeaway => "takeaway",
             Tab::Transcript => "transcript",
+            Tab::Slides => "slides",
+            Tab::Audio => "audio",
         }
     }
 }
@@ -273,6 +283,19 @@ pub fn clock(seconds: f64) -> String {
     let t = seconds.max(0.0) as u64;
     let (h, m, s) = (t / 3600, t / 60 % 60, t % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// `12,480`.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `$0.62`; `<$0.01` for a cost too small to show.

@@ -94,7 +94,38 @@ pub struct Reader {
     pub pictures_ready: usize,
     pub last_time: f64,
     pub last_frame: Option<f64>,
+    /// The spoken text being played, and its player.
+    pub sound: Option<(Tab, Player)>,
+    pub sound_time: f64,
+    /// How many words each text has. Only the ones that exist are in it.
+    pub words: HashMap<String, u64>,
+    /// What to call a file made from this digest.
+    pub file_name: String,
+    /// The parts ticked in the download window, while it's open.
+    pub download: Option<Vec<Tab>>,
 }
+
+impl Reader {
+    pub fn has(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::Slides => self.slides.is_some(),
+            Tab::Audio => !self.audio.is_empty(),
+            Tab::Transcript => self.has_transcript,
+            _ => self.documents.contains_key(tab.key()),
+        }
+    }
+
+    pub fn video(&self) -> Option<&Player> {
+        self.player.as_ref()
+    }
+
+    pub fn voice(&self) -> Option<&Player> {
+        self.sound.as_ref().map(|(_, p)| p)
+    }
+}
+
+/// Which of the reader's two players a control is for.
+pub type Which = fn(&Reader) -> Option<&Player>;
 
 /// One link or file in the Add dialog.
 pub struct Pick {
@@ -523,8 +554,12 @@ impl App {
     }
 
     pub fn visible(&self) -> Vec<&Digest> {
+        // A digest can be read before its panel is done. Until then it's above the cards.
+        let above: Vec<_> = self.arriving().into_iter().take(ARRIVING_SHOWN).map(|j| &j.video_id).collect();
+        let above = if matches!(self.filter, Filter::All | Filter::Unread) { above } else { Vec::new() };
         self.digests
             .iter()
+            .filter(|d| !above.contains(&&d.id))
             .filter(|d| match &self.filter {
                 Filter::All => !d.dismissed,
                 Filter::Unread => !d.read && !d.dismissed,
@@ -642,6 +677,11 @@ impl App {
             pictures_ready: 0,
             last_time: -1.0,
             last_frame: None,
+            sound: None,
+            sound_time: -1.0,
+            words: HashMap::new(),
+            file_name: String::new(),
+            download: None,
         });
         self.route = Route::Reader;
         self.reload_reader();
@@ -690,6 +730,10 @@ impl App {
                 o.iter().filter_map(|(k, p)| Some((k.to_string(), p.as_f64()?))).collect()
             });
             reader.has_transcript = flag(&v, "has_transcript");
+            reader.file_name = st(&v, "file_name").to_owned();
+            reader.words = v.get("words").and_then(Value::as_object).map_or(HashMap::new(), |o| {
+                o.iter().filter_map(|(k, n)| Some((k.to_string(), n.as_f64()? as u64))).collect()
+            });
             let unread = !reader.digest.read;
             let local = reader.digest.local;
             reader.base = PathBuf::from(st(&v, "base_dir"));
@@ -816,6 +860,9 @@ impl App {
         self.open_player();
         let Some(r) = &mut self.reader else { return };
         if let Some(player) = &r.player {
+            if let Some(voice) = r.voice() {
+                voice.pause();
+            }
             if matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)) {
                 r.pending_seek = Some(at);
             } else {
@@ -839,14 +886,89 @@ impl App {
         }
     }
 
-    pub fn toggle_play(&mut self, tx: &mut Tx) {
-        let Some(p) = self.reader.as_ref().and_then(|r| r.player.as_ref()) else { return };
+    pub fn toggle_play(&mut self, which: Which, tx: &mut Tx) {
+        let Some(r) = &self.reader else { return };
+        let Some(p) = which(r) else { return };
         if p.is_playing() {
             p.pause();
         } else {
+            // One at a time: the recording and a voice reading its digest don't mix.
+            for other in [r.video(), r.voice()].into_iter().flatten().filter(|o| o.is_playing()) {
+                other.pause();
+            }
             p.play();
         }
         tx.wake_after(Duration::from_millis(16));
+    }
+
+    /// Plays a spoken text from its start.
+    pub fn play_sound(&mut self, part: Tab, tx: &mut Tx) {
+        let waker = self.waker.clone();
+        let Some(r) = &mut self.reader else { return };
+        let Some((_, path)) = r.audio.iter().find(|(name, _)| name == part.key()) else { return };
+        let player = Player::audio(rune::MediaSource::from(path.clone()));
+        if let Some(waker) = waker {
+            player.set_waker(waker);
+        }
+        r.sound = Some((part, player));
+        self.toggle_play(Reader::voice, tx);
+    }
+
+    // ---- one Markdown file for other programs ----
+
+    pub fn open_download(&mut self) {
+        if let Some(r) = &mut self.reader {
+            r.download = Some(Tab::TEXTS.into_iter().filter(|t| r.words.contains_key(t.key())).collect());
+        }
+    }
+
+    pub fn close_download(&mut self) {
+        if let Some(r) = &mut self.reader {
+            r.download = None;
+        }
+    }
+
+    pub fn tick_download(&mut self, part: Tab) {
+        let Some(chosen) = self.reader.as_mut().and_then(|r| r.download.as_mut()) else { return };
+        match chosen.iter().position(|t| *t == part) {
+            Some(at) => drop(chosen.remove(at)),
+            None => chosen.push(part),
+        }
+    }
+
+    /// The engine's address for the open digest as Markdown, and the ticked parts.
+    fn download_call(&self) -> Option<(String, Value)> {
+        let r = self.reader.as_ref()?;
+        let parts = r.download.as_ref()?.iter().map(|t| Value::from(t.key())).collect::<Vec<_>>();
+        Some((format!("/digests/{}/markdown", r.id), Value::from(parts)))
+    }
+
+    pub fn save_download(&mut self, path: PathBuf) {
+        let Some((url, parts)) = self.download_call() else { return };
+        self.close_download();
+        let body = obj([("parts", parts), ("path", Value::from(path.to_string_lossy().into_owned()))]);
+        self.post(url, body, |s, r| match r {
+            Ok(v) => s.tell(format!("Saved {}.", crate::os::file_name(st(&v, "path"))), Tone::Good, None),
+            Err(e) => s.fail(format!("The file wasn't saved: {e}")),
+        });
+    }
+
+    pub fn copy_download(&mut self) {
+        let Some((url, parts)) = self.download_call() else { return };
+        self.close_download();
+        self.post(url, obj([("parts", parts)]), |s, r| match r {
+            Ok(v) => {
+                let text = st(&v, "markdown").to_owned();
+                let Some(handle) = s.handle.clone() else { return };
+                handle.update(move |_, tx| {
+                    tx.copy_then(text, |s: &mut App, done, _| match done {
+                        Ok(_) => s.tell("Copied. Paste it wherever you need it.", Tone::Good, None),
+                        Err(e) => s.fail(format!("Nothing was copied: {e}")),
+                    });
+                });
+            }
+            Err(e) => s.fail(e),
+        });
     }
 
     /// Whether pictures have been decoded since the page was last built. Decoding only wakes
@@ -864,6 +986,15 @@ impl App {
         self.search_typed(tx);
         let arrived = self.pictures_arrived();
         let Some(r) = &mut self.reader else { return arrived };
+        let mut arrived = arrived;
+        if let Some((_, voice)) = &r.sound {
+            if voice.is_playing() || voice.is_seeking() {
+                tx.wake_after(Duration::from_millis(100));
+            }
+            let time = voice.time();
+            arrived |= (time - r.sound_time).abs() > 1e-3;
+            r.sound_time = time;
+        }
         let Some(player) = &r.player else { return arrived };
         if !matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)) {
             if let Some(at) = r.pending_seek.take() {
@@ -1386,6 +1517,9 @@ impl Pick {
     }
 }
 
+/// How many videos on their way the library shows above its cards.
+pub const ARRIVING_SHOWN: usize = 3;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1409,6 +1543,16 @@ mod tests {
         assert_eq!(ids(&s), [8, 9]);
         s.put_away.insert(9);
         assert_eq!(ids(&s), [8]);
+
+        // Readable, but still being worked on: above the cards, not among them too.
+        s.digests.push(Digest { id: "again".into(), saved: true, ..Digest::default() });
+        let cards = |s: &App| s.visible().iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+        assert_eq!(cards(&s), ["here"]);
+        s.filter = Filter::Saved;
+        assert_eq!(cards(&s), ["again"]);
+        s.filter = Filter::All;
+        s.jobs[1].phase = "done".into();
+        assert_eq!(cards(&s), ["here", "again"]);
     }
 
     #[test]

@@ -164,7 +164,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // The debug socket can press keys but not the window's own buttons.
         #[cfg(debug_assertions)]
         Key::Command('m') => tx.minimize(),
-        Key::Media(MediaKey::PlayPause) => s.toggle_play(tx),
+        Key::Media(MediaKey::PlayPause) => s.toggle_play(|r| r.voice().or(r.video()), tx),
         _ => return false,
     }
     true

@@ -38,14 +38,13 @@ pub fn view(s: &App, k: &Kit, room: f32) -> El {
 
 /// What's being added, above the cards so it stays in sight while they scroll.
 fn arriving(s: &App, k: &Kit, room: f32) -> Option<El> {
-    const MOST: usize = 3;
     let jobs = s.arriving();
     if jobs.is_empty() {
         return None;
     }
-    let mut c = col().key("arriving").w_full().max_w(WIDEST).px(28.0).pt(4.0).pb(10.0).gap(10.0).children(jobs.iter().take(MOST).map(|j| arrival(s, j, k, room)));
-    if jobs.len() > MOST {
-        let more = format!("{} more in Jobs", jobs.len() - MOST);
+    let mut c = col().key("arriving").w_full().max_w(WIDEST).px(28.0).pt(4.0).pb(10.0).gap(10.0).children(jobs.iter().take(ARRIVING_SHOWN).map(|j| arrival(s, j, k, room)));
+    if jobs.len() > ARRIVING_SHOWN {
+        let more = format!("{} more in Jobs", jobs.len() - ARRIVING_SHOWN);
         c = c.child(row().child(button(k, "arriving-more", more, ButtonVariant::Ghost, |s, _| s.go(Route::Jobs))));
     }
     Some(c)
@@ -80,6 +79,10 @@ fn arrival(s: &App, j: &Job, k: &Kit, room: f32) -> El {
         .child(words);
     if j.failed() {
         c = c.child(button(k, &format!("arrival-retry-{id}"), "Try again", ButtonVariant::Neutral, move |s, _| s.job_action(id, "retry")));
+    }
+    if j.running() && s.digests.iter().any(|d| d.id == j.video_id) {
+        let video = j.video_id.clone();
+        c = c.child(button(k, &format!("arrival-read-{id}"), "Read", ButtonVariant::Contrast, move |s, _| s.open_digest(&video, Tab::Digest, None)));
     }
     c = c.child(button(k, &format!("arrival-details-{id}"), "Details", ButtonVariant::Ghost, |s, _| s.go(Route::Jobs)));
     if j.failed() {
@@ -256,6 +259,9 @@ fn empty(s: &App, k: &Kit) -> El {
         }
         Filter::All => blank(k, &PLAY, "Your library is empty", "Add a YouTube link, or drop a recording on this window.")
             .child(button(k, "add-first", "Add a video", ButtonVariant::Contrast, |s, _| s.open_add(Vec::new()))),
+        Filter::Unread if s.arriving().iter().any(|j| s.digests.iter().any(|d| d.id == j.video_id && !d.read)) => {
+            blank(k, &glyphs::CHECK, "Nothing else unread", "New digests show up here until you open them.")
+        }
         Filter::Unread => blank(k, &glyphs::CHECK, "Nothing unread", "New digests show up here until you open them."),
         Filter::Saved => blank(k, &glyphs::STAR_FILLED, "Nothing saved", "Save a digest from its page to keep it here."),
         Filter::Hidden => blank(k, &glyphs::EYE_OFF, "Nothing hidden", ""),

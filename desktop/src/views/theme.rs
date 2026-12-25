@@ -2,7 +2,7 @@
 //! A topic keeps the same pen everywhere.
 
 use rune::{Color, El, Icon, col, el, icon, oklch, row, text};
-use rune_kit::{Kit, SwitchLook};
+use rune_kit::{CheckboxColors, Kit, SwitchLook};
 
 /// One pen: a pale wash to put text on, the ink to write on it with, and the pen's own colour.
 #[derive(Clone, Copy)]
@@ -91,6 +91,15 @@ pub fn kit(dark: bool) -> Kit {
     k.radius.xl = 18.0;
     // The built-in "off" track is nearly the page's own colour.
     k.metrics.switch_look = Some(SwitchLook { track_border: 1.0, track_border_off: k.c.text_faint, ..SwitchLook::kit(&k) });
+    // A ticked box is coral like the main buttons; the built-in one is grey on grey.
+    k.metrics.checkbox = Some(CheckboxColors {
+        fill: k.c.bg_contrast,
+        border: k.c.bg_contrast,
+        mark: k.c.icon_contrast,
+        unchecked_border: Some(k.c.text_faint),
+        radius: 5.0,
+        ..CheckboxColors::kit(&k)
+    });
     k
 }
 

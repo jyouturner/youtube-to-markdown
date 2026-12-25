@@ -18,6 +18,12 @@ pub const ALL: &[Scene] = &[
     ("panel", |s| open(s, Tab::Panel)),
     ("takeaway", |s| open(s, Tab::Takeaway)),
     ("transcript", |s| open(s, Tab::Transcript)),
+    ("slides", |s| open(s, Tab::Slides)),
+    ("audio", |s| open(s, Tab::Audio)),
+    ("download", |s| {
+        open(s, Tab::Digest);
+        s.open_download();
+    }),
     ("delete", |s| {
         open(s, Tab::Digest);
         s.deleting = true;
@@ -41,6 +47,12 @@ pub const ALL: &[Scene] = &[
         pretend_jobs(s);
         s.jobs.truncate(1);
         s.digests.clear();
+    }),
+    ("arriving-readable", |s| {
+        start(s);
+        pretend_jobs(s);
+        s.jobs.truncate(1);
+        s.jobs[0].video_id = s.digests.iter().find(|d| !d.read).map(|d| d.id.clone()).unwrap_or_default();
     }),
     ("arriving-jobs", |s| {
         to(s, Route::Jobs);

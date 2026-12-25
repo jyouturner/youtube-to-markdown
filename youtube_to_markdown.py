@@ -703,6 +703,10 @@ def build_deck(slides_data, output: Path, video_name: str) -> None:
         if transcript:
             slide.notes_slide.notes_text_frame.text = transcript
 
+    # What PowerPoint and Keynote show about the file; the library's own
+    # template would name its author here.
+    about = prs.core_properties
+    about.title, about.author, about.last_modified_by = video_name[:255], "yt2md", "yt2md"
     prs.save(str(output))
 
 
@@ -1608,6 +1612,7 @@ def generate_audio_from_markdown(
     rate: Optional[int] = None,
     elevenlabs_voice_id: Optional[str] = None,
     elevenlabs_model: Optional[str] = None,
+    title: str = "",
 ) -> None:
     """Strip markdown to plain text and synthesize an MP3 via the
     configured TTS provider.
@@ -1631,6 +1636,22 @@ def generate_audio_from_markdown(
         _tts_system(text, mp3_path, voice=voice, rate=rate)
     else:
         raise RuntimeError(f"Unknown tts_provider: {chosen!r}")
+    if title:
+        _title_mp3(mp3_path, title)
+
+
+def _title_mp3(path: Path, title: str) -> None:
+    """Write the title music players show. Without it the file still plays."""
+    tmp = path.with_suffix(".mp3.tmp")
+    proc = subprocess.run(
+        [tool_path("ffmpeg"), "-hide_banner", "-y", "-i", str(path), "-codec", "copy",
+         "-metadata", f"title={title}", "-metadata", "artist=yt2md", "-f", "mp3", str(tmp)],
+        capture_output=True,
+    )
+    if proc.returncode == 0:
+        _replace_file(tmp, path)
+    else:
+        tmp.unlink(missing_ok=True)
 
 
 # Maps the audio "kind" string used in job keys to the source
@@ -6500,6 +6521,57 @@ def _digest_json_from_object(
     }
 
 
+# ---- names people see ----
+#
+# Decks and audio are opened, attached and shared outside yt2md, so their files
+# carry the video's title. Texts (digest.md ...) stay fixed: only yt2md reads them.
+
+_MADE_EXT = {"slides": ".pptx", "digest": ".mp3", "panel": ".mp3", "takeaway": ".mp3"}
+
+
+def friendly_name(title: str, kind: str = "", ext: str = ".md") -> str:
+    """`<title> - <kind><ext>`, a file name that macOS and Windows both accept."""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", title or "")
+    name = re.sub(r"\s+", " ", name)[:80]
+    # A name may hold 255 bytes, and one letter can take four.
+    name = name.encode("utf-8")[:200].decode("utf-8", "ignore").strip(" .")
+    return " - ".join(x for x in (name, kind) if x) + ext if name or kind else "digest" + ext
+
+
+def made_file(digest_dir: Path, kind: str) -> Optional[Path]:
+    """The deck or audio file of a digest, by whichever title it was made
+    under, or by the plain name (`slides.pptx`) older versions gave it."""
+    plain = kind + _MADE_EXT[kind]
+    found = [f for f in digest_dir.glob(f"*{plain}")
+             if (f.name == plain or f.name.endswith(f" - {plain}"))
+             and not f.name.startswith((".", "~$"))]
+    return max(found, key=lambda f: f.stat().st_mtime, default=None)
+
+
+def _keep_made_file(tmp: Path, digest_dir: Path, kind: str, title: str) -> Path:
+    """Put a finished deck or audio file in place, instead of the one before."""
+    dest = digest_dir / friendly_name(title, kind, _MADE_EXT[kind])
+    before = made_file(digest_dir, kind)
+    _replace_file(tmp, dest)
+    if before and before != dest:
+        try:
+            before.unlink(missing_ok=True)
+        except OSError:
+            pass   # open in Windows; the newer file is the one that's used
+    return dest
+
+
+def _rename_made_files(digest_dir: Path, title: str) -> None:
+    """Give files from older versions (`slides.pptx`) their readable name."""
+    for kind, ext in _MADE_EXT.items():
+        old, new = digest_dir / (kind + ext), digest_dir / friendly_name(title, kind, ext)
+        if old.exists() and not new.exists():
+            try:
+                old.rename(new)
+            except OSError:
+                pass   # open in Windows, or a read-only library: it works as it is
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
     """Write `content` to `path` via a .tmp suffix + rename so a reader
     never sees a half-written file."""
@@ -6925,12 +6997,8 @@ def list_digests(
             "cover": _cover_path(d),
             "has_panel": (d / "panel.md").exists(),
             "has_takeaway": (d / "takeaway.md").exists(),
-            "has_slides": (d / "slides.pptx").exists(),
-            "has_audio": {
-                "digest":   (d / "digest.mp3").exists(),
-                "panel":    (d / "panel.mp3").exists(),
-                "takeaway": (d / "takeaway.mp3").exists(),
-            },
+            "has_slides": made_file(d, "slides") is not None,
+            "has_audio": {k: made_file(d, k) is not None for k in AUDIO_SOURCE_BY_KIND},
         })
         if len(out) >= limit:
             break
@@ -8018,13 +8086,30 @@ def batch_takeaways_for_videos(
         log(f"      takeaway -> {vid}")
 
 
+def _title_in(digest_dir: Path) -> str:
+    """A digest's title as the library shows it."""
+    try:
+        title = _json.loads((digest_dir / "metadata.json").read_text()).get("title")
+        if title:
+            return title
+    except (OSError, ValueError):
+        pass
+    try:
+        for line in (digest_dir / "digest.md").read_text().splitlines():
+            if line.startswith("# "):
+                return line[2:].strip()
+    except OSError:
+        pass
+    return digest_dir.name
+
+
 def build_slides_for_video(
     video_id: str,
     *,
     digests_dir: Optional[Path] = None,
 ) -> Path:
     """Run the slides-only pipeline against the cached MP4 + SRT for
-    a digested video. Atomic write. Returns the slides.pptx path."""
+    a digested video. Atomic write. Returns the .pptx path."""
     if digests_dir is None:
         digests_dir = get_data_dir() / "digests"
     cache_dir = digests_dir / video_id / "downloads" / video_id
@@ -8066,18 +8151,10 @@ def build_slides_for_video(
                 pass
         segments = parse_srt(srt_path)
         slides_data = assign_transcript_to_frames(deck_frames, segments, duration)
-        digest_md_path = digests_dir / video_id / "digest.md"
-        title = video_id
-        if digest_md_path.exists():
-            for line in digest_md_path.read_text().splitlines():
-                if line.startswith("# "):
-                    title = line[2:].strip()
-                    break
-        out_path = digests_dir / video_id / "slides.pptx"
+        title = _title_in(digests_dir / video_id)
         tmp_out = digests_dir / video_id / "slides.pptx.tmp"
         build_deck(slides_data, tmp_out, title)
-        _replace_file(tmp_out, out_path)
-        return out_path
+        return _keep_made_file(tmp_out, digests_dir / video_id, "slides", title)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -8101,17 +8178,18 @@ def build_audio_for_artifact(
         raise RuntimeError(
             f"{src_name} not found — generate it first before requesting audio."
         )
-    mp3_path = digests_dir / video_id / f"{kind}.mp3"
+    title = _title_in(digests_dir / video_id)
+    made = digests_dir / video_id / f"making-{kind}.mp3"
     s = load_settings()
     generate_audio_from_markdown(
-        md_path, mp3_path,
+        md_path, made, title=f"{title} ({kind})",
         provider=s.get("tts_provider"),
         voice=s.get("tts_voice") or None,
         rate=s.get("tts_rate") or None,
         elevenlabs_voice_id=s.get("elevenlabs_voice_id") or None,
         elevenlabs_model=s.get("elevenlabs_model") or None,
     )
-    return mp3_path
+    return _keep_made_file(made, digests_dir / video_id, kind, title)
 
 
 # ---- Ingestion + generation + subscriptions ---------------
@@ -8411,8 +8489,8 @@ def generate_audio(
         raise ValueError(
             f"kind must be one of {list(AUDIO_SOURCE_BY_KIND)!r}; got {kind!r}"
         )
-    mp3_path = digests_dir / video_id / f"{kind}.mp3"
-    if mp3_path.exists():
+    mp3_path = made_file(digests_dir / video_id, kind)
+    if mp3_path:
         return {
             "video_id": video_id, "kind": kind, "status": "exists",
             "mp3_path": str(mp3_path),
@@ -9114,6 +9192,101 @@ def cmd_export(args) -> int:
     return 0
 
 
+# ---- One digest as one Markdown file ------------------------------------
+
+MARKDOWN_PARTS = ("digest", "panel", "takeaway", "transcript")
+
+
+def _plain_part(text: str) -> str:
+    """A digest / panel / takeaway file as Markdown any program reads: no title,
+    source line, pictures or HTML, and headings one level down, so it can sit
+    under a heading of its own."""
+    text = _export_delocalize(re.sub(r"\A\s*# .+\n", "", text))
+    text = re.sub(_SOURCE_LINK_RE, "", text, flags=re.MULTILINE)
+    text = re.sub(r"<img\b[^>]*>", "", text)
+    text = re.sub(r"[ \t]*<sub>\*?(.+?)\*?</sub>", r" (\1)", text)
+    text = re.sub(r"<br\s*/?>", "\n", text)
+    text = re.sub(r"^(#{1,5} )", r"#\1", text, flags=re.MULTILINE)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _markdown_parts(digest_id: str) -> Dict[str, str]:
+    """The parts this digest has, in reading order, as plain Markdown."""
+    d = get_data_dir().resolve() / "digests" / digest_id
+    out = {}
+    for name in MARKDOWN_PARTS[:-1]:
+        path = d / f"{name}.md"
+        if path.exists():
+            out[name] = _plain_part(path.read_text(encoding="utf-8"))
+    try:
+        blocks = _engine_transcript(digest_id)
+    except RuntimeError:   # the saved video and its transcript were deleted
+        blocks = []
+    if blocks:
+        out["transcript"] = "\n\n".join(
+            f"[{format_timestamp(b['start'])}] {b['text']}" for b in blocks)
+    return {name: text for name, text in out.items() if text}
+
+
+def digest_markdown(digest_id: str, parts: Optional[List[str]] = None) -> dict:
+    """The chosen parts of a digest (default: all it has) as one Markdown text,
+    made to be given to another program or an AI tool."""
+    rows = list_digests(only=digest_id, limit=1)
+    if not rows:
+        raise LookupError("That digest isn't in the library")
+    unknown = [p for p in parts or [] if p not in MARKDOWN_PARTS]
+    if unknown:
+        raise ValueError(f"Unknown part: {', '.join(unknown)}. "
+                         f"Choose from {', '.join(MARKDOWN_PARTS)}.")
+    have = _markdown_parts(digest_id)
+    missing = [p for p in parts or [] if p not in have]
+    if missing:
+        raise ValueError(f"This video has no {' or '.join(missing)} yet.")
+    chosen = [p for p in have if parts is None or p in parts]
+    if not chosen:
+        raise ValueError("Choose at least one part.")
+    row = rows[0]
+    facts = []
+    if not is_local_video_id(digest_id):
+        facts.append(f"- Video: {row['url']}")
+    if row["channel"]:
+        facts.append(f"- Channel: {row['channel']}")
+    if row["published_at"]:
+        facts.append(f"- Date: {row['published_at']}")
+    if row["topics"]:
+        facts.append(f"- Topics: {', '.join(row['topics'])}")
+    head = [f"# {row['title']}"] + (["\n".join(facts)] if facts else [])
+    text = "\n\n".join(head + [f"## {p.capitalize()}\n\n{have[p]}" for p in chosen]) + "\n"
+    return {"markdown": text, "parts": chosen, "file_name": friendly_name(row["title"])}
+
+
+def save_digest_markdown(digest_id: str, path: Path,
+                         parts: Optional[List[str]] = None) -> dict:
+    """Write `digest_markdown` to `path`, replacing what is there."""
+    made = digest_markdown(digest_id, parts)
+    path = Path(path).expanduser()
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(made["markdown"], encoding="utf-8")
+        _replace_file(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"path": str(path), "parts": made["parts"]}
+
+
+def cmd_markdown(args) -> int:
+    """yt2md markdown <id> — chosen parts of a digest as one Markdown file."""
+    parts = [p.strip() for p in args.parts.split(",") if p.strip()] or None
+    try:
+        if args.output:
+            print(save_digest_markdown(args.video_id, Path(args.output), parts)["path"])
+        else:
+            sys.stdout.write(digest_markdown(args.video_id, parts)["markdown"])
+    except (LookupError, ValueError, OSError) as e:
+        sys.exit(f"markdown failed: {e}")
+    return 0
+
+
 def cmd_transcript(args) -> int:
     """yt2md transcript <id> — print the verbatim cached captions."""
     try:
@@ -9335,6 +9508,7 @@ def _engine_digest(digest_id: str) -> dict:
     rows = list_digests(only=digest_id, limit=1)
     if not rows:
         raise LookupError("That digest isn't in the library")
+    _rename_made_files(d, rows[0]["title"])
     documents = {}
     for name in ("digest", "panel", "takeaway"):
         path = d / f"{name}.md"
@@ -9352,19 +9526,22 @@ def _engine_digest(digest_id: str) -> dict:
         has_picture = stat is None or _has_picture(str(media), stat.st_size, stat.st_mtime_ns)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
         has_picture = True   # let the player say what's wrong with it
-    slides = d / "slides.pptx"
+    slides = made_file(d, "slides")
     segments, _ = load_transcript_segments(digest_id)
     return {
         **rows[0],
+        # What a Markdown file can hold, and how long each part is.
+        "words": {k: len(v.split()) for k, v in _markdown_parts(digest_id).items()},
+        "file_name": friendly_name(rows[0]["title"]),
         "documents": documents,
         "base_dir": str(d),   # image paths in the documents are relative to it
         "picture_sizes": _picture_sizes(d, documents),
         "media_path": str(media) if media.exists() else None,
         "media_has_picture": has_picture,
         "media_is_copy": copy.exists(),
-        "slides_path": str(slides) if slides.exists() else None,
+        "slides_path": str(slides) if slides else None,
         "audio_paths": {
-            k: str(d / f"{k}.mp3") for k, on in rows[0]["has_audio"].items() if on},
+            k: str(f) for k in AUDIO_SOURCE_BY_KIND if (f := made_file(d, k))},
         "has_transcript": bool(segments),
         "jobs": {k: local_job_status(f"{digest_id}:{k}") for k in (
             "panel", "takeaway", "slides",
@@ -9672,6 +9849,13 @@ def create_engine_app(token: str):
     @app.get("/digests/<digest_id>/transcript")
     def transcript(digest_id):
         return jsonify(blocks=_engine_transcript(digest_id))
+
+    @app.post("/digests/<digest_id>/markdown")
+    def markdown(digest_id):
+        d = body()
+        if d.get("path"):
+            return jsonify(save_digest_markdown(digest_id, Path(d["path"]), d.get("parts") or []))
+        return jsonify(digest_markdown(digest_id, d.get("parts") or []))
 
     @app.post("/digests/<digest_id>/flags")
     def flags(digest_id):
@@ -10039,6 +10223,14 @@ def _subcommand_main(argv: List[str]) -> int:
     tr_p.add_argument("--json", action="store_true", help="Emit JSON")
     tr_p.set_defaults(func=cmd_transcript)
 
+    md_p = sub.add_parser("markdown",
+                          help="One digest as one Markdown file, for other programs and AI tools")
+    md_p.add_argument("video_id", help="YouTube video ID (digest dir name)")
+    md_p.add_argument("--parts", default="",
+                      help=f"Comma-separated: {', '.join(MARKDOWN_PARTS)} (default: all there are)")
+    md_p.add_argument("-o", "--output", default="", help="File to write (default: print it)")
+    md_p.set_defaults(func=cmd_markdown)
+
     search_p = sub.add_parser("search", help="Substring search across the library")
     search_p.add_argument("query", help="Search query (case-insensitive, AND across tokens)")
     search_p.add_argument("-k", type=int, default=10, help="Max hits (default: 10)")
@@ -10177,7 +10369,7 @@ def _main():
     if len(sys.argv) > 1 and sys.argv[1] in (
         "watch", "playlist", "doctor",
         "list", "read", "search", "digest", "local", "topics", "retrofit-topics",
-        "transcript", "export",
+        "transcript", "export", "markdown",
         "refresh-pricing", "generate", "engine",
     ):
         load_env_files()
@@ -10193,9 +10385,9 @@ def _main():
                     help="SRT transcript file (required if 'video' is a local path; "
                          "ignored for URLs — fetched automatically)")
     ap.add_argument("-o", "--output", type=Path, default=None, metavar="PATH",
-                    help="Digest output path (default: <video-name>_digest.md)")
+                    help="Digest output path (default: '<title> - digest.md')")
     ap.add_argument("--slides", action="store_true",
-                    help="Build slides.pptx alongside the digest. Off by default. "
+                    help="Build a slides deck (.pptx) alongside the digest. Off by default. "
                          "Runs frame extraction, pHash dedup, vision classification, "
                          "and deck generation.")
     ap.add_argument("--no-slide-classification", action="store_true",
@@ -10208,7 +10400,7 @@ def _main():
                     help="Vision model for the slide-classification step (default: "
                          "the provider's small, cheap one).")
     ap.add_argument("--deck", nargs="?", const="__default__", default=None, metavar="PATH",
-                    help="Override the slides output path (default: <digest_dir>/slides.pptx).")
+                    help="Override the slides output path (default: '<title> - slides.pptx' next to the digest).")
     ap.add_argument("--deck-only", action="store_true",
                     help="Skip the digest — only build the deck. Works without an API key; with "
                          "one, a small paid call picks out the real slides "
@@ -10421,13 +10613,15 @@ def _main():
             video_url = local_media_url(video_path.stem)
 
     base = video_path.stem
-    digest_path = args.output if args.output is not None else Path(f"{base}_digest.md")
+    # Files that land in the user's own folder say which video they're from.
+    loose, shown = args.output is None, video_title or base
+    digest_path = Path(friendly_name(shown, "digest")) if loose else args.output
     # Slides off by default. --slides opts in; --deck path overrides;
     # --deck-only forces it on even without --slides.
     if args.deck and args.deck != "__default__":
         deck_path: Optional[Path] = Path(args.deck)
     elif args.deck_only or args.slides:
-        deck_path = digest_path.parent / "slides.pptx"
+        deck_path = digest_path.parent / friendly_name(shown, "slides", ".pptx")
     else:
         deck_path = None
 
@@ -10545,7 +10739,7 @@ def _main():
         usage = None
         if do_digest:
             digest_path.parent.mkdir(parents=True, exist_ok=True)
-            images_dir = digest_path.parent / f"{digest_path.stem}_images"
+            images_dir = digest_path.parent / f"{base if loose else digest_path.stem}_images"
             backend = select_backend()
             log_video_id = video_path.stem
             print(f"[+] Generating digest with {args.digest_model} via {PROVIDERS[backend.name]['label']} -> {digest_path}")
@@ -10695,7 +10889,7 @@ def _main():
             digest_md_text = digest_path.read_text()
 
             panel_md_text: Optional[str] = None
-            panel_path = digest_path.parent / "panel.md"
+            panel_path = digest_path.parent / (friendly_name(shown, "panel") if loose else "panel.md")
             if not args.no_panel:
                 print(f"[+] Generating panel discussion with {args.panel_model}...")
                 _panel_t0 = _time.monotonic()
@@ -10724,7 +10918,7 @@ def _main():
                     print(f"      Panel generation failed ({type(e).__name__}: {e}); "
                           "continuing without panel.")
 
-            takeaway_path = digest_path.parent / "takeaway.md"
+            takeaway_path = digest_path.parent / (friendly_name(shown, "takeaway") if loose else "takeaway.md")
             if not args.no_takeaway:
                 print(f"[+] Generating takeaway with {args.takeaway_model}...")
                 _take_t0 = _time.monotonic()

@@ -130,9 +130,14 @@ who writes your digests in Settings.
   unless you change it.
 - **Activity** — what ran, what failed and what it cost.
 
-A digest opens with its panel, takeaway, slides and transcript beside it.
-Audio versions of the texts play in the app and are saved as MP3 files in the
-digest's folder. If a part is missing, its Generate button makes it.
+A digest opens with tabs for its panel, takeaway, transcript, slides and audio.
+A plus on a tab marks a part that isn't made yet; open it to see what it is, what
+it costs, and a button to make it.
+
+**Download** puts the parts you tick into one Markdown file, or copies them, so
+you can use them in ChatGPT, Claude, NotebookLM or your notes. Slides (a
+PowerPoint file) and audio (MP3) are separate files. All of them are named after
+the video, like `<title> - slides.pptx`.
 
 ---
 
@@ -149,6 +154,7 @@ yt2md search "agent pricing" -k 5                # search
 yt2md digest "https://youtu.be/..." --wait       # ingest (blocking)
 yt2md local recording.mp4                        # ingest your own recording
 yt2md generate <video-id> slides                 # make a missing part
+yt2md markdown <video-id> --parts digest,panel -o notes.md  # one file for other AI tools
 yt2md watch add "https://youtube.com/@channel"   # subscribe
 yt2md watch run                                  # check subscriptions once
 
@@ -272,7 +278,8 @@ Everything stays on your machine, under `~/yt2md/`:
   - `digest.md` — the reading
   - `panel.md` — the panel discussion
   - `takeaway.md` — the bottom-line synthesis
-  - `slides.pptx` — the reconstructed deck
+  - `<title> - slides.pptx` — the reconstructed deck
+  - `<title> - digest.mp3` — the spoken version (also `panel`, `takeaway`)
   - `digest_images/` — frames embedded in the markdown
   - `downloads/` — cached video + transcript (used by regeneration; can
     be deleted to reclaim space)

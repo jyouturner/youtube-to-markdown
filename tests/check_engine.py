@@ -393,7 +393,23 @@ try:
     check("search finds the transcript", e.call("/search?q=spoken")[1]["hits"] != [])
     check("topics", [t["topic"] for t in e.call("/topics")[1]["topics"]] == ["stub-topic"],
           e.call("/topics"))
-    check("unknown ID", e.call("/digests/nothere")[0] == 404)
+    code, made = e.call(f"/digests/{vid}/markdown", {"parts": ["transcript", "digest"]})
+    text = made.get("markdown", "")
+    check("chosen parts as one Markdown text", made.get("parts") == ["digest", "transcript"]
+          and text.startswith(f"# {d['title']}\n") and "\n## Digest\n" in text
+          and "\n## Transcript\n\n[0:00] " in text and "## Panel" not in text, made)
+    check("with nothing only the app can read", not re.search(
+        r"<\w+|!\[|yt2md:|/digests/", text), text)
+    out = data / "saved here.md"
+    code, saved = e.call(f"/digests/{vid}/markdown", {"parts": ["digest", "transcript"], "path": str(out)})
+    check("saved as a file", code == 200 and out.read_text(encoding="utf-8") == text
+          and not list(data.glob(".saved*")), saved)
+    check("each part's length", set(d["words"]) == {"digest", "panel", "takeaway", "transcript"}
+          and all(d["words"].values()), d["words"])
+    check("no parts, no file", e.call(f"/digests/{vid}/markdown", {"parts": []})[0] == 400
+          and e.call(f"/digests/{vid}/markdown", {"parts": ["../x"]})[0] == 400)
+    check("unknown ID", e.call("/digests/nothere")[0] == 404
+          and e.call("/digests/nothere/markdown", {"parts": ["digest"]})[0] == 404)
     check("path in an ID", e.call("/digests/..%2F..%2Fetc")[0] == 404)
     e.call(f"/digests/{vid}/flags", {"read": True, "saved": True})
     row = e.call("/library?saved=1")[1]["digests"][0]
@@ -447,6 +463,19 @@ try:
     code, audio = e.call(f"/digests/{vid}/generate", {"kind": "audio_takeaway"})
     done = e.wait_job(audio["job"]) if audio.get("job") else audio
     check("free audio job", done.get("phase") == "done", done)
+    d = e.call(f"/digests/{vid}")[1]
+    spoken = Path(d["audio_paths"].get("takeaway", "/none"))
+    check("audio is named after the video", spoken.is_file()
+          and spoken.name == f"{d['title']} - takeaway.mp3", d["audio_paths"])
+    check("and nothing half-made is left", not list(spoken.parent.glob("making-*")))
+    (spoken.parent / "slides.pptx").write_bytes(b"old")
+    deck = Path(e.call(f"/digests/{vid}")[1]["slides_path"] or "/none")
+    check("a deck from an older version gets a name too", deck.is_file()
+          and deck.name == f"{d['title']} - slides.pptx"
+          and not (deck.parent / "slides.pptx").exists(), deck)
+    row = e.call(f"/digests/{vid}")[1]
+    check("and the library still finds both", row["has_slides"] and row["has_audio"]["takeaway"], row)
+    deck.unlink()
 
     print("Short clips, playable copies, hidden digests")
     short = str(rec / "short.webm")

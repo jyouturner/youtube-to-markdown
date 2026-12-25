@@ -1,7 +1,7 @@
-use rune::{Color, Drag, El, Phase, PlayerState, SurfaceFit, col, el, row, text};
-use rune_kit::{ButtonVariant, Callout, Dialog, IconButton, IconButtonVariant, Kit, Link, Markdown, SegmentedControl, Spinner, TextInput, glyphs};
+use rune::{Color, Drag, El, FileDialogOptions, Phase, PlayerState, SurfaceFit, col, el, row, text};
+use rune_kit::{ButtonVariant, Callout, Checkbox, Dialog, IconButton, IconButtonVariant, Kit, Link, Markdown, SegmentedControl, SegmentedMetrics, Spinner, TextInput, glyphs};
 
-use crate::os::SYSTEM;
+use crate::os::{COMPUTER, SHOW_FOLDER, SYSTEM};
 use super::*;
 
 const VIDEO_H: f32 = 270.0;
@@ -30,6 +30,7 @@ pub fn actions(s: &App, k: &Kit) -> El {
 pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(r) = &s.reader else { return middle(k) };
     delete_dialog(s, r, k, layer);
+    download_dialog(r, k, layer);
     if r.loading {
         return middle(k).child(Spinner::new().size(20.0).build(k));
     }
@@ -38,7 +39,20 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let names: Vec<&str> = Tab::ALL.iter().map(|t| t.label()).collect();
     let at = Tab::ALL.iter().position(|t| *t == r.tab);
-    let tabs = SegmentedControl::new(&names, at).label("Part of the digest").as_tabs().width(Some(400.0)).on_pick(|s: &mut App, i, _| s.show_tab(Tab::ALL[i])).build(k);
+    let tabs = SegmentedControl::new(&names, at).label("Part of the digest").as_tabs().on_pick(|s: &mut App, i, _| s.show_tab(Tab::ALL[i]));
+    // A plus marks what the digest doesn't have yet and can be made.
+    let tabs = Tab::ALL.iter().enumerate().fold(tabs, |t, (i, tab)| match tab {
+        Tab::Transcript => t,
+        _ if r.has(*tab) => t,
+        _ => t.icon(i, &glyphs::PLUS).description(i, "Not made yet"),
+    });
+    // As wide as the narrowest window allows, shared out by name so that all six read whole.
+    let mut snug = k.clone();
+    snug.segments_fit_labels = true;
+    snug.metrics.segmented = Some(SegmentedMetrics { padding_x: 8.0, ..SegmentedMetrics::kit(k) });
+    let tabs = tabs.width(Some(448.0)).icon_size(10.0).build(&snug);
+    let byline = row().w_full().gap(12.0).items_center().child(stretch(small(k, r.digest.byline()).truncate()));
+    let byline = byline.child(button(k, "download", "Download…", ButtonVariant::Neutral, |s, _| s.open_download()));
     let head = col()
         .key("head")
         .w_full()
@@ -50,15 +64,30 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(6.0)
                 .child(text(r.digest.title.clone()).key("title").font(title_font(k, 26.0)).color(k.c.text_base).wrap().selectable(true))
-                .child(small(k, r.digest.byline())),
+                .child(byline),
         )
         .child(tabs.key("tabs"));
     let mut root = col().w_full().h_full().min_h(0.0).items_center().gap(12.0);
     if r.player.is_some() {
         root = root.child(player(s, r, k));
     }
+    // On its own page the voice's controls are in its card.
+    if let Some((part, _)) = r.sound.as_ref().filter(|_| r.tab != Tab::Audio) {
+        let bar = row().key("voice-bar").w_full().max_w(760.0).px(28.0).gap(10.0).items_center();
+        root = root.child(
+            bar.child(small(k, format!("{} audio", part.label()))).child(stretch(voice(r, k))).child(
+                IconButton::new(&glyphs::CLOSE).variant(IconButtonVariant::GhostMuted).label("Stop the audio").on_press(|s: &mut App| {
+                    if let Some(r) = &mut s.reader {
+                        r.sound = None;
+                    }
+                }).build(k),
+            ),
+        );
+    }
     root.child(head).child(match r.tab {
         Tab::Transcript => transcript(r, k),
+        Tab::Slides => slides(s, r, k),
+        Tab::Audio => audio(s, r, k),
         tab => document(s, r, tab, k),
     })
 }
@@ -93,27 +122,28 @@ fn document(s: &App, r: &Reader, tab: Tab, k: &Kit) -> El {
         None => body = body.child(make(s, r, tab.key(), &format!("There is no {} yet.", tab.label().to_lowercase()), k)),
     }
     if tab == Tab::Digest {
-        body = body.child(line(k)).child(tags(r, k)).child(extras(s, r, k));
-    } else if r.documents.contains_key(tab.key()) {
-        body = body.child(line(k)).child(audio(s, r, tab.key(), k));
+        body = body.child(line(k)).child(tags(r, k));
     }
     scrolling(&format!("{}-{}", r.id, tab.key()), body)
 }
 
-/// A missing part, what making it costs, and the button that makes it.
+/// A missing part, and the button that makes it.
 fn make(s: &App, r: &Reader, kind: &str, why: &str, k: &Kit) -> El {
-    let kind_owned = kind.to_owned();
-    let mut c = row().w_full().gap(12.0).items_center().child(stretch(note(k, why)));
+    row().w_full().gap(12.0).items_center().child(stretch(note(k, why))).child(maker(s, r, kind, "Generate", ButtonVariant::Neutral, k))
+}
+
+/// The button that makes a part, with what it costs, or how far that is.
+fn maker(s: &App, r: &Reader, kind: &str, label: &str, look: ButtonVariant, k: &Kit) -> El {
     if s.running_for(&r.id, kind) {
-        c = c.child(Spinner::new().size(14.0).build(k)).child(note(k, "Working"));
-    } else {
-        let label = match r.estimates.get(kind) {
-            Some(cost) => format!("Generate · about {}", usd(*cost)),
-            None => "Generate".to_owned(),
-        };
-        c = c.child(button(k, &format!("make-{kind}"), label, ButtonVariant::Neutral, move |s, _| s.generate(&kind_owned)));
+        return row().gap(8.0).items_center().child(Spinner::new().size(14.0).build(k)).child(note(k, "Working"));
     }
-    c
+    let label = match r.estimates.get(kind) {
+        Some(cost) if *cost >= 0.01 => format!("{label} · about {}", usd(*cost)),
+        Some(cost) if *cost > 0.0 => format!("{label} · under $0.01"),
+        _ => label.to_owned(),
+    };
+    let kind = kind.to_owned();
+    button(k, &format!("make-{kind}"), label, look, move |s, _| s.generate(&kind))
 }
 
 fn tags(r: &Reader, k: &Kit) -> El {
@@ -152,41 +182,83 @@ fn tags(r: &Reader, k: &Kit) -> El {
     c.child(el().w(150.0).child(input.w_full().key("tag-input")))
 }
 
-fn extras(s: &App, r: &Reader, k: &Kit) -> El {
-    let slides = match r.slides.clone() {
-        Some(path) => row()
-            .w_full()
-            .gap(12.0)
-            .items_center()
-            .child(stretch(note(k, "Slides from this video, as a PowerPoint file.")))
-            .child(button(k, "open-slides", "Open slides", ButtonVariant::Neutral, move |s, tx| {
+/// Slides aren't made with the digest, so their page says what they are and what they cost.
+fn slides(s: &App, r: &Reader, k: &Kit) -> El {
+    let (title, why, act) = match r.slides.clone() {
+        Some(path) => {
+            let folder = path.clone();
+            let open = button(k, "open-slides", "Open slides", ButtonVariant::Contrast, move |s, tx| {
                 if tx.open_path(&path).is_err() {
                     s.fail(format!("{SYSTEM} couldn't open the slides. Is there an app for .pptx files?"));
                 }
-            })),
-        None => make(s, r, "slides", "No slides made from this video.", k),
+            });
+            let show = button(k, "show-slides", SHOW_FOLDER, ButtonVariant::Neutral, move |_, tx| {
+                let _ = tx.reveal_path(&folder);
+            });
+            let why = "A PowerPoint file with the slides shown in the video, each with what was said over it in the notes.";
+            ("The slides are ready", why, row().gap(8.0).child(open).child(show))
+        }
+        None => {
+            let title = if s.running_for(&r.id, "slides") { "Making the slides" } else { "No slides yet" };
+            let why = "yt2md can pick out the slides shown in the video and put them in a PowerPoint file, each with what was said over it in the notes. Best for talks and lectures.";
+            (title, why, maker(s, r, "slides", "Make slides", ButtonVariant::Contrast, k))
+        }
     };
-    col().w_full().gap(12.0).child(slides).child(audio(s, r, "digest", k))
+    let words = col().w_full().gap(4.0).child(text(title).font(k.ty.ui_medium).color(k.c.text_base)).child(note(k, why));
+    let card = row().key("slides-card").w_full().gap(16.0).items_start().px(20.0).py(20.0).radius(k.radius.lg).fill(k.c.layer_01);
+    let card = card.child(theme::tile(k, theme::SKY, &SLIDES, 44.0)).child(col().grow(1.0).shrink().min_w(0.0).gap(14.0).items_start().child(words).child(act));
+    scrolling(&format!("{}-slides", r.id), page("slides").child(card))
 }
 
-fn audio(s: &App, r: &Reader, part: &str, k: &Kit) -> El {
-    match r.audio.iter().find(|(name, _)| name == part).map(|(_, p)| p.clone()) {
-        Some(path) => row()
-            .w_full()
-            .gap(12.0)
-            .items_center()
-            .child(stretch(note(k, "A spoken version is ready.")))
-            .child(button(k, &format!("open-audio-{part}"), "Play audio", ButtonVariant::Neutral, move |s, tx| {
-                if tx.open_path(&path).is_err() {
-                    s.fail(format!("{SYSTEM} couldn't open the audio file."));
+/// Every text's spoken version: a player for the ones that exist, a button for the others.
+fn audio(s: &App, r: &Reader, k: &Kit) -> El {
+    let paid = s.settings.get("values").is_some_and(|v| st(v, "tts_provider") == "elevenlabs");
+    let why = if paid {
+        "Listen instead of reading. Making a version uses your ElevenLabs credits.".to_owned()
+    } else {
+        format!("Listen instead of reading. Versions are made with a voice from this {COMPUTER}, for free.")
+    };
+    let mut body = page("audio").gap(16.0).child(note(k, why));
+    for part in Tab::SPOKEN {
+        let name = part.key();
+        let title = text(part.label()).font(k.ty.ui_medium).color(k.c.text_base);
+        let mut card = col().key(format!("audio-{name}")).w_full().gap(10.0).px(16.0).py(14.0).radius(k.radius.lg).fill(k.c.layer_01);
+        let made = r.audio.iter().find(|(n, _)| n == name).map(|(_, p)| p.clone());
+        card = card.child(match made {
+            Some(path) => {
+                let head = row().w_full().gap(8.0).items_center().child(stretch(title));
+                let head = head.child(button(k, &format!("show-audio-{name}"), SHOW_FOLDER, ButtonVariant::Ghost, move |_, tx| {
+                    let _ = tx.reveal_path(&path);
+                }));
+                if r.sound.as_ref().is_some_and(|(t, _)| *t == part) {
+                    col().w_full().gap(10.0).child(head).child(voice(r, k))
+                } else {
+                    head.child(button(k, &format!("play-audio-{name}"), "Play", ButtonVariant::Contrast, move |s, tx| s.play_sound(part, tx)))
                 }
-            })),
-        None => {
-            let paid = s.settings.get("values").is_some_and(|v| st(v, "tts_provider") == "elevenlabs");
-            let why = if paid { "No spoken version yet. Making one uses your ElevenLabs credits." } else { "No spoken version yet." };
-            make(s, r, &format!("audio_{part}"), why, k)
-        }
+            }
+            None if !r.documents.contains_key(name) => {
+                let first = format!("There is no {name} to read out yet.");
+                row().w_full().gap(12.0).items_center().child(stretch(col().gap(2.0).child(title).child(small(k, first))))
+            }
+            None => row()
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .child(stretch(title))
+                .child(maker(s, r, &format!("audio_{name}"), "Make audio", ButtonVariant::Neutral, k)),
+        });
+        body = body.child(card);
     }
+    scrolling(&format!("{}-audio", r.id), body)
+}
+
+/// The controls of the spoken version being played, or why it can't be.
+fn voice(r: &Reader, k: &Kit) -> El {
+    let Some(p) = r.voice() else { return el() };
+    if let PlayerState::Failed(why) = p.state() {
+        return note(k, format!("This file doesn't play: {why}"));
+    }
+    controls(p, Reader::voice, "voice", k)
 }
 
 fn transcript(r: &Reader, k: &Kit) -> El {
@@ -237,7 +309,6 @@ fn player(s: &App, r: &Reader, k: &Kit) -> El {
         }
         return col().key("player-note").w_full().max_w(760.0).px(28.0).child(c.build(k));
     }
-    let dur = p.duration().filter(|d| *d > 0.0).unwrap_or(0.0);
     let playing = p.is_playing();
     let mut c = col().key("player").w_full().max_w(760.0).px(28.0).gap(6.0);
     if !p.is_audio() {
@@ -252,12 +323,19 @@ fn player(s: &App, r: &Reader, k: &Kit) -> El {
                     .h(VIDEO_H)
                     .radius(k.radius.md)
                     .video(p, SurfaceFit::Fit)
-                    .on_press(|s: &mut App, tx: &mut Tx| s.toggle_play(tx)),
+                    .on_press(|s: &mut App, tx: &mut Tx| s.toggle_play(Reader::video, tx)),
             ),
         );
     }
+    c.child(controls(p, Reader::video, "video", k))
+}
+
+/// Play or pause, the position, and the time.
+fn controls(p: &rune::Player, which: Which, key: &str, k: &Kit) -> El {
+    let dur = p.duration().filter(|d| *d > 0.0).unwrap_or(0.0);
+    let playing = p.is_playing();
     let press = el()
-        .key("play")
+        .key(format!("play-{key}"))
         .role("button")
         .label(if playing { "Pause" } else { "Play" })
         .size(38.0, 38.0)
@@ -267,29 +345,27 @@ fn player(s: &App, r: &Reader, k: &Kit) -> El {
         .hover_fill(k.c.contrast_hover)
         .hover_scale(1.06)
         .press_scale(0.94)
-        .on_press(|s: &mut App, tx: &mut Tx| s.toggle_play(tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| s.toggle_play(which, tx))
         .child(rune::icon(if playing { &PAUSE } else { &PLAY }, 17.0).color(k.c.icon_contrast));
-    c.child(
-        row()
-            .w_full()
-            .gap(10.0)
-            .items_center()
-            .child(press)
-            .child(scrub(p.time(), dur, k))
-            .child(text(format!("{} / {}", clock(p.time()), clock(dur))).key("clock").font(k.ty.small).color(k.c.text_muted)),
-    )
+    row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(press)
+        .child(scrub(p.time(), dur, which, key, k))
+        .child(text(format!("{} / {}", clock(p.time()), clock(dur))).key(format!("clock-{key}")).font(k.ty.small).color(k.c.text_muted))
 }
 
-fn scrub(time: f64, dur: f64, k: &Kit) -> El {
+fn scrub(time: f64, dur: f64, which: Which, key: &str, k: &Kit) -> El {
     let done = if dur > 0.0 { (time / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    let go = |s: &mut App, at: f64, rough: bool, tx: &mut Tx| {
-        if let Some(p) = s.reader.as_ref().and_then(|r| r.player.as_ref()) {
+    let go = move |s: &mut App, at: f64, rough: bool, tx: &mut Tx| {
+        if let Some(p) = s.reader.as_ref().and_then(which) {
             if rough { p.seek_fast(at) } else { p.seek(at) }
             tx.wake_after(std::time::Duration::from_millis(16));
         }
     };
     row()
-        .key("scrub")
+        .key(format!("scrub-{key}"))
         .role("slider")
         .label("Playback position")
         .range_value(time, 0.0, dur.max(1e-6))
@@ -331,5 +407,53 @@ fn delete_dialog(s: &App, r: &Reader, k: &Kit, layer: &mut Vec<El>) {
                 .child(button(k, "delete-now", "Delete", ButtonVariant::Danger, |s, _| s.delete_open())),
         )
         .on_close(|s: &mut App| s.deleting = false)
+        .build(k, layer);
+}
+
+/// Which texts go into the Markdown file, and where it goes.
+fn download_dialog(r: &Reader, k: &Kit, layer: &mut Vec<El>) {
+    let none = Vec::new();
+    let chosen = r.download.as_ref().unwrap_or(&none);
+    let mut list = col().w_full().gap(12.0);
+    for part in Tab::TEXTS {
+        let words = r.words.get(part.key());
+        let size = words.map_or("Not made yet".to_owned(), |n| format!("{} words", thousands(*n)));
+        let tick = Checkbox::new(chosen.contains(&part)).label(part.label()).aria_disabled(words.is_none());
+        let tick = if words.is_some() { tick.on_toggle(move |s: &mut App| s.tick_download(part)) } else { tick };
+        list = list.child(row().key(format!("part-{}", part.key())).w_full().items_center().child(stretch(tick.build(k).w_full())).child(small(k, size)));
+    }
+    let total: u64 = chosen.iter().filter_map(|t| r.words.get(t.key())).sum();
+    let ready = !chosen.is_empty();
+    let name = r.file_name.clone();
+    let act = |label: &str, look: ButtonVariant| Button::new(label).variant(look).disabled(!ready);
+    let copy = act("Copy", ButtonVariant::Neutral).on_press(|s: &mut App, _: &mut Tx| s.copy_download()).build(k).key("download-copy");
+    let save = act("Save file…", ButtonVariant::Contrast)
+        .on_press(move |_: &mut App, tx: &mut Tx| {
+            let mut options = FileDialogOptions::new().filter("Markdown", &["md"]);
+            options.file_name = Some(name.clone());
+            tx.save_file(options, |s: &mut App, answer, _| match answer {
+                Ok(Some(path)) => s.save_download(path),
+                Ok(None) => {}
+                Err(e) => s.fail(format!("The save window didn't open: {e}")),
+            });
+        })
+        .build(k)
+        .key("download-save");
+    Dialog::new("download-dialog", "Download as Markdown")
+        .open(r.download.is_some())
+        .width(420.0)
+        .fit()
+        .description("One text file with the parts you choose, ready for ChatGPT, Claude, NotebookLM or your notes.")
+        .child(col().w_full().px(16.0).pt(4.0).pb(16.0).child(list))
+        .footer(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(stretch(small(k, if ready { format!("{} words in all", thousands(total)) } else { "Choose at least one part".into() })))
+                .child(copy)
+                .child(save),
+        )
+        .on_close(|s: &mut App| s.close_download())
         .build(k, layer);
 }
