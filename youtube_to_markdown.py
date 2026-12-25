@@ -31,6 +31,7 @@ Requirements:
 """
 
 import argparse
+import contextlib
 import functools
 import json
 import os
@@ -53,63 +54,6 @@ from typing import Dict, List, Optional, Tuple
 # visual signal but real hashing/IO overhead. Truncating keeps the dedupe
 # and vision-pick stages bounded.
 SCENE_FRAME_HARD_CAP = 500
-
-
-def extract_scene_frames(video: Path, out_dir: Path, threshold: float = 0.2) -> List[Tuple[Path, float]]:
-    """Run ffmpeg scene detection. Returns list of (frame_path, timestamp_seconds)."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    cmd = [
-        tool_path("ffmpeg"), "-hide_banner", "-y",
-        "-i", str(video),
-        "-vf", f"select='eq(n,0)+gt(scene,{threshold})',showinfo",
-        "-vsync", "vfr",
-        "-q:v", "3",
-        str(out_dir / "scene_%04d.jpg"),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed:\n{proc.stderr}")
-
-    timestamps = [float(m) for m in re.findall(r"pts_time:([\d.]+)", proc.stderr)]
-    frame_files = sorted(out_dir.glob("scene_*.jpg"))
-    if len(frame_files) != len(timestamps):
-        n = min(len(frame_files), len(timestamps))
-        frame_files, timestamps = frame_files[:n], timestamps[:n]
-
-    if len(frame_files) > SCENE_FRAME_HARD_CAP:
-        # Evenly-spaced subsample so we keep visual diversity across the
-        # whole video, not just the first chunk.
-        step = len(frame_files) / SCENE_FRAME_HARD_CAP
-        keep = [int(i * step) for i in range(SCENE_FRAME_HARD_CAP)]
-        frame_files = [frame_files[i] for i in keep]
-        timestamps = [timestamps[i] for i in keep]
-
-    return list(zip(frame_files, timestamps))
-
-
-def extract_interval_frames(video: Path, out_dir: Path, interval: float, duration: float) -> List[Tuple[Path, float]]:
-    """Sample one frame every `interval` seconds. Returns (frame_path, timestamp) list."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if interval <= 0:
-        return []
-
-    fps = 1.0 / interval
-    cmd = [
-        tool_path("ffmpeg"), "-hide_banner", "-y",
-        "-i", str(video),
-        "-vf", f"fps={fps}",
-        "-q:v", "3",
-        str(out_dir / "interval_%04d.jpg"),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg interval sampling failed:\n{proc.stderr}")
-
-    frame_files = sorted(out_dir.glob("interval_*.jpg"))
-    # ffmpeg's fps filter places the first frame at t≈interval/2; reconstruct timestamps.
-    timestamps = [min(duration, interval * (i + 0.5)) for i in range(len(frame_files))]
-    return list(zip(frame_files, timestamps))
 
 
 def has_video_stream(path: Path) -> bool:
@@ -622,7 +566,15 @@ def get_video_duration(video: Path) -> float:
         tool_path("ffprobe"), "-v", "error", "-show_entries", "format=duration",
         "-of", "json", str(video),
     ])
-    return float(json.loads(out)["format"]["duration"])
+    known = json.loads(out)["format"].get("duration")
+    if known is not None:
+        return float(known)
+    # Browser recordings (WebM) often leave the length out: find the last packet.
+    out = subprocess.check_output([
+        tool_path("ffprobe"), "-v", "error", "-show_entries", "packet=pts_time",
+        "-of", "csv=p=0", str(video),
+    ], text=True)
+    return max((float(t) for t in re.findall(r"^\d+(?:\.\d+)?", out, re.M)), default=0.0)
 
 
 def probe_media(path: Path) -> dict:
@@ -1247,6 +1199,8 @@ def _transcribe_with_whisper(
     afterwards. Detected language is used as the SRT filename suffix so the
     existing cache-by-glob logic in fetch_youtube picks it up on re-runs.
     """
+    if not probe_media(media_path)["audio"]:
+        raise RuntimeError(f"No speech found: {media_path.name} has no sound.")
     try:
         from faster_whisper import WhisperModel
     except ImportError as e:
@@ -1347,7 +1301,8 @@ def _pick_caption_lang(info: dict) -> Optional[Tuple[str, bool]]:
     An LLM translating the auto-caption-of-original-audio is single degradation
     and produces better digests.
     """
-    manual = info.get("subtitles") or {}
+    # A past livestream lists its chat replay among the subtitles.
+    manual = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat"}
     auto = info.get("automatic_captions") or {}
     audio_lang = (info.get("language") or "").lower()
 
@@ -3121,6 +3076,18 @@ def _read_answer(label: str, text: str, schema):
         raise LLMError(f"{label} returned an answer that couldn't be read: {str(e)[:300]}")
 
 
+@contextlib.contextmanager
+def _billed(provider: str, model: str, usage):
+    """Log what an answer cost when it turns out to be unusable. A usable one is
+    logged by whoever asked for it."""
+    try:
+        yield
+    except LLMError:
+        record_llm_usage(video_id=None, kind="unusable_answer", model=model,
+                         backend_name=provider, usage=usage)
+        raise
+
+
 class AnthropicAPIBackend:
     """Anthropic's Messages API, through its SDK."""
     name = "anthropic"
@@ -3158,7 +3125,8 @@ class AnthropicAPIBackend:
     def vision_parse(self, *, system: str, content_blocks: list,
                      model: str, max_tokens: int, schema):
         text, usage = self._ask(system, content_blocks, model, max_tokens, schema)
-        return _read_answer("Anthropic", text, schema), usage
+        with _billed(self.name, model, usage):
+            return _read_answer("Anthropic", text, schema), usage
 
     def _ask(self, system, content, model, max_tokens, schema=None):
         import anthropic
@@ -3173,14 +3141,16 @@ class AnthropicAPIBackend:
             messages=[{"role": "user", "content": content}],
             **({"output_config": config} if config else {}))
         why = str(r.stop_reason or "")
-        text = _finish_answer(
-            "Anthropic", "".join(b.text for b in r.content if b.type == "text"),
-            why in ("max_tokens", "model_context_window_exceeded"), schema is not None,
-            "refusal" if why == "refusal" else "")
+        with _billed(self.name, model, r.usage):
+            text = _finish_answer(
+                "Anthropic", "".join(b.text for b in r.content if b.type == "text"),
+                why in ("max_tokens", "model_context_window_exceeded"), schema is not None,
+                "refusal" if why == "refusal" else "")
         return text, r.usage
 
     def text_batch(self, requests, *, poll_secs: float = 20.0,
-                   timeout_secs: float = 7200.0, log=None) -> dict:
+                   timeout_secs: float = 7200.0, cancel_secs: float = 600.0,
+                   log=None) -> dict:
         """Submit many text() calls as ONE Message Batch — 50% off all tokens.
 
         `requests`: iterable of (custom_id, system, user_text, model, max_tokens).
@@ -3215,23 +3185,34 @@ class AnthropicAPIBackend:
         batch = self._client.messages.batches.create(requests=reqs)
         if log:
             log(f"batch {batch.id} submitted ({len(reqs)} request(s))")
-        deadline = _t.monotonic() + timeout_secs
+        # A dropped connection must not lose a batch that is being billed, so
+        # keep asking until the deadline. Then cancel, and give it a while to
+        # hand over what was already finished.
+        deadline, cancelled = _t.monotonic() + timeout_secs, False
         while True:
-            b = self._client.messages.batches.retrieve(batch.id)
-            if b.processing_status == "ended":
-                break
-            if _t.monotonic() > deadline:
-                # Rare: batches almost always finish well inside the window.
-                # Bail on the wait and let the caller sync-fall-back. (A future
-                # refinement: persist batch.id and reconcile on the next poll
-                # instead of blocking here.)
+            try:
+                b = self._client.messages.batches.retrieve(batch.id)
+                if b.processing_status == "ended":
+                    results = list(self._client.messages.batches.results(batch.id))
+                    break
+            except Exception as e:
                 if log:
-                    log(f"batch {batch.id} still '{b.processing_status}' after "
-                        f"{int(timeout_secs)}s — abandoning the wait")
-                return {}
+                    log(f"batch {batch.id}: couldn't check it ({type(e).__name__})")
+            if _t.monotonic() > deadline:
+                if cancelled:
+                    return {}
+                if log:
+                    log(f"batch {batch.id} not finished after {int(timeout_secs)}s: "
+                        "cancelling it")
+                try:
+                    self._client.messages.batches.cancel(batch.id)
+                except Exception as e:
+                    if log:
+                        log(f"batch {batch.id}: couldn't cancel it ({type(e).__name__})")
+                deadline, cancelled = _t.monotonic() + cancel_secs, True
             _t.sleep(poll_secs)
         out: dict = {}
-        for r in self._client.messages.batches.results(batch.id):
+        for r in results:
             if r.result.type == "succeeded":
                 msg = r.result.message
                 text = "".join(blk.text for blk in msg.content if blk.type == "text")
@@ -3293,7 +3274,8 @@ class _HTTPBackend:
     def vision_parse(self, *, system: str, content_blocks: list,
                      model: str, max_tokens: int, schema):
         text, usage = self._ask(system, content_blocks, model, max_tokens, schema)
-        return _read_answer(self.label, text, schema), usage
+        with _billed(self.name, model, usage):
+            return _read_answer(self.label, text, schema), usage
 
     @staticmethod
     def _effort(max_tokens: int) -> str:
@@ -3402,18 +3384,20 @@ class OpenAIBackend(_HTTPBackend):
         why = (r.get("incomplete_details") or {}).get("reason") or ""
         if r.get("status") == "failed":
             refusal = (r.get("error") or {}).get("message") or "the request failed"
-        text = _finish_answer(
-            self.label,
-            "".join(c.get("text") or "" for c in parts if c.get("type") == "output_text"),
-            why == "max_output_tokens", schema is not None,
-            refusal or ("content filter" if why == "content_filter" else ""))
         u = r.get("usage") or {}
         cached = u.get("input_tokens_details") or {}
         read, written = cached.get("cached_tokens") or 0, cached.get("cache_write_tokens") or 0
-        return text, _SN(
+        usage = _SN(
             input_tokens=max(0, (u.get("input_tokens") or 0) - read - written),
             output_tokens=u.get("output_tokens") or 0,
             cache_read_input_tokens=read, cache_creation_input_tokens=written)
+        with _billed(self.name, model, usage):
+            text = _finish_answer(
+                self.label,
+                "".join(c.get("text") or "" for c in parts if c.get("type") == "output_text"),
+                why == "max_output_tokens", schema is not None,
+                refusal or ("content filter" if why == "content_filter" else ""))
+        return text, usage
 
 
 class GeminiBackend(_HTTPBackend):
@@ -3454,19 +3438,21 @@ class GeminiBackend(_HTTPBackend):
         }, (config, "thinkingConfig"))
         answer = (r.get("candidates") or [{}])[0]
         why = answer.get("finishReason") or ""
-        text = _finish_answer(
-            self.label,
-            "".join(p.get("text") or "" for p in (answer.get("content") or {}).get("parts") or ()
-                    if not p.get("thought")),
-            why == "MAX_TOKENS", schema is not None,
-            (r.get("promptFeedback") or {}).get("blockReason")
-            or (why if why not in ("", "STOP", "MAX_TOKENS") else ""))
         u = r.get("usageMetadata") or {}
         cached = u.get("cachedContentTokenCount") or 0
-        return text, _SN(
+        usage = _SN(
             input_tokens=max(0, (u.get("promptTokenCount") or 0) - cached),
             output_tokens=(u.get("candidatesTokenCount") or 0) + (u.get("thoughtsTokenCount") or 0),
             cache_read_input_tokens=cached, cache_creation_input_tokens=0)
+        with _billed(self.name, model, usage):
+            text = _finish_answer(
+                self.label,
+                "".join(p.get("text") or "" for p in (answer.get("content") or {}).get("parts") or ()
+                        if not p.get("thought")),
+                why == "MAX_TOKENS", schema is not None,
+                (r.get("promptFeedback") or {}).get("blockReason")
+                or (why if why not in ("", "STOP", "MAX_TOKENS") else ""))
+        return text, usage
 
 
 BACKENDS = {"anthropic": AnthropicAPIBackend, "openai": OpenAIBackend, "gemini": GeminiBackend}
@@ -4142,7 +4128,7 @@ def write_channels(channels: List[str]) -> None:
     get_data_dir().mkdir(parents=True, exist_ok=True)
     body = "# YouTube channels to watch. One URL per line. Lines starting with # are ignored.\n"
     body += "\n".join(channels) + ("\n" if channels else "")
-    channels_file().write_text(body)
+    _atomic_write_text(channels_file(), body)
 
 
 def load_state() -> dict:
@@ -4154,7 +4140,7 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     get_data_dir().mkdir(parents=True, exist_ok=True)
-    state_file().write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    _atomic_write_text(state_file(), json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 # ---- watch subcommands ----
@@ -4178,16 +4164,11 @@ def normalize_channel_url(url: str) -> str:
 
 
 def cmd_watch_add(args) -> int:
-    url = normalize_channel_url(args.url)
-    if not is_url(url):
-        sys.exit(f"Not a URL: {url}")
-    channels = read_channels()
-    if url in channels:
-        print(f"Already watching: {url}")
-        return 0
-    channels.append(url)
-    write_channels(channels)
-    print(f"Added: {url}")
+    try:
+        r = add_subscription(args.url)
+    except ValueError as e:
+        sys.exit(str(e))
+    print(f"{'Added' if r['status'] == 'added' else 'Already watching'}: {r['url']}")
     return 0
 
 
@@ -4206,13 +4187,10 @@ def cmd_watch_list(args) -> int:
 
 
 def cmd_watch_remove(args) -> int:
-    url = args.url.strip()
-    channels = read_channels()
-    if url not in channels:
-        sys.exit(f"Not in list: {url}")
-    channels = [c for c in channels if c != url]
-    write_channels(channels)
-    print(f"Removed: {url}")
+    r = remove_subscription(args.url)
+    if r["status"] == "missing":
+        sys.exit(f"Not in list: {r['url']}")
+    print(f"Removed: {r['url']}")
     return 0
 
 
@@ -4603,6 +4581,8 @@ def _digest_video(
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     digest_path = output_dir / "digest.md"
+    if digest_path.exists():
+        return 0, f"{video_id} already has a digest"  # added in the app meanwhile
     url = f"https://youtu.be/{video_id}"
     args = [url, "-o", str(digest_path), "--source", source]
     if defer_panel:
@@ -4644,6 +4624,7 @@ _PERMANENT_FAILURE_PATTERNS = (
     "private video",
     "video unavailable",
     "this video is no longer available",
+    "no speech found",
     "removed by the uploader",
     "removed for violating",
     "sign in to confirm your age",
@@ -4699,7 +4680,12 @@ def _poll_subscriptions() -> int:
     for channel_url in channels:
         print(f"--- {channel_url}")
         seen = set(state["channels"].get(channel_url, {}).get("seen", []))
-        latest_ids = _list_channel_videos(channel_url)
+        try:
+            latest_ids = _list_channel_videos(channel_url)
+        except Exception as e:
+            print(f"  FAILED to list this channel: {e}", file=sys.stderr)
+            any_failures = True
+            continue
 
         if not seen:
             print(f"  first run, seeding state with {len(latest_ids)} videos (no backfill)")
@@ -5342,7 +5328,7 @@ def _tail_log(path: Path, n: int = 20) -> str:
 
 
 
-_VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})")
+_VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})")
 
 # The source link a digest carries under its title. Two labels, because a
 # local recording links to the local media path rather than to YouTube —
@@ -6009,7 +5995,9 @@ def retry_job(job_id: int) -> dict:
         blocked = check_budget(action=f"retry {job['video_id'] or job['kind']}")
         if blocked:
             return {"status": "blocked", "reason": blocked}
-    return spawn_job(json.loads(job["args"]), kind=job["kind"],
+    # A subscription check leaves these two for its batch, which is long gone.
+    args = [a for a in json.loads(job["args"]) if a not in ("--no-panel", "--no-takeaway")]
+    return spawn_job(args, kind=job["kind"],
                      video_id=job["video_id"], url=job["url"] or "",
                      title=job["title"] or "", source=job["source"],
                      cwd=Path(job["cwd"]))
@@ -7053,24 +7041,6 @@ def _read_topics_for_digest(digest_id: str) -> dict:
     return out
 
 
-def _digest_meta_row(digest_id: str) -> dict:
-    """Return the digest_meta row as a dict, or {} if absent."""
-    with _library_connect() as conn:
-        row = conn.execute(
-            "SELECT source_kind, added_at, user_dismissed, user_saved "
-            "FROM digest_meta WHERE digest_id = ?",
-            (digest_id,),
-        ).fetchone()
-    if not row:
-        return {}
-    return {
-        "source_kind": row[0],
-        "added_at": row[1],
-        "user_dismissed": bool(row[2]),
-        "user_saved": bool(row[3]),
-    }
-
-
 def _record_digest_added(
     digest_id: str,
     *,
@@ -7357,6 +7327,14 @@ def search_library(
 # ---- Module-level artifact builders ------------------------------------
 #
 # One builder per artifact, shared by the pipeline, the CLI and the engine.
+
+def _saved_upload_date(digest_dir: Path) -> Optional[str]:
+    """When the video was published, as saved beside its digest."""
+    try:
+        return json.loads((digest_dir / "metadata.json").read_text()).get("upload_date")
+    except (OSError, ValueError):
+        return None
+
 
 def _resolve_cached_srt_for(
     video_id: str,
@@ -7733,7 +7711,7 @@ def build_takeaway_for_video(
     takeaway_text, t_usage = generate_takeaway_prose(
         digest_md.read_text(), panel_text, segments,
         model=takeaway_model,
-        publish_date=None,
+        publish_date=_saved_upload_date(digests_dir / video_id),
         source_lang=lang,
         output_language=s.get("digest_language") or "auto",
         backend=backend,
@@ -7826,6 +7804,8 @@ def batch_panels_for_videos(
     for vid in pending:
         got = results.get(vid)
         if got is None:
+            if (digests_dir / vid / "panel.md").exists():
+                continue  # made in the app while the batch ran
             log(f"  [warn] {vid}: absent from panel batch — synchronous fallback")
             try:
                 build_panel_for_video(vid, digests_dir=digests_dir)
@@ -7837,6 +7817,8 @@ def batch_panels_for_videos(
             video_id=vid, kind="panel", model=panel_model,
             backend_name=backend.name, usage=usage, batch=True,
         )
+        if (digests_dir / vid / "panel.md").exists():
+            continue  # made in the app while the batch ran
         _atomic_write_text(digests_dir / vid / "panel.md", text)
         _atomic_write_json(digests_dir / vid / "panel.json",
                            panel_text_to_json(text))
@@ -7878,7 +7860,7 @@ def batch_takeaways_for_videos(
         segments = parse_srt(srt_path)
         system, user_text, max_tokens = build_takeaway_request(
             digest_md.read_text(), panel_text, segments, model=takeaway_model,
-            publish_date=None, source_lang=lang, output_language=output_language,
+            publish_date=_saved_upload_date(digests_dir / vid), source_lang=lang, output_language=output_language,
         )
         requests.append((vid, system, user_text, takeaway_model, max_tokens))
         pending.append(vid)
@@ -7893,6 +7875,8 @@ def batch_takeaways_for_videos(
     for vid in pending:
         got = results.get(vid)
         if got is None:
+            if (digests_dir / vid / "takeaway.md").exists():
+                continue  # made in the app while the batch ran
             log(f"  [warn] {vid}: absent from takeaway batch — synchronous fallback")
             try:
                 build_takeaway_for_video(vid, digests_dir=digests_dir)
@@ -7907,6 +7891,8 @@ def batch_takeaways_for_videos(
         body = render_takeaway_markdown(
             text, video_url=video_url_for(vid),
         )
+        if (digests_dir / vid / "takeaway.md").exists():
+            continue  # made in the app while the batch ran
         _atomic_write_text(digests_dir / vid / "takeaway.md", body)
         _atomic_write_json(digests_dir / vid / "takeaway.json",
                            takeaway_text_to_json(body))
@@ -8081,6 +8067,12 @@ def _run_digest_job(
 MEDIA_EXTS = (".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mp3", ".m4a", ".wav")
 
 
+def _srt_lang(srt: Path) -> str:
+    """The language in a "<name>.<lang>.srt" file name, or English."""
+    m = re.search(r"\.([A-Za-z]{2}(?:-[A-Za-z0-9]+)?)$", srt.stem)
+    return m.group(1) if m else "en"
+
+
 def stage_local_recording(
     path: Path,
     *,
@@ -8119,19 +8111,22 @@ def stage_local_recording(
             # a symlink.
             os.link(path, staged_mp4)
         except OSError:
-            shutil.copy2(path, staged_mp4)
+            # Under another name until complete: an interrupted copy must not
+            # pass for the whole recording next time.
+            part = staged_mp4.with_name(f"{staged_mp4.name}.{os.getpid()}.part")
+            try:
+                shutil.copy2(path, part)
+                _replace_file(part, staged_mp4)
+            finally:
+                part.unlink(missing_ok=True)
 
     staged_srt: Optional[Path] = None
     if srt is not None:
         srt = Path(srt).expanduser().resolve()
         if not srt.exists():
             raise ValueError(f"SRT not found: {srt}")
-        # Preserve a "<name>.<lang>.srt" language tag if the caller's file
-        # carries one; _resolve_cached_srt_for reads the lang back off this
-        # filename, and a wrong tag would mislabel the transcript.
-        lang_m = re.search(r"\.([A-Za-z]{2}(?:-[A-Za-z0-9]+)?)$", srt.stem)
-        lang = lang_m.group(1) if lang_m else "en"
-        staged_srt = cache_dir / f"{video_id}.{lang}.srt"
+        # Keep the language in the name: _resolve_cached_srt_for reads it back.
+        staged_srt = cache_dir / f"{video_id}.{_srt_lang(srt)}.srt"
         if staged_srt.resolve() != srt:
             shutil.copyfile(srt, staged_srt)
     else:
@@ -9691,7 +9686,7 @@ def _subcommand_main(argv: List[str]) -> int:
     list_p.add_argument("-q", default="", help="Substring match on title")
     list_p.add_argument("--topic", default="", help="Exact-match on a topic tag")
     list_p.add_argument("--source", default="",
-                        choices=("", "subscription", "oneoff", "meta", "playlist", "local"),
+                        choices=("", "subscription", "oneoff", "playlist", "local"),
                         help="Provenance filter")
     list_p.add_argument("--saved", action="store_true",
                         help="Only digests marked saved")
@@ -9760,7 +9755,7 @@ def _subcommand_main(argv: List[str]) -> int:
     digest_p.add_argument("--wait", action="store_true",
                           help="Block until the pipeline finishes (default: detached)")
     digest_p.add_argument("--source", default="oneoff",
-                          choices=("oneoff", "subscription", "meta", "playlist"),
+                          choices=("oneoff", "subscription", "playlist"),
                           help="Provenance stamp (default: oneoff)")
     digest_p.add_argument("--json", action="store_true", help="Emit JSON")
     digest_p.set_defaults(func=cmd_digest)
@@ -9918,7 +9913,9 @@ def _main():
     ap.add_argument("--deck", nargs="?", const="__default__", default=None, metavar="PATH",
                     help="Override the slides output path (default: <digest_dir>/slides.pptx).")
     ap.add_argument("--deck-only", action="store_true",
-                    help="Skip the digest entirely — only build the deck. No API key needed.")
+                    help="Skip the digest — only build the deck. Works without an API key; with "
+                         "one, a small paid call picks out the real slides "
+                         "(--no-slide-classification skips it).")
     ap.add_argument("--no-vision", action="store_true",
                     help="Disable vision-based frame picking for the digest. Cheaper but the "
                          "frames may be less illustrative.")
@@ -9930,7 +9927,7 @@ def _main():
     ap.add_argument("--no-tagging", action="store_true",
                     help="Skip the LLM topic-tagging step. Tags drive the library's "
                          "topic filter; skip when iterating on the pipeline locally.")
-    ap.add_argument("--source", choices=("oneoff", "subscription", "meta", "playlist", "local"),
+    ap.add_argument("--source", choices=("oneoff", "subscription", "playlist", "local"),
                     default="oneoff",
                     help="Provenance tag stamped into digest_meta. Defaults to 'oneoff' "
                          "(direct CLI / the app's Add page). The watch run loop passes "
@@ -10081,6 +10078,7 @@ def _main():
             srt_path = Path(args.srt).expanduser()
             if not srt_path.exists():
                 sys.exit(f"SRT not found: {srt_path}")
+            source_lang = args.source_lang or _srt_lang(srt_path)
         else:
             # No SRT given. Reuse one cached next to the video (a re-run of a
             # staged recording), else transcribe. A local recording has no
@@ -10105,10 +10103,13 @@ def _main():
                 print(f"[0/5] No transcript given — transcribing with Whisper "
                       f"({args.whisper_model})...")
                 _whisper_t0 = _time.monotonic()
-                srt_path, detected = _transcribe_with_whisper(
-                    video_path, video_path.parent, video_path.stem,
-                    model_name=args.whisper_model,
-                )
+                try:
+                    srt_path, detected = _transcribe_with_whisper(
+                        video_path, video_path.parent, video_path.stem,
+                        model_name=args.whisper_model,
+                    )
+                except RuntimeError as e:
+                    sys.exit(str(e))
                 timings["whisper"] = round(_time.monotonic() - _whisper_t0, 3)
                 source_lang = args.source_lang or detected or "en"
                 fetch_meta["used_whisper"] = True
@@ -10192,6 +10193,9 @@ def _main():
         print(f"[3/5] Parsing SRT: {srt_path.name}")
         segments = parse_srt(srt_path)
         print(f"      {len(segments)} transcript segments")
+        if do_digest and not segments:
+            # With nothing to go on, the model would make a summary up.
+            sys.exit("No speech found, so there is nothing to digest.")
 
         print("[4/5] Aligning transcript to frames...")
 
@@ -10209,6 +10213,8 @@ def _main():
             slide_classify_enabled = (
                 settings.get("slide_classification", True)
                 and not args.no_slide_classification
+                # A digest was already checked against the budget; --deck-only wasn't.
+                and (do_digest or not check_budget(action="pick out the slides"))
             )
             if slide_classify_enabled and len(deck_frames) > _GRID_CELLS:
                 try:
@@ -10293,6 +10299,39 @@ def _main():
                     print(f"      vision skipped ({type(e).__name__}: {e}); "
                           "falling back to timestamp picks.")
 
+            # Saved before the digest, which copies the channel and date from it.
+            digest_dir = digest_path.parent
+            import datetime as _dt
+            added_at_iso = _dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+            metadata = {
+                "video_id": video_path.stem,
+                "title": video_title,
+                "url": video_url,
+                "upload_date": upload_date,
+                "channel_id": channel_id or None,
+                "channel_name": channel_name or None,
+                "channel_url": channel_url or None,
+                "has_thumbnail": False,
+                "has_channel_thumbnail": False,
+                # New: provenance + curation fields. Topics are filled
+                # in by the tagging step below (best-effort).
+                "source": {
+                    "kind": args.source,
+                    "added_at": added_at_iso,
+                },
+                "topics": [],
+                "user_tags": [],
+                "user_dismissed": False,
+                "user_saved": False,
+            }
+
+            def save_metadata():
+                try:
+                    _atomic_write_json(digest_dir / "metadata.json", metadata)
+                except OSError:
+                    pass
+
+            save_metadata()
             write_markdown_digest(
                 digest, frames, duration, digest_path, images_dir, vision_picks,
                 video_title=video_title, video_url=video_url,
@@ -10304,7 +10343,6 @@ def _main():
             # avatar as a secondary anchor. Best-effort: thumbnails are
             # nice-to-have, not load-bearing, so we don't fail the pipeline
             # on a missed download.
-            digest_dir = digest_path.parent
             thumbnail_local: Optional[Path] = None
             channel_thumbnail_local: Optional[Path] = None
             if thumbnail_url:
@@ -10327,35 +10365,9 @@ def _main():
                         print(f"      channel avatar: {ch_cand.name}")
                 else:
                     channel_thumbnail_local = ch_cand
-            import datetime as _dt
-            added_at_iso = _dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
-            metadata = {
-                "video_id": video_path.stem,
-                "title": video_title,
-                "url": video_url,
-                "upload_date": upload_date,
-                "channel_id": channel_id or None,
-                "channel_name": channel_name or None,
-                "channel_url": channel_url or None,
-                "has_thumbnail": thumbnail_local is not None,
-                "has_channel_thumbnail": channel_thumbnail_local is not None,
-                # New: provenance + curation fields. Topics are filled
-                # in by the tagging step below (best-effort).
-                "source": {
-                    "kind": args.source,
-                    "added_at": added_at_iso,
-                },
-                "topics": [],
-                "user_tags": [],
-                "user_dismissed": False,
-                "user_saved": False,
-            }
-            try:
-                (digest_dir / "metadata.json").write_text(
-                    json.dumps(metadata, indent=2) + "\n"
-                )
-            except OSError:
-                pass
+            metadata["has_thumbnail"] = thumbnail_local is not None
+            metadata["has_channel_thumbnail"] = channel_thumbnail_local is not None
+            save_metadata()
             # Mirror source provenance into digest_meta so list_digests
             # filters by `source` are indexed (avoid scanning all JSONs).
             try:
@@ -10487,10 +10499,8 @@ def _main():
         # Print a human-readable cost summary above the structured line.
         if costs_by_kind:
             print(f"\nCost summary (provider: {backend_used}):")
-            for kind in ("digest", "vision_pick", "panel", "takeaway",
-                         "slide_classifier", "validation"):
-                if kind in costs_by_kind:
-                    print(f"  {kind:18s} ${costs_by_kind[kind]:.4f}")
+            for kind, usd in costs_by_kind.items():
+                print(f"  {kind:18s} ${usd:.4f}")
             print(f"  {'TOTAL':18s} ${total_cost:.4f}")
 
         # Structured one-line summary parsed when the job is settled. Keep this on

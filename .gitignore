@@ -13,10 +13,12 @@ build/
 #   - Machine-local (settings.local.json, credentials) — ignored.
 .claude/settings.local.json
 .claude/.credentials.json
+.serena/
 
 # Generated outputs
 downloads/
 *_digest.md
+*_digest.json
 *_digest_images/
 *_deck.pptx
 frames_*/

@@ -796,9 +796,119 @@ print(json.dumps({
     check("Claude: a cut-off or refused answer is handled the same way",
           "ran out of room" in r["claude cut"][0] and r["claude cut"][1] == "half"
           and "declined" in r["claude refused"], (r["claude cut"], r["claude refused"]))
+    billed = [json.loads(x) for x in (data / "logs/llm_usage.jsonl").read_text().splitlines()]
+    check("answers that can't be used are still counted",
+          {"anthropic", "openai", "gemini"} == {x["backend"] for x in billed
+                                                if x["kind"] == "unusable_answer"})
     check("an announced price change starts on its day", r["dated"] == [0.75, 1.5], r["dated"])
     check("a model without a price isn't counted as free", r["unknown"] == 16, r["unknown"])
     e.call("/settings", {"llm_backend": "anthropic", "digest_model": ""})
+
+    print("Things that go wrong in the background")
+    code = """
+import json, os, sys, types
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+real, sys.stdout = sys.stdout, sys.stderr
+import time
+clock = [0.0]
+time.sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+time.monotonic = lambda: clock[0]
+import youtube_to_markdown as y
+out, data, NS = {}, y.get_data_dir(), types.SimpleNamespace
+
+out["captions"] = y._pick_caption_lang({"language": "en", "subtitles": {"live_chat": [{}]},
+    "automatic_captions": {"en": [{"ext": "srt"}]}})
+out["live link"] = y._VIDEO_ID_RE.findall("https://www.youtube.com/live/abcdefghijk?x=1")
+
+y.cmd_watch_add(NS(url="@one")); y.cmd_watch_add(NS(url="@two"))
+y.save_state({"channels": {c: {"seen": ["old"]} for c in y.read_channels()}})
+def videos(url):
+    if "one" in url:
+        raise RuntimeError("no such channel")
+    return ["old", "new"]
+digested = []
+y._list_channel_videos = videos
+y._batch_capable = lambda *a, **k: False
+y._digest_video = lambda vid, *a, **k: (digested.append(vid), (0, ""))[1]
+out["poll"] = [y._poll_subscriptions(), digested]
+y.cmd_watch_remove(NS(url="@one"))
+out["channels"] = y.read_channels()
+
+started = []
+y.spawn_job = lambda args, **k: started.append(args) or {"status": "started"}
+job = y._create_job(kind="digest", video_id="abcdefghijk", args=["u", "--no-panel", "--no-takeaway"],
+                    source="subscription", cwd=data)
+with y._library_connect() as c:
+    c.execute("UPDATE jobs SET phase='error'")
+    row = c.execute("SELECT id FROM jobs").fetchone()[0]
+y.retry_job(row)
+out["retry"] = started
+
+def no_link(*a): raise OSError()
+def half(src, dst):
+    Path(dst).write_bytes(b"half"); raise OSError("disk full")
+os.link, y.shutil.copy2 = no_link, half
+clip = data.parent / "recordings" / "clip one.mp4"
+try: y.stage_local_recording(clip, digests_dir=data / "half")
+except OSError: pass
+out["half copy"] = [q.name for q in data.rglob("*") if q.is_file() and q.read_bytes() == b"half"]
+
+class Batches:
+    def __init__(s, **k): s.k, s.log = k, []
+    def create(s, requests): return NS(id="b")
+    def cancel(s, id): s.log.append("cancel"); s.k["ends"] = clock[0] + 60
+    def retrieve(s, id):
+        s.log.append("ask")
+        if len(s.log) == 1: raise ConnectionError()
+        return NS(processing_status="ended" if clock[0] >= s.k["ends"] else "in_progress")
+    def results(s, id):
+        msg = NS(content=[NS(type="text", text="done")], usage=None, stop_reason="end_turn")
+        return [NS(custom_id="v", result=NS(type="succeeded", message=msg))]
+def batch(ends):
+    b = Batches(ends=ends); a = y.AnthropicAPIBackend("k")
+    a._client = NS(messages=NS(batches=b))
+    clock[0] = 0
+    r = a.text_batch([("v", "s", "u", "claude-opus-4-7", 100)], timeout_secs=300)
+    return [{k: v[0] for k, v in r.items()}, "cancel" in b.log]
+out["batch"] = [batch(100), batch(10**9)]
+real.write(json.dumps(out))
+"""
+    trouble = tmp / "trouble"
+    trouble.mkdir()
+    r = subprocess.run([PYTHON, "-c", code, str(Path(SCRIPT).parent)], cwd=tmp,
+                       env={**env, "YT2MD_DATA": str(trouble)}, capture_output=True, text=True)
+    got = json.loads(r.stdout) if r.returncode == 0 else {}
+    check("those checks ran", bool(got), r.stderr[-1500:])
+    if got:
+        check("a livestream's chat isn't taken for captions", "live_chat" not in str(got["captions"])
+              and "en" in str(got["captions"]), got["captions"])
+        check("a /live/ link is understood", got["live link"] == ["abcdefghijk"])
+        check("one bad channel doesn't stop the others", got["poll"] == [1, ["new"]], got["poll"])
+        check("a channel is removed by its @name", len(got["channels"]) == 1
+              and "two" in got["channels"][0], got["channels"])
+        check("a retried digest makes its panel too", got["retry"] == [["u"]], got["retry"])
+        check("an interrupted copy leaves nothing behind", got["half copy"] == [], got["half copy"])
+        check("a batch survives a dropped connection", got["batch"][0] == [{"v": "done"}, False],
+              got["batch"])
+        check("a slow batch is cancelled, keeping what was finished",
+              got["batch"][1] == [{"v": "done"}, True], got["batch"])
+
+    def pipeline(*args):
+        return subprocess.run([PYTHON, str(SCRIPT), *map(str, args)], cwd=tmp, env=env,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    silent, empty = rec / "silent.mp4", tmp / "empty.srt"
+    subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc=duration=5:size=320x180:rate=5", "-pix_fmt", "yuv420p", str(silent)],
+                   check=True)
+    empty.write_text("")
+    before = Stub.calls
+    r = pipeline(silent, "-o", tmp / "silent.md")
+    check("a recording without sound says so", r.returncode and "has no sound" in r.stderr
+          and "Traceback" not in r.stderr, r.stderr[-500:])
+    r = pipeline(rec / "clip one.mp4", empty, "-o", tmp / "empty.md")
+    check("nothing said, nothing spent", r.returncode and "No speech found" in r.stderr
+          and Stub.calls == before, r.stderr[-500:])
 
     print("Settings, budget and bulk spending")
     check("bad choice refused", e.call("/settings", {"whisper_model": "giant"})[0] == 400)

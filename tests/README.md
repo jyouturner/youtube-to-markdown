@@ -1,10 +1,24 @@
 # tests
 
-A small kit of regression checks. Not eval — eval would need a corpus of
+## `check_engine.py`
+
+Checks the engine, jobs, locks, price readers and AI provider code. It takes about
+a minute and is free: it uses a throwaway library and stand-ins for the providers.
+
+```bash
+uv run python tests/check_engine.py                          # the source
+uv run python tests/check_engine.py desktop/dist/yt2md.app   # a packaged app
+```
+
+GitHub also runs it on Windows, along with `cargo test`.
+
+## Slide check
+
+Not eval — eval would need a corpus of
 examples; here we have one curated case per video, used to verify the
 pipeline still picks the slides a human reviewer thought it should.
 
-## `compare_slides.py`
+### `compare_slides.py`
 
 Compare a pipeline-generated deck against a hand-curated reference deck.
 
@@ -19,7 +33,7 @@ match table.
 1. **Regenerate the deck** for the fixture's video. Delete
    the existing `~/yt2md/digests/<video_id>/slides.pptx`, then run
    `uv run yt2md generate <video_id> slides`, or press Generate slides in
-   the Mac app.
+   the desktop app.
 2. **Run the comparison**:
    ```bash
    uv run python tests/compare_slides.py \
@@ -42,7 +56,7 @@ match table.
 
 After changing anything in:
 
-- `extract_scene_frames` / `extract_interval_frames` / `extract_scene_and_interval_frames`
+- `extract_scene_and_interval_frames`
 - `dedupe_frames` / `global_phash_cluster`
 - `_render_classification_grids` / `classify_slides_via_grids`
 - `assign_transcript_to_frames` / `build_deck`
