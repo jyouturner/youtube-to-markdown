@@ -19,6 +19,7 @@ use crate::os::{COMPUTER, SYSTEM};
 pub enum Route {
     Library,
     Discover,
+    Ask,
     Reader,
     Jobs,
     Subscriptions,
@@ -156,6 +157,16 @@ pub struct Backfill {
     pub starting: bool,
 }
 
+/// One question to the library and what came back.
+#[derive(Default)]
+pub struct Ask {
+    pub query: TextEdit,
+    /// The question on the page; empty before the first one.
+    pub asked: String,
+    /// `None` while the engine is answering.
+    pub answer: Option<Result<Answer, String>>,
+}
+
 #[derive(Default)]
 pub struct Discover {
     pub query: TextEdit,
@@ -234,6 +245,9 @@ pub struct App {
 
     pub reader: Option<Reader>,
     pub discover: Discover,
+    pub ask: Ask,
+    /// The page the back button in a digest returns to.
+    pub reader_from: Route,
     pub add: Add,
     /// What one more video usually costs, and from what price the engine asks.
     pub usual: Value,
@@ -293,6 +307,8 @@ impl App {
             put_away: HashSet::new(),
             reader: None,
             discover: Discover::default(),
+            ask: Ask::default(),
+            reader_from: Route::Library,
             add: Add::default(),
             usual: Value::Null,
             deleting: false,
@@ -684,6 +700,7 @@ impl App {
             download: None,
         });
         self.route = Route::Reader;
+        self.reader_from = Route::Library;
         self.reload_reader();
         if tab == Tab::Transcript {
             self.load_transcript();
@@ -881,6 +898,8 @@ impl App {
     pub fn follow(&mut self, url: &str, tx: &mut Tx) {
         if let Some(at) = url.strip_prefix("yt2md:seek/").and_then(|t| t.parse().ok()) {
             self.seek(at, tx);
+        } else if let Some(n) = url.strip_prefix("yt2md:source/").and_then(|n| n.parse().ok()) {
+            self.open_source(n);
         } else if url.starts_with("https://") || url.starts_with("http://") {
             let _ = tx.open_url(url);
         }
@@ -1175,6 +1194,37 @@ impl App {
                 }
             });
         }
+    }
+
+    // ---- ask ----
+
+    /// Sends the typed question. Asking the same one again while its answer is on the page
+    /// does nothing: an answer costs money.
+    pub fn ask_library(&mut self) {
+        let q = self.ask.query.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if q.is_empty() || (self.ask.asked == q && !matches!(self.ask.answer, Some(Err(_)))) {
+            return;
+        }
+        self.ask.asked = q.clone();
+        self.ask.answer = None;
+        self.post("/ask", obj([("question", Value::from(q.clone()))]), move |s, r| {
+            if s.ask.asked == q {
+                s.ask.answer = Some(r.map(|v| Answer::from(&v)));
+            }
+        });
+    }
+
+    pub fn clear_ask(&mut self) {
+        self.ask = Ask::default();
+    }
+
+    /// Opens the passage an answer cites as `[n]`; back returns to the answer.
+    pub fn open_source(&mut self, n: u64) {
+        let Some(Ok(answer)) = &self.ask.answer else { return };
+        let Some(hit) = answer.sources.iter().find(|p| p.n == n).map(|p| p.hit.clone()) else { return };
+        let (tab, at) = hit.target();
+        self.open_digest(&hit.id, tab, at);
+        self.reader_from = Route::Ask;
     }
 
     // ---- discover ----

@@ -165,6 +165,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 {"topic_index": i, "candidate_index": 0, "rationale": "x"} for i in (0, 1)]})
         elif "is_new" in blob:
             text = json.dumps({"tags": [{"tag": "stub-topic", "is_new": True}], "reason": ""})
+        elif "Sources:" in blob and "Question:" in blob:
+            text = "It goes on [1], as the speaker says [2, 1]. Nothing backs this [99]."
         else:
             text = "Stub prose about the clip, see [0:06](/x/media.mp4#t=6)."
         if "responses" in self.path:
@@ -416,6 +418,21 @@ try:
     check("read and saved stick", row["read"] and row["user_saved"])
     e.call(f"/digests/{vid}/tags", {"add": ["my-tag"]})
     check("user tag", len(e.call("/library?topic=my-tag")[1]["digests"]) == 1)
+    before = Stub.calls
+    code, got = e.call("/ask", {"question": "What is spoken about the clip?"})
+    check("a question gets an answer with its sources", code == 200 and got["status"] == "ok"
+          and [p["n"] for p in got["sources"]] == [1, 2] and got["sources"][0]["digest_id"] == vid
+          and Stub.calls == before + 1, got)
+    check("each citation is a link for the app", "[[1]](yt2md:source/1)" in got["markdown"]
+          and "[[2]](yt2md:source/2)[[1]](yt2md:source/1)" in got["markdown"]
+          and "[99]" in got["markdown"] and "source/99" not in got["markdown"], got["markdown"])
+    check("the answer's cost is recorded", got["cost_usd"] > 0 and any(
+        json.loads(x)["kind"] == "ask" for x in (data / "logs/llm_usage.jsonl").read_text().splitlines()), got)
+    before = Stub.calls
+    code, got = e.call("/ask", {"question": "zymurgy of quasars?"})
+    check("a question the library can't answer is free", code == 200 and got["status"] == "nothing"
+          and Stub.calls == before, got)
+    check("no question, no answer", e.call("/ask", {"question": "  "})[0] == 400)
     costs = e.call("/activity")[1]
     check("costs recorded", costs["windows"][0]["usd"] > 0 and costs["runs"][0]["success"], costs)
     check("runs carry a date", costs["runs"][0]["day"] == time.strftime("%Y-%m-%d"), costs["runs"][0])

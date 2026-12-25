@@ -201,6 +201,32 @@ impl Found {
     }
 }
 
+/// A passage an answer cites, with the number it is cited by.
+pub struct Source {
+    pub n: u64,
+    pub hit: Hit,
+}
+
+/// What the library said to a question.
+pub struct Answer {
+    /// "ok", "nothing" (no passage matched, no AI used) or "blocked" (the budget is used up).
+    pub status: String,
+    pub markdown: String,
+    pub sources: Vec<Source>,
+    pub usd: f64,
+}
+
+impl Answer {
+    pub fn from(v: &Value) -> Answer {
+        Answer {
+            status: st(v, "status").into(),
+            markdown: st(v, if st(v, "markdown").is_empty() { "answer" } else { "markdown" }).into(),
+            sources: list(v, "sources").iter().map(|p| Source { n: num(p, "n") as u64, hit: Hit::from(p) }).collect(),
+            usd: num(v, "cost_usd"),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Hit {
     pub id: String,

@@ -1,37 +1,34 @@
-# yt2md — Read YouTube without watching
+# yt2md — Read YouTube instead of watching it
 
-A desktop app and command-line tool that turn long YouTube videos into
-something you can actually consume in a few minutes. Paste a URL or
-subscribe to channels; yt2md downloads the video, transcribes it, and
-generates four useful artifacts for each one:
+Follow the channels you care about and read their new videos in minutes.
+Everything you read stays in a library on your computer that you can
+search, question and reuse.
 
-### Digest
+yt2md is a desktop app and a command-line tool. YouTube can already summarize
+the video you have open. yt2md is for the videos you'd rather not open at all:
 
-Topic-segmented summary of what the video says, with the most
-representative slide / frame embedded under each topic. Click any
-timestamp to jump straight to that moment in the original video.
+- **A reading list instead of a watch list.** Subscribe to channels and each
+  new video arrives as a digest. Or paste one link, or drop in your own
+  recording of a meeting or a talk.
+- **A library you own.** Every digest, transcript and deck is a plain file on
+  your disk. Search across all of them, ask a question and get an answer that
+  cites the videos it came from, or export them as Markdown for your notes and
+  other AI tools.
+- **Your choice of AI.** Use your own Anthropic, OpenAI or Google Gemini key.
+  You pay the provider for what you use, usually well under a dollar a video.
 
-### Panel discussion
+### What you get for each video
 
-A 1500–2500 word multi-perspective critique. Three to five domain
-experts (chosen for the video's actual subject — a neuroscientist for a
-brain talk, an SRE for an operations talk, etc.) push back on what the
-speaker glossed over, bring contrary readings, and connect to adjacent
-ideas.
-
-### Takeaway
-
-A 1–3 paragraph synthesis written like a friend telling you what they
-got out of the talk. Integrates the panel's pushback into a single
-bottom-line read, with inline timestamp links to specific moments
-worth verifying.
-
-### Slides
-
-A clean PowerPoint deck reconstructing the speaker's actual
-presentation. Vision models filter raw frames down to real deck slides
-(no talking-head shots, no animation halves), so a 25-minute talk
-becomes ~25–40 slides instead of hundreds of stills.
+- **Digest** — a summary split by topic, with the most telling slide or frame
+  under each one. Click a timestamp to jump to that moment in the video.
+- **Takeaway** — one to three paragraphs with the bottom line, like a friend
+  telling you what they got out of it.
+- **Transcript** — the exact words, searchable.
+- **Panel discussion** — three to five experts chosen for the video's subject
+  push back on what the speaker glossed over.
+- **Slides** (when you ask) — a PowerPoint deck of the speaker's real slides,
+  with the talking-head shots and half-finished animations filtered out.
+- **Audio** (when you ask) — the digest, panel or takeaway read aloud.
 
 ---
 
@@ -123,6 +120,10 @@ who writes your digests in Settings.
   Unread digests are marked.
 - **Add** — paste a YouTube link or choose a recording. The whole pipeline
   runs in the background (5–10 minutes for a typical video).
+- **Ask** — ask your library a question. The answer comes from what your
+  videos said, with a numbered link to each passage it used. Finding the
+  passages is free; the answer costs a cent or two, and nothing when no video
+  mentions the subject.
 - **Discover** — search YouTube and see the newest videos from your
   subscribed channels, each with a Digest button. Looking around is free.
 - **Subscriptions** — add a YouTube channel (its URL or `@handle`). New videos
@@ -151,6 +152,8 @@ yt2md list --unread --since 2026-05-01 --json    # browse
 yt2md read <video-id> --section takeaway --json  # read a slice
 yt2md transcript <video-id>                      # the exact words
 yt2md search "agent pricing" -k 5                # search
+yt2md ask "what do they say about agent pricing?"  # an answer with its sources
+yt2md ask "agent pricing" --sources              # only the passages (free)
 yt2md digest "https://youtu.be/..." --wait       # ingest (blocking)
 yt2md local recording.mp4                        # ingest your own recording
 yt2md generate <video-id> slides                 # make a missing part

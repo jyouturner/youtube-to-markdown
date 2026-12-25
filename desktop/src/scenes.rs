@@ -65,6 +65,24 @@ pub const ALL: &[Scene] = &[
         let plan = crate::model::obj([("video_id", "jNQXAC9IVRw".into()), ("exists", true.into())]);
         s.add.picks.push(Pick { url: "https://youtu.be/jNQXAC9IVRw".into(), path: String::new(), title: String::new(), plan: Some(Ok(plan)), started: None });
     }),
+    ("ask", |s| to(s, Route::Ask)),
+    ("ask-answer", |s| {
+        to(s, Route::Ask);
+        // Made up: a real answer costs money.
+        s.ask.query = rune::TextEdit::new("What makes up an agent harness?");
+        s.ask.asked = s.ask.query.text.clone();
+        let id = s.digests.first().map(|d| d.id.clone()).unwrap_or_default();
+        let source = |n: i64, section: &str, snippet: &str| {
+            crate::model::obj([("n", n.into()), ("digest_id", id.clone().into()), ("title", "Agent harness clip".into()), ("section", section.into()), ("snippet", snippet.into())])
+        };
+        let made = crate::model::obj([
+            ("status", "ok".into()),
+            ("markdown", "A harness is everything around the model that turns it into an agent [[1]](yt2md:source/1). The talk names nine parts, among them the loop, the tools, memory and the permission checks [[2]](yt2md:source/2).\n\nThe panel pushed back on one point: the list treats evaluation as optional, and two of the experts argued it belongs in the core [[3]](yt2md:source/3).".into()),
+            ("sources", vec![source(1, "overview", "…a concept widely used but rarely defined clearly…"), source(2, "transcript:95-180", "…so there are nine components, and the first is the loop itself…"), source(3, "panel:turn:4", "…I'd question leaving evaluation outside the harness…")].into()),
+            ("cost_usd", 0.018.into()),
+        ]);
+        s.ask.answer = Some(Ok(crate::model::Answer::from(&made)));
+    }),
     ("discover", |s| to(s, Route::Discover)),
     ("discover-search", |s| {
         to(s, Route::Discover);

@@ -257,8 +257,12 @@ fn empty(s: &App, k: &Kit) -> El {
         Filter::All if s.arriving().iter().any(|j| j.running()) => {
             blank(k, &PLAY, "Your first digest is on its way", "It shows up here when it's ready. You can add more meanwhile.")
         }
-        Filter::All => blank(k, &PLAY, "Your library is empty", "Add a YouTube link, or drop a recording on this window.")
-            .child(button(k, "add-first", "Add a video", ButtonVariant::Contrast, |s, _| s.open_add(Vec::new()))),
+        Filter::All => blank(k, &PLAY, "Read your videos here", "Add a YouTube link or drop a recording on this window. Or follow channels, and their new videos arrive here to read.")
+            .child(
+                row().gap(8.0)
+                    .child(button(k, "add-first", "Add a video", ButtonVariant::Contrast, |s, _| s.open_add(Vec::new())))
+                    .child(button(k, "follow-first", "Follow a channel", ButtonVariant::Neutral, |s, _| s.go(Route::Subscriptions))),
+            ),
         Filter::Unread if s.arriving().iter().any(|j| s.digests.iter().any(|d| d.id == j.video_id && !d.read)) => {
             blank(k, &glyphs::CHECK, "Nothing else unread", "New digests show up here until you open them.")
         }

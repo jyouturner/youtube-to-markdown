@@ -2,6 +2,7 @@
 
 mod activity;
 mod add;
+mod ask;
 mod discover;
 mod jobs;
 mod library;
@@ -25,6 +26,7 @@ macro_rules! icon {
 }
 icon!(LIBRARY, "yt-library", r##"<path d="M2.5 3v10M5.5 3v10M8.5 3.5l3.5 9.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"##);
 icon!(UNREAD, "yt-unread", r##"<circle cx="8" cy="8" r="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/>"##);
+icon!(ASK, "yt-ask", r##"<path d="M3.2 3h9.6a1.4 1.4 0 0 1 1.4 1.4v5.4a1.4 1.4 0 0 1-1.4 1.4H8.4L5.2 13.8v-2.6H3.2a1.4 1.4 0 0 1-1.4-1.4V4.4A1.4 1.4 0 0 1 3.2 3z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M6.7 6.1a1.4 1.4 0 1 1 1.9 1.3c-.4.2-.6.4-.6.8M8 9.4h.01" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"##);
 icon!(COMPASS, "yt-compass", r##"<circle cx="8" cy="8" r="5.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.6 5.4L9.1 9.1L5.4 10.6L6.9 6.9z" fill="currentColor"/>"##);
 icon!(PLAY, "yt-play", r##"<path d="M5 2.8v10.4a.6.6 0 0 0 .9.5l8-5.2a.6.6 0 0 0 0-1l-8-5.2a.6.6 0 0 0-.9.5z" fill="currentColor"/>"##);
 icon!(PAUSE, "yt-pause", r##"<rect x="3.6" y="2.8" width="3.2" height="10.4" rx="1" fill="currentColor"/><rect x="9.2" y="2.8" width="3.2" height="10.4" rx="1" fill="currentColor"/>"##);
@@ -42,6 +44,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         (Link::Down(why), _) => down(&k, why),
         (_, Route::Library) => library::view(s, &k, cx.window_width() - s.sidebar.shown_width() - 16.0),
         (_, Route::Discover) => discover::view(s, &k, cx.window_width() - s.sidebar.shown_width() - 16.0),
+        (_, Route::Ask) => ask::view(s, &k),
         (_, Route::Reader) => reader::view(s, &k, &mut layer),
         (_, Route::Jobs) => jobs::view(s, &k),
         (_, Route::Subscriptions) => subscriptions::view(s, &k, &mut layer),
@@ -132,7 +135,7 @@ fn toolbar(s: &App, k: &Kit) -> Toolbar {
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Back")
                 .on_press(|s: &mut App| {
-                    let to = if s.route == Route::Backfill { Route::Subscriptions } else { Route::Library };
+                    let to = if s.route == Route::Backfill { Route::Subscriptions } else { s.reader_from };
                     s.go(to);
                 })
                 .build(k)
@@ -149,6 +152,7 @@ fn toolbar(s: &App, k: &Kit) -> Toolbar {
             Filter::Topic(t) => t.clone(),
         },
         Route::Discover => "Discover".into(),
+        Route::Ask => "Ask your library".into(),
         Route::Reader => String::new(),
         Route::Jobs => "Jobs".into(),
         Route::Subscriptions => "Subscriptions".into(),
@@ -197,6 +201,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
         .child(filter("nav-library", "Library", &LIBRARY, Some(s.total), Filter::All))
         .child(filter("nav-unread", "Unread", &UNREAD, Some(s.unread), Filter::Unread))
         .child(filter("nav-saved", "Saved", &glyphs::STAR, None, Filter::Saved))
+        .child(page("nav-ask", "Ask", &ASK, Route::Ask))
         .child(page("nav-discover", "Discover", &COMPASS, Route::Discover))
         .child(jobs);
     if hidden {

@@ -1,7 +1,7 @@
 [project]
 name = "youtube-to-markdown"
 version = "2.1.0"
-description = "Turn a YouTube video (or local MP4 + SRT) into a readable Markdown digest with embedded frame images."
+description = "Read YouTube instead of watching it: digests of videos and subscriptions, kept in a library you can search and ask."
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"

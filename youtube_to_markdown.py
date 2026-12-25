@@ -7404,6 +7404,54 @@ def read_transcript(
     }
 
 
+def _library_texts(digests_dir: Path, *, include_transcript: bool = True):
+    """Every text in the library, one piece at a time, as
+    (digest's list entry, section, text, search weight). `section` is what
+    `read_digest(section=...)` understands. Search and ask both read the
+    library through this, so they can't disagree about what is in it."""
+    for entry in list_digests(limit=10_000, digests_dir=digests_dir):
+        did = entry["id"]
+        try:
+            d = load_digest_json(did, digests_dir=digests_dir)
+        except Exception:
+            continue
+        yield entry, "meta", d.get("video", {}).get("title", ""), _SEARCH_WEIGHTS["video.title"]
+        yield entry, "overview", d.get("overview", ""), _SEARCH_WEIGHTS["overview"]
+        for t in d.get("topics", []):
+            ref = f"topic:{t['index']}"
+            yield entry, ref, t.get("title", ""), _SEARCH_WEIGHTS["topic.title"]
+            yield entry, ref, t.get("body", ""), _SEARCH_WEIGHTS["topic.body"]
+            for b in t.get("bullets", []):
+                yield entry, ref, b, _SEARCH_WEIGHTS["topic.bullet"]
+
+        # Panel + takeaway are optional artifacts — read defensively.
+        if entry["has_panel"]:
+            try:
+                panel = load_panel_json(did, digests_dir=digests_dir)
+                for i, turn in enumerate(panel.get("turns", []), 1):
+                    yield entry, f"panel:turn:{i}", turn.get("text", ""), _SEARCH_WEIGHTS["panel.turn"]
+            except Exception:
+                pass
+        if entry["has_takeaway"]:
+            try:
+                tk = load_takeaway_json(did, digests_dir=digests_dir)
+                for para in tk.get("paragraphs", []):
+                    yield entry, "takeaway", para.get("text", ""), _SEARCH_WEIGHTS["takeaway"]
+            except Exception:
+                pass
+
+        # Verbatim transcript — the only place the speaker's own words
+        # live. Blocked into ~90s windows so a piece is quotable and its
+        # `section` pipes straight back into read_digest.
+        if include_transcript:
+            try:
+                segs, _lang = load_transcript_segments(did, digests_dir=digests_dir)
+            except Exception:
+                segs = []  # no cached SRT — older or space-reclaimed digest
+            for b_start, b_end, b_text in _transcript_blocks(segs):
+                yield entry, f"transcript:{int(b_start)}-{int(b_end)}", b_text, _SEARCH_WEIGHTS["transcript"]
+
+
 def search_library(
     q: str,
     *,
@@ -7433,73 +7481,28 @@ def search_library(
         return []
 
     hits = []
-    for entry in list_digests(limit=10_000, digests_dir=digests_dir):
-        did = entry["id"]
-        try:
-            d = load_digest_json(did, digests_dir=digests_dir)
-        except Exception:
+    per_video: Dict[str, int] = {}
+    for entry, section, source_text, weight in _library_texts(
+            digests_dir, include_transcript=include_transcript):
+        if not _matches_all_tokens(source_text, tokens):
             continue
-        video_meta = {"id": did, "title": entry["title"], "url": entry["url"]}
-
-        def add(section, source_text, weight):
-            if not _matches_all_tokens(source_text, tokens):
-                return
-            hits.append({
-                "digest_id": did,
-                "title": entry["title"],
-                "section": section,
-                "snippet": _snippet(source_text, q),
-                "score": weight,
-                "url": entry["url"],
-                "video": video_meta,
-            })
-
-        add("meta",     d.get("video", {}).get("title", ""), _SEARCH_WEIGHTS["video.title"])
-        add("overview", d.get("overview", ""),               _SEARCH_WEIGHTS["overview"])
-        for t in d.get("topics", []):
-            ref = f"topic:{t['index']}"
-            add(ref, t.get("title", ""), _SEARCH_WEIGHTS["topic.title"])
-            add(ref, t.get("body", ""),  _SEARCH_WEIGHTS["topic.body"])
-            for b in t.get("bullets", []):
-                add(ref, b, _SEARCH_WEIGHTS["topic.bullet"])
-
-        # Panel + takeaway are optional artifacts — read defensively.
-        if entry["has_panel"]:
-            try:
-                panel = load_panel_json(did, digests_dir=digests_dir)
-                for i, turn in enumerate(panel.get("turns", []), 1):
-                    add(f"panel:turn:{i}", turn.get("text", ""),
-                        _SEARCH_WEIGHTS["panel.turn"])
-            except Exception:
-                pass
-        if entry["has_takeaway"]:
-            try:
-                tk = load_takeaway_json(did, digests_dir=digests_dir)
-                for para in tk.get("paragraphs", []):
-                    add("takeaway", para.get("text", ""),
-                        _SEARCH_WEIGHTS["takeaway"])
-            except Exception:
-                pass
-
-        # Verbatim transcript — the only place the speaker's own words
-        # live, and the reason this search is worth running at all for
-        # citation work. Blocked into ~90s windows so a hit is quotable
-        # and its `section` pipes straight back into read_digest.
-        # Capped per digest: transcript blocks outnumber every other
-        # section ~50:1, and one talkative video would otherwise crowd
-        # the whole result set.
-        if include_transcript:
-            try:
-                segs, _lang = load_transcript_segments(
-                    did, digests_dir=digests_dir)
-            except Exception:
-                segs = []  # no cached SRT — older or space-reclaimed digest
-            before = len(hits)
-            for b_start, b_end, b_text in _transcript_blocks(segs):
-                if len(hits) - before >= _TRANSCRIPT_HITS_PER_DIGEST:
-                    break
-                add(f"transcript:{int(b_start)}-{int(b_end)}", b_text,
-                    _SEARCH_WEIGHTS["transcript"])
+        did = entry["id"]
+        if section.startswith("transcript:"):
+            # Capped per digest: transcript blocks outnumber every other
+            # section ~50:1, and one talkative video would otherwise crowd
+            # the whole result set.
+            if per_video.get(did, 0) >= _TRANSCRIPT_HITS_PER_DIGEST:
+                continue
+            per_video[did] = per_video.get(did, 0) + 1
+        hits.append({
+            "digest_id": did,
+            "title": entry["title"],
+            "section": section,
+            "snippet": _snippet(source_text, q),
+            "score": weight,
+            "url": entry["url"],
+            "video": {"id": did, "title": entry["title"], "url": entry["url"]},
+        })
 
     # Sort by score desc, then most-recent digest first (caller-supplied
     # mtime not in hits, so re-derive a tiebreak from digest_id order in
@@ -7509,6 +7512,210 @@ def search_library(
     )}
     hits.sort(key=lambda h: (-h["score"], digest_order.get(h["digest_id"], 0)))
     return hits[:k]
+
+
+# ---- Ask your library ---------------------------------------------------
+#
+# One question, answered from everything already digested. Finding the
+# passages is free and local (words, no embeddings); only the answer is an
+# AI call, on the digest model, so a question costs a cent or two.
+
+ASK_SOURCES = 10          # passages sent with a question
+ASK_PER_VIDEO = 3         # at most this many from one video
+_ASK_PASSAGE_CHARS = 1400
+
+_ASK_STOPWORDS = frozenset("""
+a about above after again all also am an and any are as at be because been
+before being below between both but by can could did do does doing down during
+each few for from further had has have having he her here hers him his how i if
+in into is it its just me more most my no nor not of off on once only or other
+our out over own same say says said she should so some such tell than that the
+their them then there these they this those through to too under until up us
+very video videos talk talks was we were what when where which while who whom
+why will with would you your library anyone anything
+""".split())
+
+ASK_SYSTEM_PROMPT = """You answer a question using only the numbered sources \
+below. They are passages from the reader's own library of video digests: \
+summaries, expert-panel critiques, takeaways and transcripts.
+
+Rules:
+- Use only what the sources say. If they don't answer the question, say so in \
+one sentence and say what they do cover that is closest.
+- After each claim, cite the source it rests on as [n]. One number per \
+bracket: write [1][3], never [1, 3].
+- When sources disagree, or a panel pushed back on a speaker, say so.
+- Name the video when it helps the reader place a claim.
+- Answer first, in under 250 words. Plain Markdown, short paragraphs or a \
+short list, no heading.
+- Write in the language of the question."""
+
+
+def _ask_stem(word: str) -> str:
+    """A word cut down far enough that plurals and verb endings match."""
+    for end in ("'s", "ing", "ed", "es", "s"):
+        if word.endswith(end) and len(word) - len(end) >= 3:
+            return word[: -len(end)]
+    return word
+
+
+def _ask_words(text: str) -> List[str]:
+    """The words of a text as search stems. Scripts written without spaces
+    are also cut into pairs of characters."""
+    out = []
+    for w in re.findall(r"[^\W_]+(?:'s)?", (text or "").lower()):
+        if w.isascii():
+            out.append(_ask_stem(w))
+        else:
+            out.append(w)
+            out.extend(w[i:i + 2] for i in range(len(w) - 1))
+    return out
+
+
+def _section_place(section: str) -> str:
+    """Where a passage is, in words."""
+    kind, _, rest = section.partition(":")
+    if kind == "transcript":
+        start = rest.split("-")[0]
+        return f"transcript at {format_timestamp(float(start))}" if start.isdigit() else "transcript"
+    return {"panel": "panel", "takeaway": "takeaway"}.get(kind, "digest")
+
+
+def find_passages(question: str, *, k: int = ASK_SOURCES,
+                  digests_dir: Optional[Path] = None) -> List[dict]:
+    """The passages of the library most likely to answer a question, best
+    first: [{n, digest_id, title, url, section, place, text, snippet}].
+    Free and local. Words that are rare in the library count for more, a
+    video whose title has the word gets a lift, and no video gives more
+    than ASK_PER_VIDEO passages."""
+    import math
+    if digests_dir is None:
+        digests_dir = get_data_dir() / "digests"
+    asked = [w for w in dict.fromkeys(_ask_words(question)) if w not in _ASK_STOPWORDS and len(w) > 1]
+    if not asked or not digests_dir.exists():
+        return []
+
+    passages: Dict[Tuple[str, str], dict] = {}
+    for entry, section, text, _weight in _library_texts(digests_dir):
+        if not text or section == "meta":
+            continue
+        key = (entry["id"], section)
+        if key in passages:
+            passages[key]["text"] += "\n" + text
+        else:
+            passages[key] = {"entry": entry, "section": section, "text": text}
+    if not passages:
+        return []
+
+    for p in passages.values():
+        p["words"] = set(_ask_words(p["text"]))
+        p["title_words"] = set(_ask_words(p["entry"]["title"]))
+    total = len(passages)
+    rarity = {}
+    for w in asked:
+        seen = sum(1 for p in passages.values() if w in p["words"])
+        rarity[w] = math.log(1 + total / (1 + seen)) if seen else 0.0
+    lift = {"overview": 1.3, "topic": 1.3, "takeaway": 1.3, "panel": 1.0, "transcript": 0.9}
+
+    scored = []
+    for p in passages.values():
+        hit = [w for w in asked if w in p["words"]]
+        if not hit:
+            continue
+        score = sum(rarity[w] for w in hit) * lift.get(p["section"].partition(":")[0], 1.0)
+        score += 0.5 * sum(rarity[w] or 1.0 for w in asked if w in p["title_words"])
+        score *= (len(hit) / len(asked)) ** 0.5
+        scored.append((score, p))
+    scored.sort(key=lambda sp: -sp[0])
+
+    out, per_video = [], {}
+    for _score, p in scored:
+        did = p["entry"]["id"]
+        if per_video.get(did, 0) >= ASK_PER_VIDEO:
+            continue
+        per_video[did] = per_video.get(did, 0) + 1
+        text = p["text"]
+        if len(text) > _ASK_PASSAGE_CHARS:
+            text = _snippet(text, question, radius=_ASK_PASSAGE_CHARS // 2)
+        out.append({
+            "n": len(out) + 1, "digest_id": did, "title": p["entry"]["title"],
+            "url": p["entry"]["url"], "section": p["section"],
+            "place": _section_place(p["section"]), "text": text,
+            "snippet": _snippet(p["text"], question),
+        })
+        if len(out) >= k:
+            break
+    return out
+
+
+def _ask_app_markdown(got: dict) -> str:
+    """An answer for the app: each [n] it cites is a link the app follows to
+    that passage."""
+    known = {p["n"] for p in got["sources"]}
+
+    def linked(m) -> str:
+        nums = [int(n) for n in re.findall(r"\d+", m.group(1))]
+        if not all(n in known for n in nums):
+            return m.group(0)
+        return "".join(f"[[{n}]]({_ENGINE_SOURCE}{n})" for n in nums)
+
+    return re.sub(r"\[(\d+(?:\s*,\s*\d+)*)\](?!\()", linked, got["answer"])
+
+
+def ask_library(question: str, *, k: int = ASK_SOURCES, backend=None,
+                digests_dir: Optional[Path] = None) -> dict:
+    """Answer a question from the library.
+
+    Returns {status, question, answer, sources, cost_usd, model}. `sources`
+    are the passages the answer cites, each with the `n` it is cited by.
+    status "nothing" means no passage matched: no AI call was made and it
+    cost nothing. "blocked" means the month's budget is used up."""
+    question = " ".join((question or "").split())
+    if not question:
+        raise ValueError("Ask a question first.")
+    found = find_passages(question, k=k, digests_dir=digests_dir)
+    answer = {"status": "nothing", "question": question, "answer": "", "sources": [],
+              "cost_usd": 0.0, "model": ""}
+    if not found:
+        return answer
+    blocked = check_budget("answer a question")
+    if blocked:
+        return {**answer, "status": "blocked", "answer": blocked}
+    if backend is None:
+        backend = select_backend()
+    model = model_for("digest", backend.name)
+    sources = "\n\n".join(
+        f"[{p['n']}] {p['title']} ({p['place']})\n{p['text']}" for p in found)
+    try:
+        text, usage = backend.text(
+            system=ASK_SYSTEM_PROMPT,
+            user_text=f"Question: {question}\n\nSources:\n\n{sources}",
+            model=model, max_tokens=900)
+    except LLMError:
+        raise
+    except Exception as e:  # the Anthropic SDK's own errors, worded for a person
+        import anthropic
+        label = PROVIDERS[backend.name]["label"]
+        if isinstance(e, anthropic.APIConnectionError):
+            raise RuntimeError(f"Couldn't reach {label}. Check your connection "
+                               "and try again. Nothing was charged.") from e
+        if isinstance(e, anthropic.AuthenticationError):
+            raise RuntimeError(f"{label} didn't accept your API key. "
+                               "Check it in Settings.") from e
+        if isinstance(e, anthropic.RateLimitError):
+            raise RuntimeError(f"{label} is busy or your account is at its limit. "
+                               "Try again in a minute.") from e
+        raise
+    spent = record_llm_usage(video_id=None, kind="ask", model=model,
+                             backend_name=backend.name, usage=usage)
+    # "[1, 3]" still counts, whatever the prompt asked for.
+    cited = {int(n) for group in re.findall(r"\[(\d+(?:\s*,\s*\d+)*)\]", text)
+             for n in re.findall(r"\d+", group)}
+    return {
+        "status": "ok", "question": question, "answer": text.strip(),
+        "sources": [{k2: v for k2, v in p.items() if k2 != "text"} for p in found if p["n"] in cited],
+        "cost_usd": spent["cost_usd"], "model": model,
+    }
 
 
 # ---- Module-level artifact builders ------------------------------------
@@ -9315,6 +9522,32 @@ def cmd_search(args) -> int:
     return 0
 
 
+def cmd_ask(args) -> int:
+    """yt2md ask "<question>" — an answer written from the library."""
+    if args.sources:
+        found = find_passages(args.question, k=args.k)
+        _maybe_print_json([{k: v for k, v in p.items() if k != "text"} for p in found], as_json=True)
+        return 0
+    try:
+        got = ask_library(args.question, k=args.k)
+    except (RuntimeError, ValueError) as e:
+        sys.exit(f"ask failed: {e}")
+    if args.json:
+        print(json.dumps(got, indent=2, ensure_ascii=False))
+        return 0
+    if got["status"] == "nothing":
+        print("Nothing in your library mentions this. (No AI was used; this was free.)")
+        return 0
+    print(got["answer"])
+    if got["sources"]:
+        print("\nSources:")
+        for p in got["sources"]:
+            print(f"  [{p['n']}] {p['title']} — {p['place']}  (yt2md read {p['digest_id']} --section {p['section']})")
+    if got["status"] == "ok":
+        print(f"\nCost: ${got['cost_usd']:.3f} ({got['model']})")
+    return 0
+
+
 def cmd_digest(args) -> int:
     """yt2md digest <url> — kick off the ingestion pipeline for a URL.
     Non-blocking by default; --wait blocks until done."""
@@ -9454,6 +9687,7 @@ def cmd_generate(args) -> int:
 # disagree.
 
 _ENGINE_SEEK = "yt2md:seek/"
+_ENGINE_SOURCE = "yt2md:source/"
 
 
 def app_markdown(text: str) -> str:
@@ -9837,6 +10071,11 @@ def create_engine_app(token: str):
     def search():
         q = request.args.get("q", "").strip()
         return jsonify(hits=search_library(q, k=40) if q else [])
+
+    @app.post("/ask")
+    def ask():
+        got = ask_library(body().get("question", ""))
+        return jsonify({**got, "markdown": _ask_app_markdown(got)})
 
     @app.get("/topics")
     def topics():
@@ -10237,6 +10476,15 @@ def _subcommand_main(argv: List[str]) -> int:
     search_p.add_argument("--json", action="store_true", help="Emit JSON")
     search_p.set_defaults(func=cmd_search)
 
+    ask_p = sub.add_parser("ask", help="Ask a question; the answer is written from your library")
+    ask_p.add_argument("question", help="The question, in quotes")
+    ask_p.add_argument("-k", type=int, default=ASK_SOURCES,
+                       help=f"Passages to read (default: {ASK_SOURCES})")
+    ask_p.add_argument("--sources", action="store_true",
+                       help="Only list the passages that would be read (free, no AI)")
+    ask_p.add_argument("--json", action="store_true", help="Emit JSON")
+    ask_p.set_defaults(func=cmd_ask)
+
     digest_p = sub.add_parser("digest", help="Ingest a YouTube URL")
     digest_p.add_argument("url", help="YouTube URL")
     digest_p.add_argument("--wait", action="store_true",
@@ -10368,7 +10616,7 @@ def _main():
     # invokes yt2md watch / doctor / list / …
     if len(sys.argv) > 1 and sys.argv[1] in (
         "watch", "playlist", "doctor",
-        "list", "read", "search", "digest", "local", "topics", "retrofit-topics",
+        "list", "read", "search", "ask", "digest", "local", "topics", "retrofit-topics",
         "transcript", "export", "markdown",
         "refresh-pricing", "generate", "engine",
     ):
