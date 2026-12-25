@@ -2,6 +2,7 @@ use rune::{El, TextEdit, col, el, row};
 use rune_json::Value;
 use rune_kit::{ButtonVariant, Field, Kit, TextInput};
 
+use crate::os::{COMPUTER, SHOW_FOLDER, TRAY};
 use super::subscriptions::choice;
 use super::*;
 
@@ -54,7 +55,7 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let mut app = group("This app");
     if let Some(on) = s.login_item {
-        app = app.child(switch(k, "login-item", "Open at login", "Keeps subscriptions checked from the menu bar.", on, |s| {
+        app = app.child(switch(k, "login-item", "Open at login", &format!("Keeps subscriptions checked from the {TRAY}."), on, |s| {
             let on = s.login_item == Some(true);
             s.set_login_item(!on);
         }));
@@ -66,7 +67,7 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             .gap(12.0)
             .items_center()
             .child(stretch(small(k, format!("Library folder: {folder}")).truncate()))
-            .child(button(k, "show-folder", "Show in Finder", ButtonVariant::Neutral, move |_, tx| {
+            .child(button(k, "show-folder", SHOW_FOLDER, ButtonVariant::Neutral, move |_, tx| {
                 let _ = tx.reveal_path(&folder);
             }))
             .child(button(k, "to-setup", "Check setup", ButtonVariant::Neutral, |s, _| s.go(Route::Setup))),
@@ -188,7 +189,7 @@ fn option_name(key: &str, id: &str) -> String {
         ("cookies_from_browser", "") => "No browser".into(),
         ("digest_language", "auto") => "Same as the video".into(),
         ("digest_language", "en") => "English".into(),
-        ("tts_provider", "macos") => "This Mac's voices".into(),
+        ("tts_provider", "macos") => format!("This {COMPUTER}'s voices"),
         ("tts_provider", "elevenlabs") => "ElevenLabs".into(),
         ("cookies_from_browser", id) => id[..1].to_uppercase() + &id[1..],
         (_, id) => id.to_owned(),

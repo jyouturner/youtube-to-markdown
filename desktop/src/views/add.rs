@@ -89,7 +89,7 @@ fn pick(i: usize, p: &Pick, k: &Kit) -> El {
     let name = match &p.plan {
         Some(Ok(v)) if !st(v, "title").is_empty() => st(v, "title").to_owned(),
         _ if p.path.is_empty() => p.url.clone(),
-        _ => p.path.rsplit('/').next().unwrap_or(&p.path).to_owned(),
+        _ => crate::os::file_name(&p.path).to_owned(),
     };
     let mut c = col().key(format!("pick-{i}")).w_full().gap(6.0).child(
         row()

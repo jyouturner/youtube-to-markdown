@@ -40,10 +40,17 @@ fn command() -> Result<(PathBuf, PathBuf), String> {
     if let (Some(python), Some(script)) = (std::env::var_os("YT2MD_ENGINE_PYTHON"), std::env::var_os("YT2MD_ENGINE_SCRIPT")) {
         return Ok((python.into(), script.into()));
     }
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| format!("Can't find this app on disk: {e}"))?;
-    if let Some(contents) = exe.parent().and_then(Path::parent) {
-        let engine = contents.join("Resources/engine");
-        let python = engine.join("python/bin/python3");
+    let exe = std::env::current_exe().map_err(|e| format!("Can't find this app on disk: {e}"))?;
+    // Not on Windows, where this gives a \\?\ path that many programs can't use.
+    #[cfg(not(windows))]
+    let exe = exe.canonicalize().map_err(|e| format!("Can't find this app on disk: {e}"))?;
+    let engine = if cfg!(windows) {
+        exe.parent().map(|p| p.join("engine"))
+    } else {
+        exe.parent().and_then(Path::parent).map(|p| p.join("Resources/engine"))
+    };
+    if let Some(engine) = engine {
+        let python = engine.join(if cfg!(windows) { "python/python.exe" } else { "python/bin/python3" });
         let script = engine.join("youtube_to_markdown.py");
         if python.exists() && script.exists() {
             return Ok((python, script));
@@ -52,7 +59,7 @@ fn command() -> Result<(PathBuf, PathBuf), String> {
     #[cfg(debug_assertions)]
     {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let python = repo.join(".venv/bin/python");
+        let python = repo.join(if cfg!(windows) { ".venv/Scripts/python.exe" } else { ".venv/bin/python" });
         let script = repo.join("youtube_to_markdown.py");
         if python.exists() && script.exists() {
             return Ok((python, script));
@@ -72,9 +79,17 @@ impl Engine {
             .stderr(engine_log());
         // Nothing may be written inside a signed app bundle.
         cmd.env("PYTHONDONTWRITEBYTECODE", "1");
-        // The engine uses its own packages, whatever this Mac's Python is set up to load.
+        // The engine uses its own packages, whatever this computer's Python is set up to load.
         cmd.env("PYTHONNOUSERSITE", "1").env_remove("PYTHONPATH").env_remove("PYTHONHOME");
-        if let Some(home) = std::env::var_os("HOME") {
+        // Windows otherwise reads and writes text in the old regional encoding.
+        cmd.env("PYTHONUTF8", "1");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Some(home) = home() {
             cmd.current_dir(home);
         }
         if let Some(bin) = script.parent().map(|p| p.join("bin")).filter(|p| p.is_dir()) {
@@ -93,7 +108,7 @@ impl Engine {
             let _ = child.wait();
             return Err(format!("The yt2md engine stopped while starting. Details are in {}.", log_path().display()));
         };
-        // The engine is always on this Mac, so a system proxy must not see these requests.
+        // The engine is always on this computer, so a system proxy must not see these requests.
         let config = ClientConfig::new()
             .proxy(ProxyConfig::None)
             .connect_timeout(Some(Duration::from_secs(5)))
@@ -153,12 +168,17 @@ impl Engine {
 /// `~/yt2md`, or the folder `YT2MD_DATA` names.
 pub fn data_dir() -> PathBuf {
     std::env::var_os("YT2MD_DATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("yt2md")
+        home().unwrap_or_default().join("yt2md")
     })
 }
 
+/// The user's folder. Python's `Path.home()` reads the same variable.
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
 pub fn log_path() -> PathBuf {
-    data_dir().join("logs/engine.log")
+    data_dir().join("logs").join("engine.log")
 }
 
 fn engine_log() -> Stdio {

@@ -1,12 +1,15 @@
-//! yt2md as a desktop app: the window, the menu bar icon and the engine's lifetime.
+//! yt2md as a desktop app: the window, the menu bar (or notification area) icon and the engine's lifetime.
 //!
 //! The app is screens only. Digests, jobs and costs belong to `yt2md engine`, which this
 //! starts as a child process (see `engine.rs`).
 
 #![forbid(unsafe_code)]
+// Without this, Windows opens a console window beside the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod engine;
 mod model;
+mod os;
 mod scenes;
 mod state;
 mod views;
@@ -23,6 +26,9 @@ pub const APP_ID: &str = "io.github.jyouturner.yt2md";
 
 fn main() {
     rune::set_app_id(APP_ID);
+    // The icon build.rs puts in the program file.
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
     let headless = rune::is_headless();
     if !headless && !rune::single_instance(APP_ID) {
         return; // the copy already running comes to the front

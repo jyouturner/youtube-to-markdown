@@ -11,7 +11,7 @@ Local recordings, into the library (searchable, panel + takeaway):
   yt2md local recording.mp4
   yt2md local ~/Movies/meetings/        # every media file in the directory
 
-The library in ~/yt2md, shared with the Mac app (add --help to any of these):
+The library in ~/yt2md, shared with the desktop app (add --help to any of these):
   yt2md digest <url> --wait             # add a video
   yt2md list | read | search | transcript | topics
   yt2md generate <id> <kind>            # make a missing part
@@ -640,9 +640,9 @@ def probe_media(path: Path) -> dict:
 
 
 def make_playable_copy(source: Path, output: Path) -> None:
-    """Rewrite a recording so macOS's own player can open it (it can't read
-    WebM, MKV, VP9 or AV1). Streams it already understands are copied as they
-    are; the rest are converted, on the video chip when there is one."""
+    """Rewrite a recording so the system's own player can open it (the Mac's
+    can't read WebM, MKV, VP9 or AV1). Streams it already understands are copied
+    as they are; the rest are converted, on the Mac's video chip when there is one."""
     streams = probe_media(source)
     video, audio = streams["video"], streams["audio"]
     if not video and not audio:
@@ -660,12 +660,14 @@ def make_playable_copy(source: Path, output: Path) -> None:
         # H.264 needs even dimensions; screen recordings often have odd ones.
         convert = [*pick, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p"]
         pictures = [
-            [*convert, "-c:v", "h264_videotoolbox", "-q:v", "60"],
+            *([[*convert, "-c:v", "h264_videotoolbox", "-q:v", "60"]]
+              if sys.platform == "darwin" else []),
             [*convert, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22"],
         ]
         if (codec, pixels) == ("h264", "yuv420p"):
             pictures.insert(0, [*pick, "-c:v", "copy"])
-        elif codec == "hevc" and pixels in ("yuv420p", "yuv420p10le"):
+        # Windows only plays HEVC with an extension from its Store.
+        elif sys.platform != "win32" and codec == "hevc" and pixels in ("yuv420p", "yuv420p10le"):
             pictures.insert(0, [*pick, "-c:v", "copy", "-tag:v", "hvc1"])
     # Written beside the target and renamed, so a stopped job leaves no half file.
     part = output.with_name(f".{output.name}.part")
@@ -676,7 +678,7 @@ def make_playable_copy(source: Path, output: Path) -> None:
                 [*head, *picture, *sound, "-movflags", "+faststart", "-f", "mp4", str(part)],
                 capture_output=True, text=True)
             if run.returncode == 0:
-                part.replace(output)
+                _replace_file(part, output)
                 return
             error = run.stderr.strip().splitlines()[-1] if run.stderr.strip() else ""
         raise RuntimeError(f"ffmpeg couldn't convert this file: {error}")
@@ -762,13 +764,14 @@ DEFAULT_DATA_DIR = Path.home() / "yt2md"
 
 # Cross-platform "detach this child from the parent" Popen kwargs. On POSIX,
 # start_new_session=True calls setsid() so the child becomes its own session
-# leader and survives even if the parent dies. On Windows, DETACHED_PROCESS
-# + CREATE_NEW_PROCESS_GROUP achieve the same effect (the child is detached
-# from the console and won't receive the parent's Ctrl-C).
+# leader and survives even if the parent dies. On Windows children always
+# survive; the flags keep the parent's Ctrl-C away and give the child a hidden
+# console. (Not DETACHED_PROCESS: with no console at all, every ffmpeg the
+# child starts would pop up a window of its own.)
 if sys.platform == "win32":
     _DETACH_KWARGS = {
         "creationflags": (
-            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         ),
     }
 else:
@@ -788,7 +791,14 @@ def _common_tool_dirs() -> List[Path]:
     """Where package managers put programs, for when PATH doesn't say."""
     home = Path.home()
     if sys.platform == "win32":
-        return [home / ".deno" / "bin", home / ".local" / "bin"]
+        dirs = [home / ".local" / "bin", home / ".deno" / "bin",
+                home / ".bun" / "bin", home / "scoop" / "shims"]
+        for var, below in (("LOCALAPPDATA", "Microsoft/WinGet/Links"),
+                           ("ProgramData", "chocolatey/bin"),
+                           ("ProgramFiles", "nodejs")):
+            if os.environ.get(var):
+                dirs.append(Path(os.environ[var]) / below)
+        return dirs
     return [
         Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path("/opt/local/bin"),
         home / ".local" / "bin", home / ".deno" / "bin", home / ".bun" / "bin",
@@ -886,6 +896,25 @@ def _prepare_tool_path() -> None:
     dirs += [str(d) for d in _common_tool_dirs()
              if os.path.isdir(d) and str(d) not in dirs]
     os.environ["PATH"] = os.pathsep.join(dirs)
+
+
+def _replace_file(tmp: Path, dest: Path) -> None:
+    """Move a finished file over `dest`. Windows refuses while any program has
+    `dest` open, which for our own small files lasts milliseconds."""
+    import time as _t
+    deadline = _t.monotonic() + 3
+    while True:
+        try:
+            tmp.replace(dest)
+            return
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
+            if _t.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"{dest.name} is open in another program. Close it and try again."
+                ) from None
+            _t.sleep(0.05)
 
 
 # ---- one-at-a-time locks across processes ----
@@ -1158,7 +1187,7 @@ def ensure_api_key() -> None:
         f"\n  {PROVIDERS[p]['label']}: {PROVIDERS[p]['key_url']}" for p in offered)
     e = env_file()
     if not sys.stdin.isatty():
-        sys.exit(f"{msg}\nThen save it on the Mac app's Setup page, or in {e} as "
+        sys.exit(f"{msg}\nThen save it on the desktop app's Setup page, or in {e} as "
                  + " or ".join(PROVIDERS[p]["key_env"] for p in offered) + ".")
 
     import getpass
@@ -1256,7 +1285,7 @@ def _transcribe_with_whisper(
                 f"{_whisper_secs_to_srt(seg.start)} --> {_whisper_secs_to_srt(seg.end)}\n"
                 f"{text}\n\n"
             )
-    part_path.replace(srt_path)
+    _replace_file(part_path, srt_path)
 
     print(
         f"      whisper: {n} segments, language='{lang}' "
@@ -1399,47 +1428,90 @@ def _elevenlabs_api_key() -> Optional[str]:
     return None
 
 
-def _tts_macos(text: str, mp3_path: Path,
-               *, voice: Optional[str], rate: Optional[int]) -> None:
-    """Render text → MP3 via macOS `say` + ffmpeg transcode."""
-    if sys.platform != "darwin":
+# Paths and options go in as environment variables, so nothing in them can be
+# read as PowerShell.
+_WINDOWS_SPEECH = """
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+if ($env:YT2MD_SAY_VOICE) { $s.SelectVoice($env:YT2MD_SAY_VOICE) }
+$s.Rate = [int]$env:YT2MD_SAY_RATE
+$s.SetOutputToWaveFile($env:YT2MD_SAY_OUT)
+$s.Speak([IO.File]::ReadAllText($env:YT2MD_SAY_IN, [Text.Encoding]::UTF8))
+$s.Dispose()
+"""
+
+
+def _say_windows(text: str, wav: Path, *, voice: Optional[str], rate: Optional[int]) -> None:
+    """Speak `text` into a WAV file with the voices that come with Windows."""
+    import base64
+    import math
+    source = wav.with_suffix(".txt")
+    source.write_text(text, encoding="utf-8")
+    try:
+        # Its scale is -10 to 10, a third to three times the usual ~175 words/min.
+        speed = round(10 * math.log(int(str(rate).strip()) / 175, 3))
+    except (ValueError, TypeError):
+        speed = 0
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    proc = subprocess.run(
+        [str(Path(root) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+         "-NoProfile", "-NonInteractive", "-EncodedCommand",
+         base64.b64encode(_WINDOWS_SPEECH.encode("utf-16-le")).decode()],
+        env={**os.environ, "YT2MD_SAY_IN": str(source), "YT2MD_SAY_OUT": str(wav),
+             "YT2MD_SAY_VOICE": str(voice or ""),
+             "YT2MD_SAY_RATE": str(max(-10, min(10, speed)))},
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    if proc.returncode != 0 or not wav.exists():
+        raise RuntimeError(f"Windows couldn't speak this text (exit {proc.returncode}): "
+                           f"{(proc.stderr or '').strip()[-500:]}")
+
+
+def _tts_system(text: str, mp3_path: Path,
+                *, voice: Optional[str], rate: Optional[int]) -> None:
+    """Render text → MP3 with this computer's own voices (macOS `say`, or the
+    ones in Windows) + ffmpeg transcode."""
+    if sys.platform not in ("darwin", "win32"):
         raise RuntimeError(
-            "macOS `say` is only available on macOS. Switch your "
-            "TTS provider to 'elevenlabs' in Settings."
+            "The computer's own voices only work on macOS and Windows. Switch "
+            "your TTS provider to 'elevenlabs' in Settings."
         )
-    if shutil.which("say") is None:
+    if sys.platform == "darwin" and shutil.which("say") is None:
         raise RuntimeError("`say` not on PATH (expected on macOS).")
     if not find_tool("ffmpeg"):
         raise RuntimeError("ffmpeg not on PATH — install with `brew install ffmpeg`.")
 
     workdir = Path(tempfile.mkdtemp(prefix="yt2md_audio_"))
     try:
-        aiff_path = workdir / "out.aiff"
-        say_cmd: List[str] = ["say", "-o", str(aiff_path)]
-        if voice:
-            say_cmd += ["-v", str(voice)]
-        if rate is not None:
-            try:
-                rate_int = int(str(rate).strip())
-                say_cmd += ["-r", str(rate_int)]
-            except (ValueError, TypeError):
-                pass
-        # -f - reads text from stdin (avoids argv length + shell quoting).
-        say_cmd += ["-f", "-"]
-        proc = subprocess.run(
-            say_cmd, input=text, text=True, capture_output=True,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"`say` failed (exit {proc.returncode}): "
-                f"{(proc.stderr or '').strip()[-500:]}"
+        spoken = workdir / ("out.wav" if sys.platform == "win32" else "out.aiff")
+        if sys.platform == "win32":
+            _say_windows(text, spoken, voice=voice, rate=rate)
+        else:
+            say_cmd: List[str] = ["say", "-o", str(spoken)]
+            if voice:
+                say_cmd += ["-v", str(voice)]
+            if rate is not None:
+                try:
+                    rate_int = int(str(rate).strip())
+                    say_cmd += ["-r", str(rate_int)]
+                except (ValueError, TypeError):
+                    pass
+            # -f - reads text from stdin (avoids argv length + shell quoting).
+            say_cmd += ["-f", "-"]
+            proc = subprocess.run(
+                say_cmd, input=text, text=True, capture_output=True,
             )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"`say` failed (exit {proc.returncode}): "
+                    f"{(proc.stderr or '').strip()[-500:]}"
+                )
 
         mp3_path.parent.mkdir(parents=True, exist_ok=True)
         mp3_tmp = mp3_path.with_suffix(".mp3.tmp")
         proc = subprocess.run(
             [tool_path("ffmpeg"), "-hide_banner", "-y",
-             "-i", str(aiff_path),
+             "-i", str(spoken),
              "-codec:a", "libmp3lame", "-b:a", "64k",
              "-f", "mp3", str(mp3_tmp)],
             capture_output=True, text=True,
@@ -1450,7 +1522,7 @@ def _tts_macos(text: str, mp3_path: Path,
                 f"ffmpeg transcode failed (exit {proc.returncode}): "
                 f"{(proc.stderr or '').strip()[-500:]}"
             )
-        mp3_tmp.replace(mp3_path)
+        _replace_file(mp3_tmp, mp3_path)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -1557,7 +1629,7 @@ def _tts_elevenlabs(text: str, mp3_path: Path,
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
     mp3_tmp = mp3_path.with_suffix(".mp3.tmp")
     mp3_tmp.write_bytes(bytes(audio_bytes))
-    mp3_tmp.replace(mp3_path)
+    _replace_file(mp3_tmp, mp3_path)
 
 
 def generate_audio_from_markdown(
@@ -1573,7 +1645,8 @@ def generate_audio_from_markdown(
     """Strip markdown to plain text and synthesize an MP3 via the
     configured TTS provider.
 
-    provider: "macos" (default, free, lower quality) or "elevenlabs"
+    provider: "macos" (this computer's own voices, on Windows too: the default,
+    free, lower quality) or "elevenlabs"
     (high quality, costs against your ElevenLabs plan credits).
     """
     text = strip_markdown_for_tts(md_path.read_text())
@@ -1588,7 +1661,7 @@ def generate_audio_from_markdown(
             model_id=elevenlabs_model or "eleven_multilingual_v2",
         )
     elif chosen == "macos":
-        _tts_macos(text, mp3_path, voice=voice, rate=rate)
+        _tts_system(text, mp3_path, voice=voice, rate=rate)
     else:
         raise RuntimeError(f"Unknown tts_provider: {chosen!r}")
 
@@ -1621,7 +1694,7 @@ def download_image(url: str, dest: Path, *, timeout: float = 15.0) -> bool:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             tmp.write_bytes(resp.read())
-        tmp.replace(dest)
+        _replace_file(tmp, dest)
         return True
     except Exception:
         if tmp is not None:
@@ -2265,7 +2338,7 @@ def refresh_catalog(providers=None, *, timeout: float = 15.0) -> dict:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(catalog, indent=1) + "\n")
-        tmp.replace(p)
+        _replace_file(tmp, p)
     finally:
         lock.release()
     return {provider: got["error"] for provider, got in results.items()}
@@ -2415,7 +2488,7 @@ def note_model_changes() -> str:
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(known, indent=1) + "\n")
-    tmp.replace(p)
+    _replace_file(tmp, p)
     return text
 
 
@@ -2432,7 +2505,7 @@ def mark_model_changes_seen() -> None:
             c["seen"] = True
         tmp = _model_changes_path().with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(known, indent=1) + "\n")
-        tmp.replace(_model_changes_path())
+        _replace_file(tmp, _model_changes_path())
 
 
 def saving_note() -> dict:
@@ -4197,7 +4270,7 @@ def _list_channel_videos(url: str, limit: int = LATEST_LIMIT) -> List[str]:
 # (median ~$0.35/video batched, ~$0.65 unbatched), so it is deliberately NOT
 # wired into any automatic path: it never touches channels.txt or state.json,
 # so the scheduler can't re-trigger one. Both surfaces (CLI `yt2md playlist`
-# and the Mac app) plan first and require an explicit confirmation
+# and the desktop app) plan first and require an explicit confirmation
 # before a single call is made.
 
 # Hard ceiling on how many playlist entries we will even look at. A runaway
@@ -4356,7 +4429,7 @@ def plan_playlist_backfill(
 ) -> dict:
     """Work out what a backfill of `url` would do, WITHOUT doing any of it.
 
-    Backs the CLI dry-run and the Mac app's video list and confirmation — one
+    Backs the CLI dry-run and the desktop app's video list and confirmation — one
     planner, so they can never disagree about what is about to run or what it
     costs.
 
@@ -4844,7 +4917,7 @@ def _save_schedule_state(state: dict) -> None:
     # let one rename the other's file away.
     tmp = p.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(state, indent=2) + "\n")
-    tmp.replace(p)
+    _replace_file(tmp, p)
 
 
 # ---- user-tunable settings (model + tooling choices) ----
@@ -4876,18 +4949,18 @@ DEFAULT_SETTINGS = {
     "slide_classification": True,
     "slide_classifier_model": "",
     # Which TTS backend makes the audio versions.
-    #   "macos":      built-in `say` + ffmpeg. Free, offline, lower quality
+    #   "macos":      the computer's own voices (`say`, or Windows') + ffmpeg. Free, offline, lower quality
     #                 unless you set Siri Voice 1 as your system voice.
     #   "elevenlabs": ElevenLabs API. Much higher quality, costs against
     #                 your plan credits. Requires ELEVENLABS_API_KEY in
     #                 ~/yt2md/.env.
     "tts_provider": "macos",
-    # macOS-only: voice name (blank → system default). For best quality
+    # "macos" only: voice name (blank → system default). For best quality
     # leave this blank AND set Siri Voice 1/2/3 as your System Voice in
     # System Settings → Accessibility → Spoken Content. Otherwise try
     # "Fiona" or "Samantha (Enhanced)". `say -v ?` lists all voices.
     "tts_voice": "",
-    # macOS-only: speaking rate in words/min. Blank → system default (~175).
+    # "macos" only: speaking rate in words/min. Blank → system default (~175).
     "tts_rate": "",
     # ElevenLabs voice ID. Default = "Brian" — a calm US narration voice
     # in the free-tier "Default voices" set, so it works on every plan.
@@ -4951,7 +5024,7 @@ def save_settings(s: dict) -> None:
     get_data_dir().mkdir(parents=True, exist_ok=True)
     tmp = _settings_file().with_suffix(".json.tmp")
     tmp.write_text(json.dumps(s, indent=2) + "\n")
-    tmp.replace(_settings_file())
+    _replace_file(tmp, _settings_file())
 
 
 # Settings a person may change from a settings page.
@@ -4962,8 +5035,9 @@ USER_SETTING_KEYS = (
 )
 SETTING_CHOICES = {
     "whisper_model": ("tiny", "base", "small", "medium", "large-v2", "large-v3"),
-    "cookies_from_browser": ("", "chrome", "firefox", "safari", "brave", "edge",
-                             "chromium", "opera", "vivaldi"),
+    "cookies_from_browser": ("", "chrome", "firefox",
+                             *(["safari"] if sys.platform == "darwin" else []),
+                             "brave", "edge", "chromium", "opera", "vivaldi"),
     "digest_language": ("auto", "en"),
     "llm_backend": ("auto", *PROVIDERS),
     "tts_provider": ("macos", "elevenlabs"),
@@ -5725,13 +5799,49 @@ def finish_job(job_id: int, exit_code: int, error: str = "") -> bool:
     return won
 
 
-def _pid_is_yt2md(pid: int) -> bool:
+def _windows_process(pid: int) -> Optional[Tuple[str, float]]:
+    """(program file name, start time) of a running process, or None."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    for f in (k.CloseHandle, k.GetExitCodeProcess, k.GetProcessTimes,
+              k.QueryFullProcessImageNameW):
+        f.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    k.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    handle = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD()
+        size = wintypes.DWORD(32768)
+        name = ctypes.create_unicode_buffer(size.value)
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not (k.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259
+                and k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size))
+                and k.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))):
+            return None
+        ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        # 100 ns since 1601 → seconds since 1970.
+        return os.path.basename(name.value).lower(), ticks / 1e7 - 11644473600
+    finally:
+        k.CloseHandle(handle)
+
+
+def _pid_is_yt2md(pid: int, started_at: float = 0.0) -> bool:
     """True when `pid` is alive and still one of ours. The command check
-    guards against the OS having handed a dead job's pid to something else."""
+    guards against the OS having handed a dead job's pid to something else.
+    Windows doesn't show another process's command, but it does say when it
+    started, and a job's process starts right after its row is written."""
     if sys.platform == "win32":
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
-                             capture_output=True, text=True).stdout
-        return str(pid) in out
+        found = _windows_process(pid)
+        return (found is not None and found[0].startswith(("python", "yt2md"))
+                and (not started_at or abs(found[1] - started_at) < 60))
     out = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
                          capture_output=True, text=True).stdout
     return "yt2md" in out or "youtube_to_markdown" in out
@@ -5739,7 +5849,7 @@ def _pid_is_yt2md(pid: int) -> bool:
 
 def reconcile_jobs() -> None:
     """Close out rows whose process has gone without saying so (killed,
-    crashed, or the Mac restarted)."""
+    crashed, or the computer restarted)."""
     import time as _t
     for job in _job_query("SELECT * FROM jobs WHERE phase = 'running'"):
         proc = _job_procs.get(job["id"])
@@ -5753,7 +5863,7 @@ def reconcile_jobs() -> None:
             # Between claiming the row and starting the child.
             if _t.time() - job["started_at"] > 30:
                 finish_job(job["id"], 1, "Stopped before it started")
-        elif not _pid_is_yt2md(job["pid"]):
+        elif not _pid_is_yt2md(job["pid"], job["started_at"]):
             finish_job(job["id"], 1, "Stopped before it finished")
 
 
@@ -5774,8 +5884,17 @@ def _scrub_for_sharing(text: str) -> str:
     # These carry the user's IP address and a working signature.
     text = re.sub(r"https?://[^\s'\"]*googlevideo\.com/[^\s'\"]*", "[media link removed]", text)
     # Not inside a longer name: /Users/al must not match /Users/alice.
-    for home in {str(Path.home()), os.path.realpath(Path.home())} - {"/"}:
-        text = re.sub(re.escape(home) + r"(?![\w.-])", "~", text)
+    homes = {str(Path.home()), os.path.realpath(Path.home())} - {"/"}
+    windows = sys.platform == "win32"
+    if windows:  # also as Python quotes a path, and as ffmpeg may print it
+        import ctypes
+        short = ctypes.create_unicode_buffer(1024)  # the SOMEBO~1 form, common in %TEMP%
+        if ctypes.WinDLL("kernel32").GetShortPathNameW(str(Path.home()), short, 1024):
+            homes.add(short.value)
+        homes |= {h.replace("\\", sep) for h in homes for sep in ("\\\\", "/")}
+    for home in homes:
+        text = re.sub(re.escape(home) + r"(?![\w.-])", "~", text,
+                      flags=re.IGNORECASE if windows else 0)
     return text
 
 
@@ -5800,7 +5919,7 @@ def job_error_report(job_id: int, app_version: str = "") -> str:
     system = f"macOS {system}" if system else platform.platform()
     lines = [
         "yt2md error report",
-        f"App: {app_version or 'not the Mac app'}",
+        f"App: {app_version or 'not the desktop app'}",
         f"System: {system} ({platform.machine()}), Python {platform.python_version()}, yt-dlp {ytdlp}",
         f"Settings: {llm}, "
         f"cookies from {settings.get('cookies_from_browser') or 'no browser'}, "
@@ -5833,7 +5952,7 @@ def list_jobs(*, phase: Optional[str] = None, limit: int = 50) -> List[dict]:
 
 
 def _owns_process_group(pid: Optional[int]) -> bool:
-    if not pid or sys.platform == "win32":
+    if not pid:
         return False
     try:
         return os.getpgid(pid) == pid
@@ -5851,10 +5970,16 @@ def cancel_job(job_id: int) -> dict:
     if job["phase"] != "running":
         return {"job": job_id, "status": job["phase"]}
     # A video being digested by a poll or backfill shares that run's process
-    # group; signalling it would stop the whole run.
-    if not _owns_process_group(job["pid"]):
+    # group; signalling it would stop the whole run. Windows stops a process
+    # and what it started, never what started it, so there it's always safe.
+    if not job["pid"] or (sys.platform != "win32" and not _owns_process_group(job["pid"])):
         raise ValueError("This video is part of a larger run; stop that instead.")
     finish_job(job_id, 1, "Cancelled")
+    if sys.platform == "win32":
+        if _pid_is_yt2md(job["pid"], job["started_at"]):
+            subprocess.run(["taskkill", "/PID", str(job["pid"]), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, capture_output=True)
+        return {"job": job_id, "status": "cancelled"}
     try:
         os.killpg(job["pid"], signal.SIGTERM)
     except ProcessLookupError:
@@ -6278,7 +6403,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
     never sees a half-written file."""
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(content)
-    tmp.replace(path)
+    _replace_file(tmp, path)
 
 
 def _atomic_write_json(path: Path, obj) -> None:
@@ -7840,7 +7965,7 @@ def build_slides_for_video(
         out_path = digests_dir / video_id / "slides.pptx"
         tmp_out = digests_dir / video_id / "slides.pptx.tmp"
         build_deck(slides_data, tmp_out, title)
-        tmp_out.replace(out_path)
+        _replace_file(tmp_out, out_path)
         return out_path
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -7853,7 +7978,7 @@ def build_audio_for_artifact(
     digests_dir: Optional[Path] = None,
 ) -> Path:
     """Render one artifact's markdown to MP3 using the configured TTS
-    provider (macOS `say` or ElevenLabs). kind ∈ {"digest","panel","takeaway"}.
+    provider (the computer's own voices or ElevenLabs). kind ∈ {"digest","panel","takeaway"}.
     Returns the written .mp3 path; raises on failure."""
     if digests_dir is None:
         digests_dir = get_data_dir() / "digests"
@@ -8524,7 +8649,8 @@ def cmd_doctor(args) -> int:
         ok(f"JS runtime: {rt} {ver} ({rt_path})")
     else:
         fail("No JS runtime found (needed for yt-dlp's n-challenge solver)",
-             "`brew install deno` (simplest) or `nvm install 20`")
+             ("`winget install DenoLand.Deno`" if sys.platform == "win32"
+              else "`brew install deno` (simplest) or `nvm install 20`"))
 
     print("\nPython packages:")
     try:
@@ -8557,7 +8683,7 @@ def cmd_doctor(args) -> int:
     else:
         fail(llm["reason"], "Get a key at " + ", ".join(
             p["key_url"] for p in PROVIDERS.values())
-            + f"; the Mac app's Setup page or the first run of yt2md saves it to {get_data_dir() / '.env'}")
+            + f"; the desktop app's Setup page or the first run of yt2md saves it to {get_data_dir() / '.env'}")
 
     settings = load_settings()
     cookies = settings.get("cookies_from_browser") or os.environ.get("YT2MD_COOKIES_FROM_BROWSER", "")
@@ -8606,7 +8732,7 @@ def cmd_doctor(args) -> int:
         ok("settings.json exists")
     else:
         warn("settings.json not yet created — defaults in effect",
-             "Change them in the Mac app's Settings, or in " + str(_settings_file()))
+             "Change them in the desktop app's Settings, or in " + str(_settings_file()))
     if llm["ready"]:
         print(f"  digest model: {model_for('digest', llm['backend'])}")
         print(f"  panel model:  {model_for('panel', llm['backend'])}")
@@ -8634,7 +8760,7 @@ def cmd_doctor(args) -> int:
         print(f"{OK} Core requirements met. {n} advisory item"
               f"{'s' if n != 1 else ''} {'are' if n != 1 else 'is'} optional.")
     else:
-        print(f"{OK} All checks passed. Open the Mac app, or run `yt2md <YouTube link>`.")
+        print(f"{OK} All checks passed. Open the desktop app, or run `yt2md <YouTube link>`.")
     return 0
 
 
@@ -9689,6 +9815,14 @@ def _subcommand_main(argv: List[str]) -> int:
 def main():
     """Entry point. When this process is a tracked job (see spawn_job) it also
     records how it ended, so the outcome survives whoever started it."""
+    if sys.platform == "win32":
+        # Never run a program that merely sits in the current folder.
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
+        # Everything here reads and writes UTF-8, which Windows' Python only
+        # does by default when told to before it starts.
+        os.environ["PYTHONUTF8"] = "1"
+        if not sys.flags.utf8_mode:
+            sys.exit(subprocess.call([*find_tool("yt2md"), *sys.argv[1:]]))
     job_id = os.environ.pop("YT2MD_JOB_ID", "")
     if not job_id:
         return _main()
@@ -9725,7 +9859,7 @@ def _main():
         sys.exit(_subcommand_main(sys.argv[1:]))
     if len(sys.argv) > 1 and sys.argv[1] in ("serve", "mcp", "project-instructions"):
         # Otherwise these would be taken for the name of a video file.
-        sys.exit(f"`yt2md {sys.argv[1]}` has been removed. Use the Mac app, or the "
+        sys.exit(f"`yt2md {sys.argv[1]}` has been removed. Use the desktop app, or the "
                  "command line (`yt2md --help`).")
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

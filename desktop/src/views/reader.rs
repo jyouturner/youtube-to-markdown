@@ -1,6 +1,7 @@
 use rune::{Color, Drag, El, Phase, PlayerState, SurfaceFit, col, el, row, text};
 use rune_kit::{ButtonVariant, Callout, Dialog, IconButton, IconButtonVariant, Kit, Link, Markdown, SegmentedControl, Spinner, TextInput, glyphs};
 
+use crate::os::SYSTEM;
 use super::*;
 
 const VIDEO_H: f32 = 270.0;
@@ -147,7 +148,7 @@ fn extras(s: &App, r: &Reader, k: &Kit) -> El {
             .child(stretch(note(k, "Slides from this video, as a PowerPoint file.")))
             .child(button(k, "open-slides", "Open slides", ButtonVariant::Neutral, move |s, tx| {
                 if tx.open_path(&path).is_err() {
-                    s.fail("macOS couldn't open the slides. Is there an app for .pptx files?");
+                    s.fail(format!("{SYSTEM} couldn't open the slides. Is there an app for .pptx files?"));
                 }
             })),
         None => make(s, r, "slides", "No slides made from this video.", k),
@@ -164,7 +165,7 @@ fn audio(s: &App, r: &Reader, part: &str, k: &Kit) -> El {
             .child(stretch(note(k, "A spoken version is ready.")))
             .child(button(k, &format!("open-audio-{part}"), "Play audio", ButtonVariant::Neutral, move |s, tx| {
                 if tx.open_path(&path).is_err() {
-                    s.fail("macOS couldn't open the audio file.");
+                    s.fail(format!("{SYSTEM} couldn't open the audio file."));
                 }
             })),
         None => {
@@ -212,7 +213,7 @@ fn player(s: &App, r: &Reader, k: &Kit) -> El {
             Callout::warning().title("This recording doesn't play here").description(why.to_string())
         } else {
             Callout::warning()
-                .title("macOS can't play this kind of file")
+                .title(format!("{SYSTEM} can't play this kind of file"))
                 .description("yt2md can make a copy that plays here. It's free, and the original stays as it is.")
                 .action(button(k, "make-playback", "Make a playable copy", ButtonVariant::Neutral, |s, _| s.generate("playback")))
         };

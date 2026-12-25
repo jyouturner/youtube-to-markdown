@@ -2,12 +2,14 @@
 
     uv run python tests/check_engine.py
     uv run python tests/check_engine.py desktop/dist/yt2md.app   # the packaged engine
+    uv run python tests/check_engine.py desktop\\dist\\yt2md       # the same on Windows
 
 Free and self-contained: it builds a throwaway library with a short generated
 clip, and answers every LLM call and every request for a provider's pricing page
 from a stub server on this machine, so it
-never reads ~/yt2md, never loads a .env and can't spend anything. Needs ffmpeg.
-Takes about a minute.
+never reads ~/yt2md, never loads a .env and can't spend anything. Needs ffmpeg
+(from YT2MD_TOOLS_DIR when that is set). Takes about a minute. YT2MD_KEEP_LIBRARY
+names a folder to copy the library to at the end, such as for screenshots.
 """
 import http.server
 import json
@@ -26,9 +28,14 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PYTHON, SCRIPT = sys.executable, REPO / "youtube_to_markdown.py"
-BUNDLE = Path(sys.argv[1]).resolve() / "Contents/Resources/engine" if len(sys.argv) > 1 else None
-if BUNDLE:
-    PYTHON, SCRIPT = str(BUNDLE / "python/bin/python3"), BUNDLE / "youtube_to_markdown.py"
+WIN = sys.platform == "win32"
+EXE = ".exe" if WIN else ""
+BUNDLE = None
+if len(sys.argv) > 1:
+    BUNDLE = Path(sys.argv[1]).resolve() / ("engine" if WIN else "Contents/Resources/engine")
+    PYTHON = str(BUNDLE / ("python/python.exe" if WIN else "python/bin/python3"))
+    SCRIPT = BUNDLE / "youtube_to_markdown.py"
+TOOLS = str(BUNDLE / "bin") if BUNDLE else os.environ.get("YT2MD_TOOLS_DIR")
 failures = []
 
 
@@ -194,7 +201,7 @@ class Engine:
         self.proc = subprocess.Popen(
             [PYTHON, str(SCRIPT), "engine", "--exit-with-parent", *flags],
             cwd=tmp, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=open(tmp / "engine.log", "a"), text=True)
+            stderr=open(tmp / "engine.log", "a"), text=True, encoding="utf-8")
         self.hello = json.loads(self.proc.stdout.readline())
 
     def call(self, path, body=None, *, token=None, host=None):
@@ -227,9 +234,30 @@ class Engine:
 
 
 def alive(pid):
+    if WIN:
+        out = subprocess.run(["tasklist", "/NH", "/FI", f"PID eq {pid}"], capture_output=True, text=True)
+        return str(pid) in out.stdout
     out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
                          capture_output=True, text=True).stdout.strip()
     return bool(out) and not out.startswith("Z")
+
+
+def kill_tree(pid):
+    if WIN:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    else:
+        os.killpg(pid, signal.SIGKILL)
+
+
+def listening(e):
+    """The addresses the engine accepts connections on."""
+    if WIN:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True).stdout
+        return [x.split()[1] for x in out.splitlines()
+                if "LISTENING" in x and x.split()[1].endswith(f":{e.hello['port']}")]
+    out = subprocess.run(["lsof", "-nP", "-a", "-p", str(e.proc.pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+                         capture_output=True, text=True, env={"PATH": "/usr/sbin:/usr/bin"}).stdout
+    return [x[1:] for x in out.splitlines() if x.startswith("n")]
 
 
 tmp = Path(tempfile.mkdtemp(prefix="yt2md-check-")).resolve()
@@ -237,7 +265,8 @@ data = tmp / "library"
 rec = tmp / "recordings"
 rec.mkdir()
 data.mkdir()
-ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+ffmpeg = (str(Path(TOOLS) / f"ffmpeg{EXE}") if TOOLS
+          else shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg")
 for n, name in enumerate(("clip one", "clip two", "clip three", "openai", "gemini")):
     subprocess.run(
         [ffmpeg, "-v", "error", "-f", "lavfi", "-i",
@@ -254,18 +283,27 @@ subprocess.run(
 (data / "settings.json").write_text(json.dumps({"llm_backend": "api", "tts_provider": "macos"}))
 
 # As bare as the environment a double-clicked app gets.
-env = {
-    "HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-    "TMPDIR": str(tmp), "YT2MD_DATA": str(data),
+if WIN:
+    root = os.environ["SystemRoot"]
+    env = {k: os.environ[k] for k in (
+        "SystemRoot", "SystemDrive", "ComSpec", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+        "ProgramData", "ProgramFiles", "NUMBER_OF_PROCESSORS") if k in os.environ}
+    env.update(PATH=f"{root}\\System32;{root}", TEMP=str(tmp), TMP=str(tmp), PYTHONUTF8="1")
+else:
+    env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": str(tmp)}
+env.update({
+    "YT2MD_DATA": str(data),
     "PYTHON_DOTENV_DISABLED": "1", "ANTHROPIC_ADMIN_KEY": "",
     "ANTHROPIC_API_KEY": "sk-ant-stub-key-for-checks-0000",
     "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{stub.server_port}",
     "OPENAI_BASE_URL": f"http://127.0.0.1:{stub.server_port}/v1",
     "GEMINI_BASE_URL": f"http://127.0.0.1:{stub.server_port}/v1beta",
     "YT2MD_PRICES_BASE": f"http://127.0.0.1:{stub.server_port}/prices",
-}
+})
+if TOOLS:
+    env["YT2MD_TOOLS_DIR"] = TOOLS
 if BUNDLE:
-    env.update(YT2MD_TOOLS_DIR=str(BUNDLE / "bin"), PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
 SRT = "".join(
     f"{i+1}\n00:00:{i*3:02d},000 --> 00:00:{i*3+3:02d},000\nspoken words number {i}\n\n"
     for i in range(4))
@@ -287,9 +325,8 @@ try:
     check("answers with the token", e.call("/health")[0] == 200)
     check("refuses a wrong token", e.call("/health", token="nope")[0] == 401)
     check("refuses another host name", e.call("/health", host="evil.example")[0] == 401)
-    addrs = subprocess.run(["lsof", "-nP", "-a", "-p", str(e.proc.pid), "-iTCP", "-sTCP:LISTEN"],
-                           capture_output=True, text=True, env={"PATH": "/usr/sbin:/usr/bin"}).stdout
-    check("listens on this Mac only", "127.0.0.1:" in addrs and "*:" not in addrs, addrs)
+    addrs = listening(e)
+    check("listens on this computer only", addrs == [f"127.0.0.1:{e.hello['port']}"], addrs)
 
     check("serves no website", e.call("/")[0] == 404)
     for gone in ("serve", "mcp"):
@@ -304,7 +341,7 @@ try:
     if BUNDLE:
         check("and they are the app's own",
               all(t["path"].startswith(str(BUNDLE)) for t in tools[:2])
-              and any(t["path"] == str(BUNDLE / "bin/deno") for t in tools), tools)
+              and any(t["path"] == str(BUNDLE / "bin" / f"deno{EXE}") for t in tools), tools)
 
     print("Adding a recording")
     one = str(rec / "clip one.mp4")
@@ -369,13 +406,13 @@ try:
     check("retry starts a new job", again.get("status") == "started", again)
     log = Path(e.call(f"/jobs/{j2['job']}")[1]["log_path"])
     key = "sk-ant-" + "x" * 20
-    with log.open("a") as fh:
+    with log.open("a", encoding="utf-8") as fh:
         fh.write(f"\n{key} {Path.home()}/private https://r1.googlevideo.com/v?ip=1.2.3.4\n")
     report = e.call(f"/jobs/{j2['job']}/report?app=9.9")[1]["report"]
     check("error report has the details", all(
         t in report for t in ("App: 9.9", "yt-dlp 20", "Cancelled", "~/private")), report)
     check("and nothing private", not any(
-        t in report for t in (key, str(Path.home()) + "/", "1.2.3.4")), report)
+        t.lower() in report.lower() for t in (key, str(Path.home()) + os.sep, "1.2.3.4")), report)
     check("no report for an unknown job", e.call("/jobs/9999/report")[0] == 404)
     check("engine leaves with its parent", e.close() == 0)
     e = Engine(env)
@@ -392,7 +429,7 @@ try:
     give_transcript(vid3)
     j3 = e.call("/digest", {"path": three, "confirm": True})[1]
     time.sleep(1.5)
-    os.killpg(j3["job_id"], signal.SIGKILL)
+    kill_tree(j3["job_id"])
     check("a killed job is noticed", e.wait_job(j3["job"])["phase"] == "error")
     Stub.delay = 0.0
     code, audio = e.call(f"/digests/{vid}/generate", {"kind": "audio_takeaway"})
@@ -491,9 +528,11 @@ print(json.dumps([yt.run({"quiet": True}, lambda ydl: len(ydl.cookiejar)),
                   [tries("HTTP Error 403: Forbidden", 2), tries("HTTP Error 403: Forbidden", 99),
                    tries("Video unavailable", 99)]]))
 """
-    (tmp / "home").mkdir()
+    home = tmp / "home"
+    home.mkdir()
+    homes = dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA") if WIN else ("HOME",), str(home))
     out = subprocess.run([PYTHON, "-c", code, str(Path(SCRIPT).parent)], cwd=tmp,
-                         env={**env, "HOME": str(tmp / "home")}, capture_output=True, text=True)
+                         env={**env, **homes}, capture_output=True, text=True)
     left, why, unread, none, tries = json.loads(out.stdout or '[null, "", "", "", []]')
     check("carries on without them", left == 0 and "firefox" in why, out.stderr[-500:])
     check("and says so in the log", "carrying on without them" in out.stderr, out.stderr[-500:])
@@ -784,9 +823,11 @@ finally:
     for x in engines:
         if x.proc.poll() is None:
             x.close()
+    if os.environ.get("YT2MD_KEEP_LIBRARY"):
+        shutil.copytree(data, os.environ["YT2MD_KEEP_LIBRARY"], dirs_exist_ok=True)
     if failures:
         print(f"\n{len(failures)} failed: {', '.join(failures)}\nLeft for a look: {tmp}")
     else:
-        shutil.rmtree(tmp)
+        shutil.rmtree(tmp, ignore_errors=WIN)  # Windows keeps files that are still open
         print("\nAll passed")
 sys.exit(bool(failures))

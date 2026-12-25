@@ -1,6 +1,7 @@
 use rune::{El, col, el, row, text};
 use rune_kit::{ButtonVariant, Callout, DescriptionList, Field, Kit, Link, Select, Spinner, TextInput};
 
+use crate::os::{COMPUTER, TRAY};
 use super::*;
 
 const EVERY: [(&str, i64); 5] = [("Every hour", 1), ("Every 3 hours", 3), ("Every 6 hours", 6), ("Every 12 hours", 12), ("Every day", 24)];
@@ -94,9 +95,12 @@ fn schedule(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .child(DescriptionList::new().item("Last check", last).item("Next check", next).label_width(120.0).build(k));
     if !flag(v, "is_scheduler") {
-        c = c.child(note(k, "Another copy of yt2md on this Mac is doing the scheduled checks."));
+        c = c.child(note(k, format!("Another copy of yt2md on this {COMPUTER} is doing the scheduled checks.")));
     }
-    c.child(note(k, "Each new video is digested without asking again, up to your budget block. Checks run while this app is open, including from the menu bar."))
+    c.child(note(
+        k,
+        format!("Each new video is digested without asking again, up to your budget block. Checks run while this app is open, including from the {TRAY}."),
+    ))
 }
 
 /// A labelled menu of fixed choices.

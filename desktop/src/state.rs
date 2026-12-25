@@ -13,6 +13,7 @@ use rune_kit::shell::PaneState;
 
 use crate::engine::{Call, Engine};
 use crate::model::*;
+use crate::os::{COMPUTER, SYSTEM};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Route {
@@ -248,7 +249,7 @@ impl App {
                     handle.update(move |s, _| then(s, answer));
                 };
                 if rune::task::spawn("engine call", work).is_err() {
-                    self.fail("This Mac is out of threads. Quit some apps and try again.");
+                    self.fail(format!("This {COMPUTER} is out of threads. Quit some apps and try again."));
                 }
             }
             None => {
@@ -684,7 +685,7 @@ impl App {
         r.player = Some(player);
     }
 
-    /// Goes to a moment: in the player when the file is on this Mac, else on YouTube.
+    /// Goes to a moment: in the player when the file is on this computer, else on YouTube.
     pub fn seek(&mut self, at: f64, tx: &mut Tx) {
         self.open_player();
         let Some(r) = &mut self.reader else { return };
@@ -1081,7 +1082,7 @@ impl App {
                 Ok(status) => s.login_item = Some(status.is_enabled()),
                 Err(e) => {
                     s.login_item = Some(!on);
-                    s.fail(format!("macOS didn't change the login item: {e}"));
+                    s.fail(format!("{SYSTEM} didn't change the login item: {e}"));
                 }
             });
         });

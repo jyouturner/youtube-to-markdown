@@ -1,0 +1,97 @@
+# Builds the Windows app and checks it on GitHub's Windows machines. It uses stand-ins for
+# the AI providers, so it needs no secrets and spends nothing. The zip is kept with the run
+# for people who test it; nothing is released from here.
+name: Windows app
+
+on:
+  push:
+    branches: [main, feat/windows]
+    paths:
+      - .github/workflows/windows.yml
+      - desktop/**
+      - tests/check_engine.py
+      - youtube_to_markdown.py
+      - pyproject.toml
+      - uv.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  PYTHONUTF8: "1"
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { enable-cache: false }
+      - run: rustup toolchain install
+        working-directory: desktop
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: desktop, cache-on-failure: true }
+      - name: Build the app and its zip
+        shell: powershell
+        run: .\desktop\package.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: desktop/dist/yt2md-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+
+  app-tests:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults: { run: { working-directory: desktop } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: desktop, cache-on-failure: true }
+      - run: cargo test --locked
+
+  check:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [packaged, source]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { enable-cache: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: yt2md-windows-x64.zip, path: zip, skip-decompress: true }
+      # In a folder with a space and an accent, as many people's folders have.
+      - name: Unzip
+        run: Expand-Archive zip\yt2md-windows-x64.zip "$env:RUNNER_TEMP\Mes vidéos"
+      - name: Check the packaged engine
+        if: matrix.engine == 'packaged'
+        run: |
+          $env:YT2MD_KEEP_LIBRARY = "$env:RUNNER_TEMP\library"
+          uv run --no-project --python 3.12 python tests\check_engine.py "$env:RUNNER_TEMP\Mes vidéos\yt2md"
+      - name: Check the engine from source
+        if: matrix.engine == 'source'
+        run: |
+          $env:YT2MD_TOOLS_DIR = "$env:RUNNER_TEMP\Mes vidéos\yt2md\engine\bin"
+          uv run --frozen --python 3.12 python tests\check_engine.py
+      - name: Open the app and take pictures of it
+        if: matrix.engine == 'packaged' && !cancelled()
+        run: .\desktop\packaging\try_windows_app.ps1 "$env:RUNNER_TEMP\Mes vidéos\yt2md" "$env:RUNNER_TEMP\library" shots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.engine == 'packaged' && !cancelled()
+        with: { name: screenshots, path: shots }

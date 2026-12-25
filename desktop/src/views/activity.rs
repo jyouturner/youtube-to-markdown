@@ -1,6 +1,7 @@
 use rune::{El, col, row, text};
 use rune_kit::{BarChart, DescriptionList, Kit, SegmentedControl};
 
+use crate::os::COMPUTER;
 use super::*;
 
 pub fn view(s: &App, k: &Kit) -> El {
@@ -84,8 +85,8 @@ fn budget(s: &App, k: &Kit) -> El {
     let spent = num_opt(b, "month_to_date_usd").map_or("Unknown".to_owned(), usd);
     let from = match st(b, "source") {
         "" => String::new(),
-        "billing" => " (Anthropic billing, plus this Mac's log for other providers)".to_owned(),
-        _ => " (from this Mac's usage log)".to_owned(),
+        "billing" => format!(" (Anthropic billing, plus this {COMPUTER}'s log for other providers)"),
+        _ => format!(" (from this {COMPUTER}'s usage log)"),
     };
     col()
         .w_full()
