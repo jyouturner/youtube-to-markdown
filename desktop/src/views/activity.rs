@@ -9,7 +9,8 @@ pub fn view(s: &App, k: &Kit) -> El {
     if a.is_null() {
         return middle(k).child(Spinner::new().size(20.0).build(k));
     }
-    let windows = list(a, "windows").iter().map(|w| {
+    let windows = list(a, "windows").iter().enumerate().map(|(i, w)| {
+        let p = theme::pen(k, [theme::PINK, theme::MINT, theme::SKY, theme::LILAC][i % 4]);
         let calls = num(w, "calls") as i64;
         let label = match st(w, "label") {
             "today" => "Today",
@@ -20,12 +21,17 @@ pub fn view(s: &App, k: &Kit) -> El {
         };
         col()
             .grow(1.0)
+            .w(0.0)
             .gap(3.0)
-            .child(small(k, label))
-            .child(text(usd(num(w, "usd"))).font(rune::tok::TextStyle { size: 22.0, line_height: 22.0 * 1.3, ..k.ty.body_medium }).color(k.c.text_base))
-            .child(small(k, format!("{calls} {}", if calls == 1 { "call" } else { "calls" })))
+            .px(16.0)
+            .py(14.0)
+            .radius(k.radius.lg)
+            .fill(p.wash)
+            .child(small(k, label).color(p.ink))
+            .child(text(usd(num(w, "usd"))).font(title_font(k, 26.0)).color(k.c.text_base))
+            .child(small(k, format!("{calls} {}", if calls == 1 { "call" } else { "calls" })).color(p.ink))
     });
-    let mut c = page("activity").child(row().w_full().gap(16.0).children(windows)).child(budget(s, k));
+    let mut c = page("activity").child(row().w_full().gap(12.0).children(windows)).child(budget(s, k));
     let days = list(a, "daily");
     if days.iter().any(|d| num(d, "usd") > 0.0) {
         let shown = s.bar.and_then(|i| days.get(i));
@@ -37,6 +43,7 @@ pub fn view(s: &App, k: &Kit) -> El {
                         (day(st(d, "day")).split(',').next().unwrap_or("").to_owned(), num(d, "usd") as f32)
                     }))
                     .height(150.0)
+                    .color(k.c.bg_accent)
                     .format(|v| usd(f64::from(v)))
                     .hovered(s.bar)
                     .on_hover(|s: &mut App, i| s.bar = i)
@@ -99,5 +106,5 @@ fn budget(s: &App, k: &Kit) -> El {
                 .label_width(170.0)
                 .build(k),
         )
-        .child(small(k, "The limits are budget_warn_usd and budget_block_usd in settings.json, in the library folder."))
+        .child(small(k, "The limits are budget_warn_usd and budget_block_usd in settings.json, in the library folder.").wrap())
 }

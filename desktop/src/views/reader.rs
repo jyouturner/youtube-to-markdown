@@ -48,8 +48,8 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(
             col()
                 .w_full()
-                .gap(4.0)
-                .child(text(r.digest.title.clone()).key("title").font(rune::tok::TextStyle { size: 20.0, line_height: 20.0 * 1.3, ..k.ty.body_medium }).color(k.c.text_base).wrap().selectable(true))
+                .gap(6.0)
+                .child(text(r.digest.title.clone()).key("title").font(title_font(k, 26.0)).color(k.c.text_base).wrap().selectable(true))
                 .child(small(k, r.digest.byline())),
         )
         .child(tabs.key("tabs"));
@@ -125,8 +125,8 @@ fn tags(r: &Reader, k: &Kit) -> El {
                 .gap(2.0)
                 .items_center()
                 .pl(8.0)
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
+                .radius(12.0)
+                .fill(theme::pen_for(k, t).wash)
                 .child(Link::new(t.clone()).on_press(move |s: &mut App, _: &mut Tx| s.show_filter(Filter::Topic(open.clone()))).build(k))
                 .child(
                     IconButton::new(&glyphs::CLOSE)
@@ -256,7 +256,19 @@ fn player(s: &App, r: &Reader, k: &Kit) -> El {
             ),
         );
     }
-    let press = button(k, "play", if playing { "Pause" } else { "Play" }, ButtonVariant::Ghost, |s, tx| s.toggle_play(tx));
+    let press = el()
+        .key("play")
+        .role("button")
+        .label(if playing { "Pause" } else { "Play" })
+        .size(38.0, 38.0)
+        .center()
+        .radius(19.0)
+        .fill(k.c.bg_contrast)
+        .hover_fill(k.c.contrast_hover)
+        .hover_scale(1.06)
+        .press_scale(0.94)
+        .on_press(|s: &mut App, tx: &mut Tx| s.toggle_play(tx))
+        .child(rune::icon(if playing { &PAUSE } else { &PLAY }, 17.0).color(k.c.icon_contrast));
     c.child(
         row()
             .w_full()
@@ -296,10 +308,10 @@ fn scrub(time: f64, dur: f64, k: &Kit) -> El {
         .child(
             row()
                 .w_full()
-                .h(4.0)
-                .radius(2.0)
+                .h(6.0)
+                .radius(3.0)
                 .fill(k.c.layer_03)
-                .child(el().h(4.0).w_frac(done).radius(2.0).fill(k.c.bg_accent)),
+                .child(el().h(6.0).w_frac(done).radius(3.0).fill(k.c.bg_accent)),
         )
 }
 

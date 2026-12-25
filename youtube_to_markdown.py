@@ -6814,6 +6814,7 @@ def list_digests(
             "source": meta.get("source") or {"kind": meta_row.get("source_kind")},
             "user_saved": meta_row.get("user_saved", False),
             "user_dismissed": meta_row.get("user_dismissed", False),
+            "cover": _cover_path(d),
             "has_panel": (d / "panel.md").exists(),
             "has_takeaway": (d / "takeaway.md").exists(),
             "has_slides": (d / "slides.pptx").exists(),
@@ -6826,6 +6827,16 @@ def list_digests(
         if len(out) >= limit:
             break
     return out
+
+
+def _cover_path(digest_dir: Path) -> str:
+    """The picture that stands for a digest: the video's thumbnail, or for a
+    recording the first frame chosen for its digest. "" when there is none."""
+    thumb = digest_dir / "thumbnail.jpg"
+    if thumb.is_file():
+        return str(thumb)
+    frames = sorted((digest_dir / "digest_images").glob("*.jpg"))
+    return str(frames[0]) if frames else ""
 
 
 def _iso_from_mtime(mtime: float) -> str:

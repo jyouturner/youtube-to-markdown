@@ -1,11 +1,11 @@
-use rune::{El, col, row, text};
-use rune_kit::{ButtonVariant, Kit, Spinner};
+use rune::{El, col, el, row, text};
+use rune_kit::{ButtonVariant, Kit, Spinner, glyphs};
 
 use super::*;
 
 pub fn view(s: &App, k: &Kit) -> El {
     if s.jobs.is_empty() {
-        return middle(k).child(heading(k, "No jobs yet")).child(note(k, "Digests, slides and audio you start show their progress here."));
+        return blank(k, &glyphs::CLOCK, "No jobs yet", "Digests, slides and audio you start show their progress here.");
     }
     scrolling("jobs", page("jobs").gap(0.0).children(s.jobs.iter().map(|j| job_row(s, j, k))))
 }
@@ -25,9 +25,15 @@ fn job_row(s: &App, j: &Job, k: &Kit) -> El {
         format!("{} · Finished {} in {}", j.what(), relative(j.ended_at), took(j.started_at, j.ended_at))
     };
     let mut head = row().w_full().gap(10.0).items_center();
-    if j.running() {
-        head = head.child(Spinner::new().size(14.0).build(k));
-    }
+    head = head.child(if j.running() {
+        el().size(32.0, 32.0).center().radius(10.0).fill(theme::pen(k, theme::SKY).wash).child(Spinner::new().size(16.0).build(k))
+    } else if j.error == "Cancelled" {
+        theme::tile(k, theme::YELLOW, &PAUSE, 32.0)
+    } else if j.failed() {
+        theme::tile(k, theme::PINK, &glyphs::WARNING, 32.0)
+    } else {
+        theme::tile(k, theme::MINT, &glyphs::CHECK, 32.0)
+    });
     head = head.child(
         col()
             .grow(1.0)

@@ -38,9 +38,10 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             row()
                 .key(format!("sub-{url}"))
                 .w_full()
-                .gap(6.0)
+                .gap(10.0)
                 .py(8.0)
                 .items_center()
+                .child(initial(k, &name))
                 .child(stretch(Link::new(name).truncate().on_press(move |_: &mut App, tx: &mut Tx| {
                     let _ = tx.open_url(&open);
                 }).build(k)))
@@ -49,6 +50,12 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     scrolling("subscriptions", c.child(rows))
+}
+
+/// A channel's first letter on its own colour.
+fn initial(k: &Kit, name: &str) -> El {
+    let letter = name.chars().find(|c| c.is_alphanumeric()).map_or("#".to_owned(), |c| c.to_uppercase().collect());
+    el().size(32.0, 32.0).center().radius(16.0).fill(theme::pen_for(k, name).solid).child(text(letter).font(title_font(k, 15.0)).color(theme::on_solid()))
 }
 
 fn strings_or_urls(v: &rune_json::Value) -> Vec<String> {

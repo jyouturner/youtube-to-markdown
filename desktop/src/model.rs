@@ -48,6 +48,8 @@ pub struct Digest {
     pub dismissed: bool,
     pub local: bool,
     pub topics: Vec<String>,
+    /// Path of the picture that stands for it, or empty.
+    pub cover: String,
 }
 
 impl Digest {
@@ -58,6 +60,7 @@ impl Digest {
             url: st(v, "url").into(),
             channel: st(v, "channel").into(),
             published: day(st(v, "published_at")),
+            cover: st(v, "cover").into(),
             read: flag(v, "read"),
             saved: flag(v, "user_saved"),
             dismissed: flag(v, "user_dismissed"),

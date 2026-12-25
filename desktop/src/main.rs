@@ -94,6 +94,7 @@ fn setup(s: &mut App, waker: Waker) {
     s.waker = Some(waker);
     // A snapshot scene opens its digest before this runs.
     s.load_images();
+    s.load_covers();
 }
 
 /// Starts the engine again after it stopped.

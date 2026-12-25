@@ -8,6 +8,7 @@ mod reader;
 mod settings;
 mod setup;
 mod subscriptions;
+mod theme;
 
 use rune::{Cx, El, Icon, Tx, col, el, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, Toolbar};
@@ -23,20 +24,20 @@ macro_rules! icon {
 }
 icon!(LIBRARY, "yt-library", r##"<path d="M2.5 3v10M5.5 3v10M8.5 3.5l3.5 9.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"##);
 icon!(UNREAD, "yt-unread", r##"<circle cx="8" cy="8" r="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/>"##);
-icon!(TAG, "yt-tag", r##"<path d="M6 2.5L4.5 13.5M11.5 2.5L10 13.5M2.5 6h11.5M2 10h11.5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"##);
+icon!(PLAY, "yt-play", r##"<path d="M5 2.8v10.4a.6.6 0 0 0 .9.5l8-5.2a.6.6 0 0 0 0-1l-8-5.2a.6.6 0 0 0-.9.5z" fill="currentColor"/>"##);
+icon!(PAUSE, "yt-pause", r##"<rect x="3.6" y="2.8" width="3.2" height="10.4" rx="1" fill="currentColor"/><rect x="9.2" y="2.8" width="3.2" height="10.4" rx="1" fill="currentColor"/>"##);
 icon!(CHART, "yt-chart", r##"<path d="M3 13V8M8 13V3M13 13V6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"##);
 icon!(FEED, "yt-feed", r##"<path d="M3 12.5h.01M3 8a5 5 0 0 1 5 5M3 3.5A9.5 9.5 0 0 1 12.5 13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"##);
 icon!(SLIDERS, "yt-sliders", r##"<path d="M2.5 5h6M12.5 5h1M2.5 11h1M7.5 11h6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="10.5" cy="5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="5.5" cy="11" r="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/>"##);
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    let mut k = Kit::neutral(cx.system_dark());
-    // The built-in "off" track is nearly the page's own colour.
-    k.metrics.switch_look = Some(rune_kit::SwitchLook { track_border: 1.0, track_border_off: k.c.text_faint, ..rune_kit::SwitchLook::kit(&k) });
+    let k = theme::kit(cx.system_dark());
+    let frame = theme::frame(&k);
     let mut layer = Vec::new();
     let page = match (&s.link, s.route) {
         (Link::Starting, _) => middle(&k).child(Spinner::new().size(20.0).build(&k)).child(note(&k, "Starting yt2md")),
         (Link::Down(why), _) => down(&k, why),
-        (_, Route::Library) => library::view(s, &k),
+        (_, Route::Library) => library::view(s, &k, cx.window_width() - s.sidebar.shown_width() - 16.0),
         (_, Route::Reader) => reader::view(s, &k, &mut layer),
         (_, Route::Jobs) => jobs::view(s, &k),
         (_, Route::Subscriptions) => subscriptions::view(s, &k, &mut layer),
@@ -52,7 +53,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         })
         .on_drop_hover(|s: &mut App, over, _| s.drop_hover = over);
     let split = SplitView::new(page)
-        .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, &k))
+        .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, &frame))
         .toolbar(toolbar(s, &k))
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
@@ -94,7 +95,17 @@ fn drop_sheet(k: &Kit) -> El {
         .h_full()
         .center()
         .fill(k.c.scrim)
-        .child(col().px(28.0).py(20.0).radius(k.radius.lg).fill(k.c.bg_base).child(text("Drop to see what it would cost").font(k.ty.ui_medium).color(k.c.text_base)))
+        .child(
+            col()
+                .items_center()
+                .gap(14.0)
+                .px(44.0)
+                .py(30.0)
+                .radius(k.radius.xl)
+                .fill(k.c.bg_base)
+                .child(theme::pile(k, &glyphs::PLUS))
+                .child(text("Drop to see what it would cost").font(title_font(k, 18.0)).color(k.c.text_base)),
+        )
 }
 
 fn down(k: &Kit, why: &str) -> El {
@@ -189,7 +200,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
         let rows = s.topics.iter().map(|(name, n)| {
             let f = Filter::Topic(name.clone());
             SidebarRow::new(name.clone())
-                .icon(&TAG)
+                .avatar(el().size(16.0, 16.0).center().child(el().size(11.0, 11.0).radius(4.0).fill(theme::pen_for(k, name).solid).border(1.0, k.c.text_base.alpha(0.25))))
                 .detail(n.to_string())
                 .height(28.0)
                 .selected(here(&f))
@@ -235,7 +246,20 @@ pub fn note(k: &Kit, s: impl Into<String>) -> El {
 }
 
 pub fn heading(k: &Kit, s: impl Into<String>) -> El {
-    text(s.into()).font(k.ty.ui_medium).color(k.c.text_base)
+    text(s.into()).font(title_font(k, 15.0)).color(k.c.text_base)
+}
+
+pub fn title_font(k: &Kit, size: f32) -> rune::tok::TextStyle {
+    rune::tok::TextStyle { size, line_height: size * 1.3, ..k.ty.body_medium }
+}
+
+/// A page with nothing on it yet.
+pub fn blank(k: &Kit, glyph: &'static Icon, title: &str, body: &str) -> El {
+    let mut c = middle(k).child(theme::pile(k, glyph)).child(text(title.to_owned()).font(title_font(k, 20.0)).color(k.c.text_base));
+    if !body.is_empty() {
+        c = c.child(note(k, body));
+    }
+    c
 }
 
 pub fn small(k: &Kit, s: impl Into<String>) -> El {

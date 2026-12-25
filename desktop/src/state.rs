@@ -149,6 +149,9 @@ pub struct App {
     pub answered: String,
     pub hits: Vec<Hit>,
     pub digests: Vec<Digest>,
+    /// Each digest's picture, by digest ID, with the path it was read from.
+    pub covers: HashMap<String, (String, Image)>,
+    covers_ready: usize,
     pub loaded: bool,
     pub topics: Vec<(String, i64)>,
     pub total: i64,
@@ -204,6 +207,8 @@ impl App {
             answered: String::new(),
             hits: Vec::new(),
             digests: Vec::new(),
+            covers: HashMap::new(),
+            covers_ready: 0,
             loaded: false,
             topics: Vec::new(),
             total: 0,
@@ -436,6 +441,7 @@ impl App {
             Ok(v) => {
                 s.digests = list(&v, "digests").iter().map(Digest::from).collect();
                 s.loaded = true;
+                s.load_covers();
                 if let Some(r) = &mut s.reader {
                     if let Some(d) = s.digests.iter().find(|d| d.id == r.id) {
                         r.digest = d.clone();
@@ -643,6 +649,44 @@ impl App {
         });
     }
 
+    /// Reads the pictures the library's cards show, away from the main thread.
+    pub fn load_covers(&mut self) {
+        if self.cache.is_none() {
+            return;
+        }
+        let wanted: HashMap<&str, &str> = self.digests.iter().map(|d| (d.id.as_str(), d.cover.as_str())).collect();
+        self.covers.retain(|id, (path, _)| wanted.get(id.as_str()) == Some(&path.as_str()));
+        let missing: Vec<(String, String)> = self
+            .digests
+            .iter()
+            .filter(|d| !d.cover.is_empty() && !self.covers.contains_key(&d.id))
+            .map(|d| (d.id.clone(), d.cover.clone()))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let read = move || missing.into_iter().filter_map(|(id, path)| std::fs::read(&path).ok().map(|b| (id, path, Arc::<[u8]>::from(b)))).collect::<Vec<_>>();
+        match self.handle.clone() {
+            Some(handle) => {
+                // Without a thread the cards keep their drawn covers.
+                let _ = rune::task::spawn("read covers", move || {
+                    let found = read();
+                    handle.update(move |s, _| s.keep_covers(found));
+                });
+            }
+            None => self.keep_covers(read()),
+        }
+    }
+
+    fn keep_covers(&mut self, found: Vec<(String, String, Arc<[u8]>)>) {
+        let Some(cache) = &self.cache else { return };
+        for (id, path, bytes) in found {
+            // As large as the largest card draws it, on a double-density screen.
+            let image = cache.load_resized(bytes, [400.0, 225.0], 2.0, rune::SurfaceFit::Fill);
+            self.covers.insert(id, (path, image));
+        }
+    }
+
     /// Decodes the pictures the open documents show. Only files inside the digest's own
     /// folder: the text comes from a language model and may name anything.
     pub fn load_images(&mut self) {
@@ -742,16 +786,18 @@ impl App {
     /// Whether pictures have been decoded since the page was last built. Decoding only wakes
     /// the app; the page is built again when `poll` returns true.
     fn pictures_arrived(&mut self) -> bool {
-        let Some(r) = &mut self.reader else { return false };
+        let covers = self.covers.values().filter(|(_, i)| i.is_ready()).count();
+        let more = std::mem::replace(&mut self.covers_ready, covers) != covers;
+        let Some(r) = &mut self.reader else { return more };
         let ready = r.images.values().filter(|i| i.is_ready()).count();
-        std::mem::replace(&mut r.pictures_ready, ready) != ready
+        std::mem::replace(&mut r.pictures_ready, ready) != ready || more
     }
 
     /// Runs on each wake: moves the video's clock on, and performs a waiting jump.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         self.search_typed(tx);
         let arrived = self.pictures_arrived();
-        let Some(r) = &mut self.reader else { return false };
+        let Some(r) = &mut self.reader else { return arrived };
         let Some(player) = &r.player else { return arrived };
         if !matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)) {
             if let Some(at) = r.pending_seek.take() {

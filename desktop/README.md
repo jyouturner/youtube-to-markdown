@@ -38,7 +38,7 @@ If `cargo` or `codesign` complains about the Xcode licence, either accept it
 | `src/engine.rs` | Finds, starts, calls and stops the engine |
 | `src/state.rs` | Everything the app knows, and what each button does |
 | `src/model.rs` | The engine's JSON as Rust types |
-| `src/views/` | One file per screen |
+| `src/views/` | One file per screen; all colours are in `theme.rs` |
 | `src/os.rs` | Words that differ between macOS and Windows |
 | `src/scenes.rs` | Sample screens for pictures without opening a window |
 
