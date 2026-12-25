@@ -278,6 +278,21 @@ pub fn line(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_muted)
 }
 
+/// One bar per step: full when done, and the current one filling or, when nobody can say how
+/// far along it is, moving.
+pub fn steps(j: &Job, k: &Kit) -> El {
+    let p = theme::pen(k, theme::SKY);
+    row().w_full().gap(5.0).children((1..=j.steps).map(|n| {
+        let value = match n.cmp(&j.step) {
+            std::cmp::Ordering::Less => Some(1.0),
+            std::cmp::Ordering::Equal => j.percent.map(|x| x as f32 / 100.0),
+            std::cmp::Ordering::Greater => Some(0.0),
+        };
+        let bar = rune_kit::Progress::new(value).height(6.0).color(p.solid).track_color(k.c.text_base.alpha(0.13)).build(k);
+        el().key(format!("step-{n}")).grow(1.0).w(0.0).child(bar)
+    }))
+}
+
 /// Text that takes the row's spare width and ends in "…" when it doesn't fit.
 pub fn stretch(e: El) -> El {
     row().grow(1.0).shrink().min_w(0.0).child(e)

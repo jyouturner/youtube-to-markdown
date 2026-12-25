@@ -29,7 +29,72 @@ pub fn view(s: &App, k: &Kit, room: f32) -> El {
     if searching {
         bar = bar.child(button(k, "clear-search", "Clear", ButtonVariant::Ghost, |s, _| s.clear_search()));
     }
-    col().w_full().h_full().min_h(0.0).items_center().child(bar).child(list)
+    let mut c = col().w_full().h_full().min_h(0.0).items_center().child(bar);
+    if !searching && matches!(s.filter, Filter::All | Filter::Unread) {
+        c = c.children(arriving(s, k, room));
+    }
+    c.child(list)
+}
+
+/// What's being added, above the cards so it stays in sight while they scroll.
+fn arriving(s: &App, k: &Kit, room: f32) -> Option<El> {
+    const MOST: usize = 3;
+    let jobs = s.arriving();
+    if jobs.is_empty() {
+        return None;
+    }
+    let mut c = col().key("arriving").w_full().max_w(WIDEST).px(28.0).pt(4.0).pb(10.0).gap(10.0).children(jobs.iter().take(MOST).map(|j| arrival(s, j, k, room)));
+    if jobs.len() > MOST {
+        let more = format!("{} more in Jobs", jobs.len() - MOST);
+        c = c.child(row().child(button(k, "arriving-more", more, ButtonVariant::Ghost, |s, _| s.go(Route::Jobs))));
+    }
+    Some(c)
+}
+
+fn arrival(s: &App, j: &Job, k: &Kit, room: f32) -> El {
+    let id = j.id;
+    let pen = if j.failed() { theme::pen(k, theme::PINK) } else { theme::pen(k, theme::SKY) };
+    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(7.0).child(text(j.name().to_owned()).font(title_font(k, 15.0)).color(k.c.text_base).truncate());
+    if j.failed() {
+        words = words.child(text(format!("Couldn't add this. {}", j.error)).font(k.ty.small).color(k.c.danger.fg).wrap().max_lines(2));
+    } else {
+        words = words.child(steps(j, k)).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(stretch(text(j.now_doing()).font(k.ty.small_medium).color(pen.ink).truncate()))
+                .child(small(k, format!("Step {} of {}", j.step, j.steps))),
+        );
+    }
+    let mut c = row()
+        .key(format!("arrival-{id}"))
+        .w_full()
+        .padding(10.0)
+        .gap(16.0)
+        .items_center()
+        .radius(k.radius.lg)
+        .fill(pen.wash)
+        .border(1.0, pen.solid.alpha(0.6))
+        // In a small window the reason it failed matters more than the picture.
+        .children((!j.failed() || room > 620.0).then(|| el().w(124.0).child(picture(s, &j.video_id, pen, k))))
+        .child(words);
+    if j.failed() {
+        c = c.child(button(k, &format!("arrival-retry-{id}"), "Try again", ButtonVariant::Neutral, move |s, _| s.job_action(id, "retry")));
+    }
+    c = c.child(button(k, &format!("arrival-details-{id}"), "Details", ButtonVariant::Ghost, |s, _| s.go(Route::Jobs)));
+    if j.failed() {
+        c = c.child(
+            IconButton::new(&glyphs::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Take off this page")
+                .on_press(move |s: &mut App| {
+                    s.put_away.insert(id);
+                })
+                .build(k)
+                .key(format!("arrival-close-{id}")),
+        );
+    }
+    c
 }
 
 fn cards(s: &App, mut rows: Vec<&Digest>, k: &Kit, room: f32) -> El {
@@ -74,9 +139,8 @@ fn pressable(e: El, d: &Digest, k: &Kit) -> El {
 }
 
 /// The video's picture, or a drawn one while there is none.
-fn cover(s: &App, d: &Digest, k: &Kit) -> El {
-    let p = pen_of(d, k);
-    let face = match s.covers.get(&d.id).filter(|(_, i)| i.is_ready()) {
+fn picture(s: &App, id: &str, p: theme::Pen, k: &Kit) -> El {
+    let face = match s.covers.get(id).filter(|(_, i)| i.is_ready()) {
         Some((_, image)) => el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill),
         None => el()
             .w_full()
@@ -87,7 +151,11 @@ fn cover(s: &App, d: &Digest, k: &Kit) -> El {
             .child(el().absolute_frac(0.7, 0.55).size(120.0, 120.0).radius(30.0).rotate(0.4).fill(p.solid.alpha(0.25)))
             .child(rune::icon(&PLAY, 34.0).color(p.ink)),
     };
-    let mut c = el().w_full().aspect_ratio(16.0 / 9.0).clip_rounded(k.radius.md).child(face);
+    el().w_full().aspect_ratio(16.0 / 9.0).clip_rounded(k.radius.md).child(face)
+}
+
+fn cover(s: &App, d: &Digest, k: &Kit) -> El {
+    let mut c = picture(s, &d.id, pen_of(d, k), k);
     if d.saved {
         c = c.child(el().absolute(8.0, 8.0).size(26.0, 26.0).center().radius(13.0).fill(theme::pen(k, theme::YELLOW).solid).child(rune::icon(&glyphs::STAR_FILLED, 14.0).color(theme::on_solid())));
     }
@@ -176,6 +244,9 @@ fn hits(s: &App, k: &Kit) -> El {
 
 fn empty(s: &App, k: &Kit) -> El {
     match &s.filter {
+        Filter::All if s.arriving().iter().any(|j| j.running()) => {
+            blank(k, &PLAY, "Your first digest is on its way", "It shows up here when it's ready. You can add more meanwhile.")
+        }
         Filter::All => blank(k, &PLAY, "Your library is empty", "Add a YouTube link, or drop a recording on this window.")
             .child(button(k, "add-first", "Add a video", ButtonVariant::Contrast, |s, _| s.open_add(Vec::new()))),
         Filter::Unread => blank(k, &glyphs::CHECK, "Nothing unread", "New digests show up here until you open them."),

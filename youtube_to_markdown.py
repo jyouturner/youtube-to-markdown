@@ -1291,20 +1291,26 @@ def _pick_caption_lang(info: dict) -> Optional[Tuple[str, bool]]:
       1. Manual English (any en-* code)
       2. Manual matching the audio language (info['language'])
       3. Any manual track
-      4. Auto matching the audio language
-      5. Auto English
-      6. Any auto track
+      4. Auto made from the original audio ("en-orig")
+      5. Auto matching the audio language
+      6. Auto English
+      7. Any auto track
 
     Manual is preferred over auto everywhere. Within auto, we prefer the
     original audio language over English: YouTube's auto-EN on a non-English
     video is translation-of-auto-caption (double degradation), whereas
     An LLM translating the auto-caption-of-original-audio is single degradation
     and produces better digests.
+
+    On a dubbed video every dub has its own "-orig" track, and plain "en" can
+    be a translation of one of them, which YouTube often refuses with a 429.
     """
     # A past livestream lists its chat replay among the subtitles.
     manual = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat"}
     auto = info.get("automatic_captions") or {}
     audio_lang = (info.get("language") or "").lower()
+    audio_base = audio_lang.split("-")[0]  # "en-US" audio has "en" captions
+    originals = {k: v for k, v in auto.items() if k.endswith("-orig")}
 
     def first_starts_with(d, prefix):
         if not prefix:
@@ -1320,8 +1326,13 @@ def _pick_caption_lang(info: dict) -> Optional[Tuple[str, bool]]:
     for picker, source, is_manual in (
         (lambda d: first_starts_with(d, "en"), manual, True),
         (lambda d: first_starts_with(d, audio_lang), manual, True),
+        (lambda d: first_starts_with(d, audio_base), manual, True),
         (first_any, manual, True),
+        (lambda d: first_starts_with(d, audio_lang), originals, False),
+        (lambda d: first_starts_with(d, audio_base), originals, False),
+        (first_any, originals, False),
         (lambda d: first_starts_with(d, audio_lang), auto, False),
+        (lambda d: first_starts_with(d, audio_base), auto, False),
         (lambda d: first_starts_with(d, "en"), auto, False),
         (first_any, auto, False),
     ):
@@ -1780,6 +1791,31 @@ def _download_with_retries(yt: _YtDlp, opts: dict, url: str) -> None:
         _time.sleep(2)
 
 
+def _download_with_captions(yt: _YtDlp, opts: dict, url: str) -> bool:
+    """Download the video and the captions `opts` asks for. False if YouTube
+    gave us the video but kept refusing the captions."""
+    def refused(e: Exception) -> bool:
+        return "Unable to download video subtitles" in str(e)
+
+    try:
+        _download_with_retries(yt, opts, url)
+        return True
+    except Exception as e:
+        if not refused(e):
+            raise
+    print("      note: YouTube refused the captions; getting the video first", flush=True)
+    _download_with_retries(
+        yt, {**opts, "writesubtitles": False, "writeautomaticsub": False}, url)
+    try:
+        # The video is already there, so this only fetches the captions.
+        _download_with_retries(yt, opts, url)
+        return True
+    except Exception as e:
+        if not refused(e):
+            raise
+    return False
+
+
 def fetch_youtube(
     url: str,
     cache_root: Path,
@@ -1795,8 +1831,8 @@ def fetch_youtube(
       download_secs (float), whisper_secs (float),
       used_whisper (bool), whisper_model (Optional[str]).
 
-    Falls back to local Whisper transcription when YouTube has no captions.
-    Set allow_whisper=False to fail fast instead of falling back.
+    Falls back to local Whisper transcription when YouTube has no captions or
+    won't hand them over. Set allow_whisper=False to fail fast instead of falling back.
     """
     import time as _time
 
@@ -1849,6 +1885,8 @@ def fetch_youtube(
     out_dir = cache_root / video_id
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    _introduce_job(video_id, title, thumbnail_url)
+
     mp4_path = out_dir / f"{video_id}.mp4"
 
     # Cache hit: lang is in the filename (works for legacy *.en.srt too).
@@ -1898,7 +1936,16 @@ def fetch_youtube(
         }
 
     download_t0 = _time.monotonic()
-    _download_with_retries(yt, ydl_opts, url)
+    if picked is None:
+        _download_with_retries(yt, ydl_opts, url)
+    elif not _download_with_captions(yt, ydl_opts, url):
+        if not allow_whisper:
+            raise RuntimeError(
+                "YouTube refused to hand over this video's captions, and Whisper "
+                "fallback is disabled. Try again later."
+            )
+        print("      YouTube still refuses the captions; will transcribe with Whisper")
+        picked = None
     download_secs = _time.monotonic() - download_t0
 
     candidates_mp4 = list(out_dir.glob(f"{video_id}.*"))
@@ -1919,6 +1966,9 @@ def fetch_youtube(
                 f"yt-dlp claimed '{picked[0]}' subtitles for {url} but produced no SRT."
             )
         lang = srt_found.stem[len(video_id) + 1:]
+        if lang.endswith("-orig"):  # yt-dlp's marker, not part of the language
+            lang = lang[:-len("-orig")]
+            srt_found = srt_found.replace(out_dir / f"{video_id}.{lang}.srt")
         return {
             "mp4": mp4_path, "srt": srt_found, "lang": lang,
             "title": title, "webpage_url": webpage_url, "upload_date": upload_date, "thumbnail_url": thumbnail_url, "channel_id": channel_id, "channel_name": channel_name, "channel_url": channel_url,
@@ -5491,6 +5541,41 @@ _ONEOFF_STAGE_MARKERS: list = [
 ]
 
 
+# How far along each stage is, for someone waiting: which of JOB_STEPS steps
+# it belongs to, and what it's doing in plain words.
+JOB_STEPS = 4
+_STAGE_PROGRESS: dict = {
+    "starting":           (1, "Getting ready"),
+    "downloading":        (1, "Downloading"),
+    "loading whisper":    (1, "Getting ready to transcribe"),
+    "transcribing":       (1, "Transcribing"),
+    "extracting frames":  (2, "Looking through the video"),
+    "deduping frames":    (2, "Looking through the video"),
+    "parsing transcript": (2, "Reading the transcript"),
+    "aligning":           (2, "Reading the transcript"),
+    "building slides":    (2, "Making slides"),
+    "digesting":          (3, "Writing the digest"),
+    "vision pass":        (3, "Choosing pictures"),
+    "writing digest":     (3, "Finishing the digest"),
+    "tagging":            (3, "Finding topics"),
+    "writing panel":      (4, "Writing the panel"),
+    "writing takeaway":   (4, "Writing the takeaway"),
+}
+_DOWNLOADED = re.compile(r"([\d.]+)% of\s+~?\s*([\d.]+)([KMG])iB")
+
+
+def _download_percent(log_text: str) -> Optional[int]:
+    """How much of the video has arrived. yt-dlp counts the captions, picture
+    and sound separately; the biggest file is the one worth watching."""
+    biggest, percent = 1.0, None  # MiB: smaller files are captions
+    for done, size, unit in _DOWNLOADED.findall(log_text):
+        mib = float(size) * {"K": 1 / 1024, "M": 1, "G": 1024}[unit]
+        # An estimated size moves a little while the same file downloads.
+        if mib >= biggest * 0.9:
+            biggest, percent = max(biggest, mib), int(float(done))
+    return percent
+
+
 def _describe_job_stage(log_text: str, video_id: str) -> str:
     """Return a short human-readable label for the latest stage of a job.
 
@@ -5750,6 +5835,25 @@ def spawn_job(
             "log_path": job["log_path"]}
 
 
+_this_job = 0  # the row of the job this process runs, set by main()
+
+
+def _introduce_job(video_id: str, title: str, thumbnail_url: Optional[str]) -> None:
+    """Inside a digest job, give its row the video's name and fetch the picture
+    as soon as they're known, so whoever waits sees more than a video ID."""
+    try:
+        job = get_job(_this_job)
+        if job is None or job["kind"] != "digest" or job["video_id"] != video_id:
+            return
+        if title and not job["title"]:
+            _update_job(job["id"], title=title)
+        picture = Path(job["cwd"]) / "thumbnail.jpg"
+        if thumbnail_url and not picture.exists():
+            download_image(thumbnail_url, picture)
+    except Exception as e:  # only for show: never costs anyone their digest
+        print(f"      note: couldn't show the video's name yet: {e}")
+
+
 def finish_job(job_id: int, exit_code: int, error: str = "") -> bool:
     """Record how a job ended. The child reports itself as it exits and its
     parent (or whoever notices it's gone) reports too; the first one wins, so
@@ -5920,14 +6024,18 @@ def job_error_report(job_id: int, app_version: str = "") -> str:
 
 
 def _with_stage(job: dict) -> dict:
-    """Add the current pipeline stage, read off the job's log."""
+    """Add the current pipeline stage and progress, read off the job's log."""
     if job["phase"] != "running" or job["kind"] != "digest":
-        return {**job, "stage": ""}
+        return {**job, "stage": "", "doing": "", "step": 0, "steps": 0, "percent": None}
     try:
         text = Path(job["log_path"]).read_text(errors="replace")
     except OSError:
         text = ""
-    return {**job, "stage": _describe_job_stage(text, job["video_id"])}
+    stage = _describe_job_stage(text, job["video_id"])
+    step, doing = _STAGE_PROGRESS[stage]
+    percent = _download_percent(text) if stage == "downloading" else None
+    return {**job, "stage": stage, "doing": doing, "step": step,
+            "steps": JOB_STEPS, "percent": percent}
 
 
 def list_jobs(*, phase: Optional[str] = None, limit: int = 50) -> List[dict]:
@@ -9166,6 +9274,26 @@ def _budget_message(action: str) -> str:
         return ""
 
 
+# A single video expected to cost less than this starts without asking first.
+ASK_ABOVE_USD = 1.00
+
+
+def typical_digest() -> dict:
+    """What one more video usually costs, and from what price the app asks."""
+    return {"est_usd": estimate_video_cost_usd(batched=False),
+            "ask_above_usd": ASK_ABOVE_USD}
+
+
+def start_quick_digest(url: str) -> dict:
+    """Start a link right away if nothing about it needs a decision. Otherwise
+    {"status": "ask", "estimate": …}, with nothing started."""
+    est = estimate_new_digest(url=url)
+    if (est["exists"] or est["running"] or est["blocked"] or not est["llm"]["ready"]
+            or est["est_usd"] >= ASK_ABOVE_USD):
+        return {"status": "ask", "estimate": est}
+    return {**digest_video(url), "est_usd": est["est_usd"]}
+
+
 def estimate_new_digest(*, url: str = "", path: str = "", slides: bool = False) -> dict:
     """What adding this link or recording would do and cost. Spends nothing
     and stages nothing."""
@@ -9310,6 +9438,7 @@ def _engine_snapshot() -> dict:
     jobs = list_jobs(limit=30)
     for j in jobs:
         j["title"] = j["title"] or _digest_title(j["video_id"]) or j["url"] or j["kind"]
+        j["cover"] = _cover_path(root / j["video_id"]) if j["kind"] == "digest" else ""
         j["can_cancel"] = j["phase"] == "running" and _can_stop_alone(j["pid"])
         for private in ("args", "cwd"):
             del j[private]
@@ -9465,9 +9594,17 @@ def create_engine_app(token: str):
         return jsonify(estimate_new_digest(
             url=d.get("url", ""), path=d.get("path", ""), slides=bool(d.get("slides"))))
 
+    @app.get("/estimate")
+    def usual_estimate():
+        return jsonify(typical_digest())
+
     @app.post("/digest")
     def new_digest():
         d = body()
+        if d.get("quick") is True:
+            result = start_quick_digest(d.get("url", ""))
+            result.pop("digest", None)
+            return jsonify(result)
         if d.get("confirm") is not True:
             raise ValueError("Starting a digest needs confirm: true")
         need_llm()
@@ -9862,7 +9999,9 @@ def main():
         os.environ["PYTHONUTF8"] = "1"
         if not sys.flags.utf8_mode:
             sys.exit(subprocess.call([*find_tool("yt2md"), *sys.argv[1:]]))
+    global _this_job
     job_id = os.environ.pop("YT2MD_JOB_ID", "")
+    _this_job = int(job_id) if job_id.isdigit() else 0
     if not job_id:
         return _main()
     import traceback

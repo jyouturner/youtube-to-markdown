@@ -89,7 +89,14 @@ pub struct Job {
     pub kind: String,
     pub title: String,
     pub phase: String,
-    pub stage: String,
+    /// What it's doing now, in plain words.
+    pub doing: String,
+    /// Which of `steps` it's on, from 1. Both are 0 for work without steps.
+    pub step: usize,
+    pub steps: usize,
+    /// How much of the video has arrived, while it downloads.
+    pub percent: Option<f64>,
+    pub cover: String,
     pub error: String,
     pub started_at: f64,
     pub ended_at: f64,
@@ -104,7 +111,11 @@ impl Job {
             kind: st(v, "kind").into(),
             title: st(v, "title").into(),
             phase: st(v, "phase").into(),
-            stage: st(v, "stage").into(),
+            doing: st(v, "doing").into(),
+            step: num(v, "step") as usize,
+            steps: num(v, "steps") as usize,
+            percent: num_opt(v, "percent"),
+            cover: st(v, "cover").into(),
             error: st(v, "error").into(),
             started_at: num(v, "started_at"),
             ended_at: num(v, "ended_at"),
@@ -118,6 +129,15 @@ impl Job {
 
     pub fn failed(&self) -> bool {
         self.phase == "error"
+    }
+
+    /// "Downloading 42%", "Writing the panel".
+    pub fn now_doing(&self) -> String {
+        match self.percent {
+            _ if self.doing.is_empty() => "Running".into(),
+            Some(p) => format!("{} {p:.0}%", self.doing),
+            None => self.doing.clone(),
+        }
     }
 
     /// What it makes, as a noun: "Digest", "Panel", …

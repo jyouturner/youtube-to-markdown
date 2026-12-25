@@ -1,4 +1,4 @@
-use rune::{El, FileDialogOptions, col, el, row, text};
+use rune::{El, FileDialogOptions, col, row, text};
 use rune_kit::{ButtonVariant, Callout, Dialog, Field, Kit, Spinner, TextInput};
 
 use super::*;
@@ -7,31 +7,26 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let a = &s.add;
     let ready = a.picks.iter().filter(|p| p.can_start()).count();
     let total: f64 = a.picks.iter().filter(|p| p.can_start()).map(Pick::cost).sum();
-    let mut body = col().w_full().gap(14.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_end()
-            .child(
-                el().grow(1.0).shrink().min_w(0.0).child(
-                    Field::new()
-                        .label("YouTube link")
-                        .control(
-                            TextInput::new(&a.link)
-                                .label("YouTube link")
-                                .placeholder("https://www.youtube.com/watch?v=…")
-                                .on_edit(|s: &mut App| &mut s.add.link)
-                                .on_submit(|s: &mut App, _| s.add_link())
-                                .build(k)
-                                .w_full()
-                                .key("add-link"),
-                        )
-                        .build(k)
-                        .w_full(),
-                ),
-            )
-            .child(button(k, "add-link-go", "Check cost", ButtonVariant::Neutral, |s, _| s.add_link())),
-    );
+    let link = Field::new()
+        .label("YouTube link")
+        .control(
+            TextInput::new(&a.link)
+                .label("YouTube link")
+                .placeholder("https://www.youtube.com/watch?v=…")
+                .on_edit(|s: &mut App| &mut s.add.link)
+                .on_submit(|s: &mut App, _| s.start_link())
+                .build(k)
+                .w_full()
+                .key("add-link"),
+        )
+        .build(k)
+        .w_full();
+    let price = match (num(&s.usual, "est_usd"), num(&s.usual, "ask_above_usd")) {
+        (usual, ask) if usual > 0.0 && usual < ask => format!("A video usually costs about {}. From {} on, yt2md asks first.", usd(usual), usd(ask)),
+        (usual, _) if usual > 0.0 => format!("A video usually costs about {}, so yt2md asks before starting.", usd(usual)),
+        _ => String::new(),
+    };
+    let mut body = col().w_full().gap(14.0).child(col().w_full().gap(6.0).child(link).child(small(k, price).wrap()));
     body = body.child(
         row().w_full().gap(8.0).items_center().child(stretch(note(k, "Or choose recordings, or drop them on the window."))).child(button(
             k,
@@ -64,15 +59,18 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     for (i, p) in a.picks.iter().enumerate() {
         body = body.child(line(k)).child(pick(i, p, k));
     }
+    // A typed link goes first; Return in its box does the same.
+    let typed = !a.link.text.trim().is_empty();
     let label = match ready {
+        _ if typed => "Start digest".to_owned(),
         0 => "Start digest".to_owned(),
         1 => format!("Start digest · about {}", usd(total)),
         n => format!("Start {n} digests · about {}", usd(total)),
     };
     let start = rune_kit::Button::new(label)
         .variant(if a.busy { ButtonVariant::Loading } else { ButtonVariant::Contrast })
-        .disabled(ready == 0 || a.busy)
-        .on_press(|s: &mut App| s.start_picks())
+        .disabled((ready == 0 && !typed) || a.busy)
+        .on_press(move |s: &mut App| if typed { s.start_link() } else { s.start_picks() })
         .build(k)
         .key("add-start");
     Dialog::new("add-dialog", "Add to your library")

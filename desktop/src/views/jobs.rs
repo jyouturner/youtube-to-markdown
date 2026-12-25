@@ -15,8 +15,7 @@ fn job_row(s: &App, j: &Job, k: &Kit) -> El {
     let video = j.video_id.clone();
     let took = |from: f64, to: f64| clock((to - from).max(0.0));
     let state = if j.running() {
-        let stage = if j.stage.is_empty() { "Running" } else { &j.stage };
-        format!("{} · {stage} · {}", j.what(), took(j.started_at, now()))
+        format!("{} · {} · {}", j.what(), j.now_doing(), took(j.started_at, now()))
     } else if j.error == "Cancelled" {
         format!("{} · Stopped {}", j.what(), relative(j.ended_at))
     } else if j.failed() {
@@ -34,15 +33,17 @@ fn job_row(s: &App, j: &Job, k: &Kit) -> El {
     } else {
         theme::tile(k, theme::MINT, &glyphs::CHECK, 32.0)
     });
-    head = head.child(
-        col()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .gap(3.0)
-            .child(text(j.name().to_owned()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-            .child(small(k, state).truncate()),
-    );
+    let mut words = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(text(j.name().to_owned()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+        .child(small(k, state).truncate());
+    if j.running() && j.steps > 0 {
+        words = words.child(el().w_full().pt(5.0).child(steps(j, k)));
+    }
+    head = head.child(words);
     if j.running() && j.can_cancel {
         head = head.child(button(k, &format!("cancel-{id}"), "Stop", ButtonVariant::Neutral, move |s, _| s.job_action(id, "cancel")));
     } else if j.failed() && j.kind != "backfill" {

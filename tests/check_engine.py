@@ -356,6 +356,11 @@ try:
     check("not a recording", e.call("/estimate", {"path": str(rec / "notes.txt")})[0] == 400)
     check("not a YouTube link", e.call("/estimate", {"url": "https://example.com/x"})[0] == 400)
     check("needs confirming", e.call("/digest", {"path": one})[0] == 400)
+    usual = e.call("/estimate")[1]
+    check("says what a video usually costs", 0 < usual["est_usd"] < usual["ask_above_usd"], usual)
+    check("a quick start still needs a YouTube link",
+          e.call("/digest", {"url": "https://example.com/x", "quick": True})[0] == 400)
+    check("and is for links only", e.call("/digest", {"path": one, "quick": True})[0] == 400)
     vid = est["video_id"]
     give_transcript(vid)
     rev = e.call("/status")[1]["rev"]
@@ -367,6 +372,9 @@ try:
     snap = e.call(f"/status?rev={rev}&wait=20")[1]
     check("long poll wakes on change", snap["rev"] != rev and time.time() - t0 < 15)
     done = e.wait_job(started["job"])
+    check("a running job says how far it is",
+          all(1 <= j["step"] <= j["steps"] and j["doing"] if j["phase"] == "running"
+              else j["step"] == 0 for j in snap["jobs"]) and snap["jobs"], snap["jobs"])
     check("digest finishes", done["phase"] == "done", done.get("error") or done)
     items = e.call("/library")[1]["digests"]
     check("shows in the library", [i["id"] for i in items] == [vid], items)
@@ -819,6 +827,27 @@ out, data, NS = {}, y.get_data_dir(), types.SimpleNamespace
 
 out["captions"] = y._pick_caption_lang({"language": "en", "subtitles": {"live_chat": [{}]},
     "automatic_captions": {"en": [{"ext": "srt"}]}})
+srt = [{"ext": "srt"}]
+def pick(language, *auto):
+    return (y._pick_caption_lang({"language": language, "automatic_captions": dict.fromkeys(auto, srt)})
+            or [None])[0]
+out["original captions"] = [pick("en-US", "ar", "en", "ar-orig", "en-orig"),
+                            pick("es", "en", "en-orig", "es-orig", "es"),
+                            pick(None, "ar", "en", "fr-orig"), pick("en-US", "ar", "en"), pick("en")]
+from yt_dlp.utils import DownloadError
+def captions(refusals, message="ERROR: Unable to download video subtitles for 'en': HTTP Error 429"):
+    calls = []
+    class Yt:
+        def run(self, opts, action):
+            calls.append(opts["writesubtitles"])
+            if opts["writesubtitles"] and calls.count(True) <= refusals:
+                raise DownloadError(message)
+    try:
+        got = y._download_with_captions(Yt(), {"writesubtitles": True, "writeautomaticsub": True}, "u")
+    except DownloadError:
+        got = "error"
+    return [got, calls]
+out["refused captions"] = [captions(0), captions(1), captions(9), captions(9, "Video unavailable")]
 out["live link"] = y._VIDEO_ID_RE.findall("https://www.youtube.com/live/abcdefghijk?x=1")
 
 y.cmd_watch_add(NS(url="@one")); y.cmd_watch_add(NS(url="@two"))
@@ -834,6 +863,41 @@ y._digest_video = lambda vid, *a, **k: (digested.append(vid), (0, ""))[1]
 out["poll"] = [y._poll_subscriptions(), digested]
 y.cmd_watch_remove(NS(url="@one"))
 out["channels"] = y.read_channels()
+
+def quick():
+    got = y.start_quick_digest("https://youtu.be/quickquick1")
+    return got["status"]
+really, y.digest_video = y.digest_video, lambda url: {"status": "started"}
+out["quick"] = [quick()]
+limit, y.ASK_ABOVE_USD = y.ASK_ABOVE_USD, 0.0
+out["quick"].append(quick())
+y.ASK_ABOVE_USD = limit
+budget, y._budget_message = y._budget_message, lambda *a: "over budget"
+out["quick"].append(quick())
+y._budget_message = budget
+there = data / "digests" / "quickquick1" / "digest.md"
+there.parent.mkdir(parents=True); there.write_text("x")
+out["quick"].append(quick())
+there.unlink(); there.parent.rmdir()
+y.digest_video = really
+
+out["percent"] = [y._download_percent(t) for t in (
+    "", "[download]  50.0% of   80.00KiB at 1MiB/s",
+    "[download] 100% of 80.00KiB\\n[download]  42.3% of ~ 200.00MiB at 9MiB/s",
+    "[download]  42.3% of 200.00MiB\\n[download] 100% of 200.00MiB\\n[download]  5.0% of 12.00MiB")]
+fetched = []
+y.download_image = lambda url, path: fetched.append([url, Path(path).name])
+y._create_job(kind="digest", video_id="introduced1", args=["u"], source="app", cwd=data)
+with y._library_connect() as c:
+    mine = c.execute("SELECT id FROM jobs WHERE video_id='introduced1'").fetchone()[0]
+y._this_job = mine
+y._introduce_job("someoneelse", "Wrong", "http://x/wrong.jpg")
+y._introduce_job("introduced1", "Its name", "http://x/pic.jpg")
+y._this_job = 0
+y._introduce_job("introduced1", "No job", "http://x/none.jpg")
+out["introduced"] = [y.get_job(mine)["title"], fetched]
+with y._library_connect() as c:
+    c.execute("DELETE FROM jobs")
 
 started = []
 y.spawn_job = lambda args, **k: started.append(args) or {"status": "started"}
@@ -883,10 +947,23 @@ real.write(json.dumps(out))
     if got:
         check("a livestream's chat isn't taken for captions", "live_chat" not in str(got["captions"])
               and "en" in str(got["captions"]), got["captions"])
+        check("the original captions are preferred to translated ones",
+              got["original captions"] == ["en-orig", "es-orig", "fr-orig", "en", None],
+              got["original captions"])
+        check("refused captions don't stop the video", got["refused captions"] == [
+            [True, [True]], [True, [True, False, True]], [False, [True, False, True]],
+            ["error", [True]]], got["refused captions"])
         check("a /live/ link is understood", got["live link"] == ["abcdefghijk"])
         check("one bad channel doesn't stop the others", got["poll"] == [1, ["new"]], got["poll"])
         check("a channel is removed by its @name", len(got["channels"]) == 1
               and "two" in got["channels"][0], got["channels"])
+        check("a cheap video starts at once; a dear, blocked or known one asks",
+              got["quick"] == ["started", "ask", "ask", "ask"], got["quick"])
+        check("download progress follows the video, not its captions or sound",
+              got["percent"] == [None, None, 42, 100], got["percent"])
+        check("a waiting video gets its name and picture",
+              got["introduced"] == ["Its name", [["http://x/pic.jpg", "thumbnail.jpg"]]],
+              got["introduced"])
         check("a retried digest makes its panel too", got["retry"] == [["u"]], got["retry"])
         check("an interrupted copy leaves nothing behind", got["half copy"] == [], got["half copy"])
         check("a batch survives a dropped connection", got["batch"][0] == [{"v": "done"}, False],

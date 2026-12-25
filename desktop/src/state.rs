@@ -1,7 +1,7 @@
 //! What the app knows and does. Every fact about digests, jobs and costs comes from the
 //! engine; this only holds the last answer and which screen is open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -162,9 +162,13 @@ pub struct App {
     pub jobs_seen: bool,
     pub polling: bool,
     pub job_log: Option<(i64, String)>,
+    /// Failed jobs taken off the library page.
+    pub put_away: HashSet<i64>,
 
     pub reader: Option<Reader>,
     pub add: Add,
+    /// What one more video usually costs, and from what price the engine asks.
+    pub usual: Value,
     pub deleting: bool,
 
     pub subs: Value,
@@ -218,8 +222,10 @@ impl App {
             jobs_seen: false,
             polling: false,
             job_log: None,
+            put_away: HashSet::new(),
             reader: None,
             add: Add::default(),
+            usual: Value::Null,
             deleting: false,
             subs: Value::Null,
             channel: TextEdit::new(""),
@@ -359,6 +365,7 @@ impl App {
         };
         self.jobs = jobs;
         self.jobs_seen = true;
+        self.load_covers();
         for job in ended {
             self.job_ended(&job);
         }
@@ -407,6 +414,23 @@ impl App {
 
     pub fn running_for(&self, id: &str, kind: &str) -> bool {
         self.jobs.iter().any(|j| j.running() && j.video_id == id && j.kind == kind)
+    }
+
+    /// Digests on their way into the library, and ones that failed in the last day, newest
+    /// first and one per video.
+    pub fn arriving(&self) -> Vec<&Job> {
+        let mut seen = HashSet::new();
+        let mut out: Vec<&Job> = self
+            .jobs
+            .iter()
+            .filter(|j| j.kind == "digest" && seen.insert(j.video_id.as_str()))
+            .filter(|j| {
+                let stuck = j.failed() && j.error != "Cancelled" && now() - j.ended_at < 86400.0;
+                j.running() || stuck && !self.put_away.contains(&j.id) && !self.digests.iter().any(|d| d.id == j.video_id)
+            })
+            .collect();
+        out.sort_by_key(|j| !j.running());
+        out
     }
 
     // ---- messages ----
@@ -654,14 +678,13 @@ impl App {
         if self.cache.is_none() {
             return;
         }
-        let wanted: HashMap<&str, &str> = self.digests.iter().map(|d| (d.id.as_str(), d.cover.as_str())).collect();
+        // A digest's own picture wins over the one its job showed.
+        let jobs = self.jobs.iter().filter(|j| j.running() || j.failed()).map(|j| (j.video_id.as_str(), j.cover.as_str()));
+        let wanted: HashMap<&str, &str> =
+            jobs.chain(self.digests.iter().map(|d| (d.id.as_str(), d.cover.as_str()))).filter(|(_, cover)| !cover.is_empty()).collect();
         self.covers.retain(|id, (path, _)| wanted.get(id.as_str()) == Some(&path.as_str()));
-        let missing: Vec<(String, String)> = self
-            .digests
-            .iter()
-            .filter(|d| !d.cover.is_empty() && !self.covers.contains_key(&d.id))
-            .map(|d| (d.id.clone(), d.cover.clone()))
-            .collect();
+        let missing: Vec<(String, String)> =
+            wanted.into_iter().filter(|(id, _)| !self.covers.contains_key(*id)).map(|(id, cover)| (id.to_owned(), cover.to_owned())).collect();
         if missing.is_empty() {
             return;
         }
@@ -856,6 +879,11 @@ impl App {
         if !self.add.open {
             self.add = Add { open: true, run: self.add.run + 1, ..Add::default() };
         }
+        self.get("/estimate", |s, r| {
+            if let Ok(v) = r {
+                s.usual = v;
+            }
+        });
         self.add.link.focused = picks.is_empty();
         self.add.picks.extend(picks);
         self.price_picks();
@@ -889,14 +917,48 @@ impl App {
         }
     }
 
-    pub fn add_link(&mut self) {
+    /// Starts the typed link. The engine starts it right away, or answers with what the
+    /// user has to know first (the price, the budget, that it's here already).
+    pub fn start_link(&mut self) {
         let url = self.add.link.text.trim().to_owned();
-        if url.is_empty() || self.add.picks.iter().any(|p| p.url == url) {
+        if url.is_empty() || self.add.busy {
             return;
         }
-        self.add.link = TextEdit::new("");
-        self.add.picks.push(Pick { url, path: String::new(), plan: None, started: None });
-        self.price_picks();
+        self.add.busy = true;
+        self.add.picks.retain(|p| p.url != url && !(p.path.is_empty() && matches!(p.plan, Some(Err(_)))));
+        let run = self.add.run;
+        let body = obj([("url", Value::from(url.as_str())), ("quick", Value::from(true))]);
+        self.post("/digest", body, move |s, r| {
+            if s.add.run != run {
+                return;
+            }
+            s.add.busy = false;
+            let plan = match r {
+                Ok(v) => match st(&v, "status") {
+                    "ask" => Ok(v.get("estimate").cloned().unwrap_or(Value::Null)),
+                    "blocked" => Err(st(&v, "reason").to_owned()),
+                    _ => {
+                        s.add.link = TextEdit::new("");
+                        // Other things in the window still wait for an answer.
+                        if s.add.open && !s.add.picks.iter().any(Pick::can_start) {
+                            s.show_arriving();
+                        }
+                        return;
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            if plan.is_ok() {
+                s.add.link = TextEdit::new(""); // a link that was refused stays, to be corrected
+            }
+            s.add.picks.push(Pick { url, path: String::new(), plan: Some(plan), started: None });
+        });
+    }
+
+    /// Closes the Add window on the library, where what was just added shows its progress.
+    fn show_arriving(&mut self) {
+        self.add.open = false;
+        self.show_filter(Filter::All);
     }
 
     pub fn start_picks(&mut self) {
@@ -930,9 +992,7 @@ impl App {
                     s.add.busy = false;
                     let failed = s.add.picks.iter().any(|p| matches!(p.started, Some(Err(_))));
                     if !failed {
-                        s.add.open = false;
-                        s.route = Route::Jobs;
-                        s.leave_reader();
+                        s.show_arriving();
                     }
                 }
             });
@@ -1178,6 +1238,27 @@ impl Pick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_library_shows_what_is_on_its_way() {
+        let job = |id: i64, video: &str, phase: &str, ended_at: f64| Job { id, video_id: video.into(), kind: "digest".into(), phase: phase.into(), ended_at, ..Job::default() };
+        let mut s = App::new();
+        s.jobs = vec![
+            job(9, "failed", "error", now()),
+            job(8, "again", "running", 0.0),
+            job(7, "again", "error", now()), // tried again since
+            job(6, "here", "error", now()),
+            job(5, "old", "error", now() - 90_000.0),
+            Job { error: "Cancelled".into(), ..job(4, "stopped", "error", now()) },
+            Job { kind: "panel".into(), ..job(3, "other", "running", 0.0) },
+            job(2, "ready", "done", now()),
+        ];
+        s.digests = vec![Digest { id: "here".into(), ..Digest::default() }];
+        let ids = |s: &App| s.arriving().iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(ids(&s), [8, 9]);
+        s.put_away.insert(9);
+        assert_eq!(ids(&s), [8]);
+    }
 
     /// The page is only built again when `poll` says so. Without that, a picture that
     /// finishes decoding after the text is shown stays missing.

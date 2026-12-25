@@ -27,7 +27,7 @@ There is no lint or unit-test suite for the Python file. The PostToolUse hook in
 - `doctor` — preflight check (Node 20+ for yt-dlp, ffmpeg, cookies, API key, and a **Cost controls** block: admin key, budget-gate thresholds, where prices come from, spend-cap reminder).
 
 **Pipeline stages (digest of one video):**
-1. `fetch_youtube` → MP4 + SRT (yt-dlp; falls back to Whisper local transcription via `_transcribe_with_whisper` if no captions; needs Node 20+ via `_ensure_js_runtime_available`).
+1. `fetch_youtube` → MP4 + SRT (yt-dlp; prefers the original audio's captions, since YouTube often refuses translated ones; falls back to Whisper local transcription via `_transcribe_with_whisper` if there are none or they are refused; needs Node 20+ via `_ensure_js_runtime_available`).
 2. `extract_scene_and_interval_frames` → **one ffmpeg subprocess with `filter_complex` split** producing scene frames + periodic frames from a single decode. The two-subprocess version it replaced doubled wall time; do not regress this.
 3. `dedupe_frames` (pHash) + `global_phash_cluster` (cross-talk dedup) → candidate frames.
 4. `_render_classification_grids` + `classify_slides_via_grids` (vision LLM in batches) → keep only real deck slides.
@@ -49,6 +49,7 @@ There is no lint or unit-test suite for the Python file. The PostToolUse hook in
 **Desktop app and engine.** `desktop/` is a Rust app (Rune, pinned to one commit) that starts `yt2md engine` and only draws screens; digest, cost, budget and job logic stays in the Python file. Supporting pieces:
 - *Finding programs*: `find_tool(name)` / `tool_path(name)` locate yt2md, ffmpeg, ffprobe and Deno/Node without relying on PATH (a double-clicked app has almost none). Order: `YT2MD_<NAME>` → `YT2MD_TOOLS_DIR` (the app bundle) → PATH → usual install folders. Never call `shutil.which` or a bare `"ffmpeg"` in new code.
 - *Jobs* are rows in the `jobs` table, so they outlive whichever process started them. `reconcile_jobs()` settles rows whose process has gone; `retry_job()` repeats one.
+- *Adding a video*: `POST /digest {"quick": true}` (`start_quick_digest`) starts a link at once when it's expected to cost less than `ASK_ABOVE_USD`; otherwise it starts nothing and returns the estimate for the app to show. The estimate is the typical past video, not this one's length. Progress on the library page comes from `_STAGE_PROGRESS` and `_download_percent`, read off the job's log: a new pipeline stage needs a row there.
 - *Locks*: `ProcessLock("scheduler")` lets one process schedule, `ProcessLock("poll")` lets one check run at a time, across `engine` and `watch run`. The OS releases them if the holder dies.
 - *Playable copies*: `generate_playback` writes `playback.mp4` for formats macOS can't play. It is free and not budget-gated.
 - *Packaging*: `desktop/package.sh` (Mac) and `desktop/package.ps1` (Windows) bundle a Python with the locked packages. Nothing may write inside the app at run time.

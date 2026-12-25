@@ -2,7 +2,7 @@
 //! They talk to a real engine, so point `YT2MD_DATA` at a copy of a library first.
 
 use crate::engine::{Call, Engine};
-use crate::model::Tab;
+use crate::model::{Job, Tab, now};
 use crate::state::*;
 
 type Scene = (&'static str, fn(&mut App));
@@ -32,6 +32,27 @@ pub const ALL: &[Scene] = &[
         s.add_files(&files);
     }),
     ("jobs", |s| to(s, Route::Jobs)),
+    ("arriving", |s| {
+        start(s);
+        pretend_jobs(s);
+    }),
+    ("arriving-empty", |s| {
+        start(s);
+        pretend_jobs(s);
+        s.jobs.truncate(1);
+        s.digests.clear();
+    }),
+    ("arriving-jobs", |s| {
+        to(s, Route::Jobs);
+        pretend_jobs(s);
+    }),
+    ("add-here", |s| {
+        start(s);
+        s.open_add(Vec::new());
+        // Made up: sending a link from here could start a digest that costs money.
+        let plan = crate::model::obj([("video_id", "jNQXAC9IVRw".into()), ("exists", true.into())]);
+        s.add.picks.push(Pick { url: "https://youtu.be/jNQXAC9IVRw".into(), path: String::new(), plan: Some(Ok(plan)), started: None });
+    }),
     ("subscriptions", |s| to(s, Route::Subscriptions)),
     ("activity", |s| to(s, Route::Activity)),
     ("settings", |s| to(s, Route::Settings)),
@@ -51,6 +72,30 @@ fn start(s: &mut App) {
         }
     }
     s.route = Route::Library;
+}
+
+/// One video downloading, one being written and one that failed.
+fn pretend_jobs(s: &mut App) {
+    let job = |id: i64, title: &str, step: usize, doing: &str, percent: Option<f64>| Job {
+        id,
+        video_id: format!("pretend-{id}"),
+        kind: "digest".into(),
+        title: title.into(),
+        phase: "running".into(),
+        doing: doing.into(),
+        step,
+        steps: 4,
+        percent,
+        started_at: now() - 40.0,
+        can_cancel: true,
+        ..Job::default()
+    };
+    let cover = s.digests.iter().map(|d| d.cover.clone()).find(|c| !c.is_empty()).unwrap_or_default();
+    s.jobs = vec![
+        Job { cover, ..job(903, "From YOLO mode to zero trust: Building an agentic engineering control plane", 1, "Downloading", Some(42.0)) },
+        job(902, "A talk whose digest is being written", 3, "Writing the digest", None),
+        Job { phase: "error".into(), error: "DownloadError: ERROR: Private video. Sign in to watch.".into(), ended_at: now(), ..job(901, "A private video", 1, "", None) },
+    ];
 }
 
 fn to(s: &mut App, route: Route) {
