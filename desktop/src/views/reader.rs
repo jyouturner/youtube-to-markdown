@@ -67,12 +67,25 @@ fn document(s: &App, r: &Reader, tab: Tab, k: &Kit) -> El {
     let mut body = page(tab.key());
     match r.documents.get(tab.key()) {
         Some(md) => {
-            let images = r.images.clone();
+            let (images, sizes, blank) = (r.images.clone(), r.picture_sizes.clone(), r.blank.clone());
+            let empty = blank.as_ref().map(|b| b.id());
+            let (room, fill) = (sizes.clone(), k.c.surface_hover);
             body = body.child(
                 Markdown::new(md.as_str())
                     .key(format!("md-{}-{}", r.id, tab.key()))
                     .selectable(true)
-                    .images(move |src| images.get(src).cloned())
+                    .images(move |src| {
+                        let image = images.get(src)?;
+                        let waiting = !image.is_ready() && sizes.contains_key(src);
+                        if waiting { blank.clone() } else { Some(image.clone()) }
+                    })
+                    // A picture still being decoded gets an empty box of its own size.
+                    .image_frame(move |e, frame| match room.get(frame.src) {
+                        Some([w, h]) if Some(frame.image.id()) == empty => {
+                            el().role("image").label(frame.alt.to_owned()).w_full().max_w(*w).aspect_ratio(w / h).radius(4.0).fill(fill)
+                        }
+                        _ => e,
+                    })
                     .on_link_tx(|s: &mut App, url, tx| s.follow(url, tx))
                     .build(k),
             );

@@ -85,6 +85,12 @@ pub struct Reader {
     /// A place to jump to once the transcript or video is ready.
     pub pending_seek: Option<f64>,
     pub tag: TextEdit,
+    /// Width and height of each picture, to leave room for it until it's decoded.
+    pub picture_sizes: HashMap<String, [f32; 2]>,
+    /// Stands in for a picture that isn't decoded yet.
+    pub blank: Option<Image>,
+    /// How many pictures were decoded when the page was last built.
+    pub pictures_ready: usize,
     pub last_time: f64,
     pub last_frame: Option<f64>,
 }
@@ -563,6 +569,9 @@ impl App {
             player: None,
             pending_seek: seek,
             tag: TextEdit::new(""),
+            picture_sizes: HashMap::new(),
+            blank: None,
+            pictures_ready: 0,
             last_time: -1.0,
             last_frame: None,
         });
@@ -616,6 +625,9 @@ impl App {
             let unread = !reader.digest.read;
             let local = reader.digest.local;
             reader.base = PathBuf::from(st(&v, "base_dir"));
+            reader.picture_sizes = v.get("picture_sizes").and_then(Value::as_object).map_or(HashMap::new(), |o| {
+                o.iter().filter_map(|(k, p)| Some((k.to_string(), picture_size(p)?))).collect()
+            });
             s.load_images();
             if replaced {
                 s.open_player();
@@ -636,13 +648,17 @@ impl App {
     pub fn load_images(&mut self) {
         let (Some(cache), Some(reader)) = (&self.cache, &mut self.reader) else { return };
         let Ok(root) = reader.base.canonicalize() else { return };
+        reader.blank.get_or_insert_with(|| cache.rgba(1, 1, vec![0; 4]));
         for src in reader.documents.values().flat_map(|d| image_paths(d)).collect::<Vec<_>>() {
             if reader.images.contains_key(&src) {
                 continue;
             }
             let bytes = root.join(&src).canonicalize().ok().filter(|p| p.starts_with(&root)).and_then(|p| std::fs::read(p).ok());
             if let Some(bytes) = bytes {
-                reader.images.insert(src, cache.load(Arc::<[u8]>::from(bytes)));
+                let image = cache.load(Arc::<[u8]>::from(bytes));
+                // Ready to draw before it's scrolled to, or it would be blank for a frame or two.
+                image.warm();
+                reader.images.insert(src, image);
             }
         }
     }
@@ -723,11 +739,20 @@ impl App {
         tx.wake_after(Duration::from_millis(16));
     }
 
+    /// Whether pictures have been decoded since the page was last built. Decoding only wakes
+    /// the app; the page is built again when `poll` returns true.
+    fn pictures_arrived(&mut self) -> bool {
+        let Some(r) = &mut self.reader else { return false };
+        let ready = r.images.values().filter(|i| i.is_ready()).count();
+        std::mem::replace(&mut r.pictures_ready, ready) != ready
+    }
+
     /// Runs on each wake: moves the video's clock on, and performs a waiting jump.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         self.search_typed(tx);
+        let arrived = self.pictures_arrived();
         let Some(r) = &mut self.reader else { return false };
-        let Some(player) = &r.player else { return false };
+        let Some(player) = &r.player else { return arrived };
         if !matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)) {
             if let Some(at) = r.pending_seek.take() {
                 player.seek(at);
@@ -741,7 +766,7 @@ impl App {
         let changed = (time - r.last_time).abs() > 1e-3 || frame != r.last_frame;
         r.last_time = time;
         r.last_frame = frame;
-        changed
+        changed || arrived
     }
 
     pub fn generate(&mut self, kind: &str) {
@@ -1101,5 +1126,25 @@ impl Pick {
             Some(Ok(v)) => num(v, "est_usd"),
             _ => 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The page is only built again when `poll` says so. Without that, a picture that
+    /// finishes decoding after the text is shown stays missing.
+    #[test]
+    fn an_arriving_picture_rebuilds_the_page_once() {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let picture = cache.rgba(256, 144, vec![90; 256 * 144 * 4]);
+        let mut s = App::new();
+        s.open_digest("x", Tab::Digest, None);
+        let r = s.reader.as_mut().unwrap();
+        r.images.insert("a.jpg".into(), picture.clone());
+        picture.wait().unwrap();
+        assert!(s.pictures_arrived());
+        assert!(!s.pictures_arrived());
     }
 }

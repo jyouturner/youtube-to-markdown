@@ -453,6 +453,10 @@ try:
     d = e.call(f"/digests/{vid4}")[1]
     check("a playable copy replaces it", d["media_is_copy"]
           and Path(d["media_path"]).name == "playback.mp4", (done, d.get("media_path")))
+    shown = re.findall(r"!\[[^\]]*\]\(([^)]*)\)", d["documents"]["digest"])
+    check("every picture comes with its size",
+          shown and all(min(d["picture_sizes"].get(p, [0])) > 0 for p in shown),
+          (shown, d["picture_sizes"]))
     pictures = list((data / "digests" / vid4).rglob("*.jpg"))
     for f in pictures:
         f.unlink()

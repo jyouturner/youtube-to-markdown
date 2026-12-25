@@ -14,6 +14,12 @@ pub fn num_opt(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64)
 }
 
+/// `[width, height]` in pixels, if both are usable.
+pub fn picture_size(v: &Value) -> Option<[f32; 2]> {
+    let side = |i: usize| v.as_array()?.get(i)?.as_f64().filter(|x| *x >= 1.0).map(|x| x as f32);
+    Some([side(0)?, side(1)?])
+}
+
 pub fn flag(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }

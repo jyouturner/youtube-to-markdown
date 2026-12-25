@@ -31,6 +31,7 @@ Requirements:
 """
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -9059,6 +9060,31 @@ def app_markdown(text: str) -> str:
     return text.strip() + "\n"
 
 
+@functools.lru_cache(maxsize=256)
+def _has_picture(path: str, size: int, modified: int) -> bool:
+    """Whether a recording has video. Asking ffprobe is most of the time it takes to
+    open a digest, so the answer is kept until the file changes."""
+    return probe_media(Path(path))["video"] is not None
+
+
+def _picture_sizes(folder: Path, documents: Dict[str, str]) -> Dict[str, List[int]]:
+    """Width and height of each picture the documents show, so the app can leave room
+    for them before they're decoded. Reads only the start of each file."""
+    from PIL import Image
+    sizes: Dict[str, List[int]] = {}
+    for src in {m for text in documents.values()
+                for m in re.findall(r"!\[[^\]]*\]\(([^)]*)\)", text)}:
+        path = (folder / src).resolve()
+        if not path.is_relative_to(folder):
+            continue   # the text comes from a language model and may name anything
+        try:
+            with Image.open(path) as im:
+                sizes[src] = list(im.size)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            pass   # not a picture we can read: the app shows its description
+    return sizes
+
+
 def _engine_digest(digest_id: str) -> dict:
     """Everything the app's reader needs for one digest, bar the transcript."""
     d = get_data_dir().resolve() / "digests" / digest_id
@@ -9078,7 +9104,8 @@ def _engine_digest(digest_id: str) -> dict:
     media = copy if copy.exists() else (
         d / "downloads" / digest_id / f"{digest_id}.mp4")
     try:
-        has_picture = not media.exists() or probe_media(media)["video"] is not None
+        stat = media.stat() if media.exists() else None
+        has_picture = stat is None or _has_picture(str(media), stat.st_size, stat.st_mtime_ns)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
         has_picture = True   # let the player say what's wrong with it
     slides = d / "slides.pptx"
@@ -9087,6 +9114,7 @@ def _engine_digest(digest_id: str) -> dict:
         **rows[0],
         "documents": documents,
         "base_dir": str(d),   # image paths in the documents are relative to it
+        "picture_sizes": _picture_sizes(d, documents),
         "media_path": str(media) if media.exists() else None,
         "media_has_picture": has_picture,
         "media_is_copy": copy.exists(),
