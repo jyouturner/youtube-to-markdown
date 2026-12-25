@@ -1,4 +1,4 @@
-# yt2md for Mac
+# yt2md for Mac and Windows
 
 A native window onto the same `~/yt2md` library as the command line. It is
 written in Rust with
@@ -6,7 +6,7 @@ written in Rust with
 local engine.
 
 ```
-yt2md.app ── starts ──> yt2md engine ──> ~/yt2md
+yt2md app ── starts ──> yt2md engine ──> ~/yt2md
  screens                 127.0.0.1, random port, new token each launch
 ```
 
@@ -16,8 +16,10 @@ requests. If a screen needs a new number, add it to an engine route.
 
 ## Run it while developing
 
-You need an Apple silicon Mac, `uv sync` done in the folder above, and the Rust
-version in `rust-toolchain.toml`.
+You need an Apple silicon Mac or 64-bit Windows, `uv sync` done in the folder
+above, and the Rust version in `rust-toolchain.toml`. Windows also needs Visual
+Studio's "Desktop development with C++". The first command below is only needed to
+package the Mac app.
 
 ```bash
 cargo install --git https://github.com/anomalyco/rune --rev fe9b5cfd5409a32d66958d3ecad4645197ae2c75 rune-cli --root .tools --locked
@@ -37,6 +39,7 @@ If `cargo` or `codesign` complains about the Xcode licence, either accept it
 | `src/state.rs` | Everything the app knows, and what each button does |
 | `src/model.rs` | The engine's JSON as Rust types |
 | `src/views/` | One file per screen |
+| `src/os.rs` | Words that differ between macOS and Windows |
 | `src/scenes.rs` | Sample screens for pictures without opening a window |
 
 ## Check it
@@ -79,6 +82,25 @@ APPLE_SIGN_IDENTITY="Developer ID Application: …" APPLE_NOTARY_PROFILE=… ./p
 The ffmpeg build is GPL version 3, so sharing the app means offering ffmpeg's
 source too. See `packaging/THIRD-PARTY.md`.
 
+### Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File package.ps1
+```
+
+This puts `yt2md-windows-x64.zip` in `dist\`, with the same parts as the Mac app
+(listed in `packaging/tools-windows.txt`) and Microsoft's C++ runtime. It isn't
+signed, so Windows warns people who open it.
+
+You don't need a Windows PC to build it. `.github/workflows/windows.yml` does it on
+GitHub when the app or engine changes on `main` or `feat/windows`. It then runs the
+engine check from a folder with a space and an accent in its name, opens the app and
+takes pictures. The zip and the pictures are at the bottom of the run's page:
+
+```bash
+gh run list --workflow windows.yml
+```
+
 ## Move to a newer Rune
 
 Every Rune crate in `Cargo.toml` must use the same commit, and so must
@@ -91,7 +113,9 @@ Every Rune crate in `Cargo.toml` must use the same commit, and so must
 
 ## Known limits
 
-- Apple silicon and macOS 14 or later only.
+- Mac: Apple silicon and macOS 14 or later only.
+- Windows: 64-bit Intel or AMD only. It has passed the checks on GitHub's machines, but
+  nobody has used it by hand on an ordinary PC yet.
 - macOS can't play WebM. The reader offers to make a playable copy, for free.
 - Budget limits are shown, not edited: change them in `settings.json`.
 - There are no automatic updates.

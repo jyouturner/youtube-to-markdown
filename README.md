@@ -1,6 +1,6 @@
 # yt2md — Read YouTube without watching
 
-A Mac app and command-line tool that turn long YouTube videos into
+A desktop app and command-line tool that turn long YouTube videos into
 something you can actually consume in a few minutes. Paste a URL or
 subscribe to channels; yt2md downloads the video, transcribes it, and
 generates four useful artifacts for each one:
@@ -43,12 +43,14 @@ markdown. The only thing that leaves is the prompts sent to the AI provider you 
 
 ## Get it running
 
-### The Mac app
+### The desktop app
 
 The app has a reader, a video player and background subscription checks from
-the menu bar. It needs an Apple silicon Mac with macOS 14 or later. There's no
-ready-made download yet: build it with `desktop/package.sh`, as described in
-[desktop/README.md](desktop/README.md). The app carries everything it needs,
+the menu bar (Mac) or notification area (Windows). It needs an Apple silicon Mac
+with macOS 14 or later, or 64-bit Windows 10 or 11 on Intel or AMD. There's no
+ready-made download yet: build it as described in
+[desktop/README.md](desktop/README.md). The Windows app is new and has only been
+checked on GitHub's build machines. The app carries everything it needs,
 so you can skip the command-line install below.
 
 ### The command line
@@ -71,9 +73,8 @@ package manager if you don't already have them, then installs `yt2md`
 itself. Re-run it any time to upgrade. ([See the Mac
 script](install.sh) · [See the Windows script](install.ps1))
 
-> **Windows note:** Windows support is currently untested — code paths
-> are platform-aware but no one's verified end-to-end on a real Windows
-> box. If something breaks, please open an issue.
+> **Windows note:** the Windows installer script is untested. If something
+> breaks, please open an issue.
 
 Then digest a video:
 
@@ -300,7 +301,7 @@ Override the location by setting `YT2MD_DATA=/some/path` before launch.
   your choice.
 - **It's not a cloud service.** You install it locally because YouTube
   blocks datacenter IPs from downloading videos. Side benefit: your
-  reading library never leaves your Mac.
+  reading library never leaves your computer.
 - **It's not for live videos.** Streams have to be finalized for
   yt-dlp to pull them.
 
