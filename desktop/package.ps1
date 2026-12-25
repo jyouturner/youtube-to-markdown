@@ -77,7 +77,7 @@ $unused += @('include', 'libs', 'tcl', 'Scripts') | ForEach-Object { "$Engine\py
 $unused += @(Get-ChildItem "$lib\site-packages" -Filter 'pip*' | ForEach-Object { $_.FullName })
 $unused += @(Get-ChildItem "$Engine\python\DLLs\*" -Include '_tkinter*', 'tcl*', 'tk*' | ForEach-Object { $_.FullName })
 $unused | Where-Object { Test-Path $_ } | Remove-Item -Recurse -Force
-Copy-Item ..\youtube_to_markdown.py, packaging\THIRD-PARTY.md, packaging\tools-windows.txt $Engine
+Copy-Item ..\youtube_to_markdown.py, ..\LICENSE, packaging\THIRD-PARTY.md, packaging\tools-windows.txt $Engine
 Get-ChildItem -Recurse -Directory $Engine -Filter '__pycache__' | Remove-Item -Recurse -Force
 # Compiled now, so that the app never writes into its own folder. A few packages ship
 # templates that aren't valid Python; those are skipped with a message.

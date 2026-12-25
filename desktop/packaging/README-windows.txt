@@ -18,4 +18,6 @@ If something goes wrong, open the failed job, copy the error report and send
 it along. If the window never opens, send the file logs\engine.log from your
 library folder.
 
-Bundled programs and their licences: engine\THIRD-PARTY.md
+yt2md is free software under the GNU GPL, version 3: engine\LICENSE
+Its source code: https://github.com/jyouturner/youtube-to-markdown
+Bundled programs, their licences and source code: engine\THIRD-PARTY.md

@@ -2,7 +2,7 @@
 # Builds dist/yt2md.app and dist/yt2md.dmg: the Rune app plus its own Python, ffmpeg,
 # ffprobe and Deno. Everything is downloaded into build/; nothing is installed on this Mac.
 #
-#   ./package.sh                 ad-hoc signature, for this Mac only
+#   ./package.sh                 ad-hoc signature; other Macs warn about it
 #   APPLE_SIGN_IDENTITY="Developer ID Application: …" APPLE_NOTARY_PROFILE=… ./package.sh
 #                                signed and notarized, for sharing
 #   DIST=dist/new ./package.sh   build somewhere else, such as while dist/yt2md.app is open
@@ -46,10 +46,11 @@ rm -rf "$lib"/{test,idlelib,tkinter,turtledemo,ensurepip,config-*} "$lib"/site-p
        "$lib"/lib-dynload/_tkinter*
 # The rest of bin/ is launcher scripts with this Mac's paths in them.
 find "$ENGINE/python/bin" -mindepth 1 ! -name python3.12 ! -name python3 -delete
-cp ../youtube_to_markdown.py packaging/THIRD-PARTY.md packaging/tools.txt "$ENGINE/"
+cp ../youtube_to_markdown.py ../LICENSE packaging/THIRD-PARTY.md packaging/tools.txt "$ENGINE/"
 # Compiled now, because nothing may be written inside a signed app later.
 find "$ENGINE" -name __pycache__ -type d -prune -exec rm -rf {} +
-# -s and the sed keep this Mac's folder names out of the app.
+install_name_tool -id @rpath/libpython3.12.dylib "$ENGINE/python/lib/libpython3.12.dylib" 2>/dev/null
+# -s, the line above and the sed keep this Mac's folder names out of the app.
 sed -i '' "s#$ENGINE/python#/install#g; s#$UV_PYTHON_INSTALL_DIR/[^/'\" ]*#/install#g" "$lib"/_sysconfigdata__*.py
 "$PY" -m compileall -q -j 4 -s "$ENGINE" -p /engine --invalidation-mode unchecked-hash "$ENGINE/python/lib" || true
 
@@ -88,6 +89,6 @@ if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
   xcrun notarytool submit "$DIST/yt2md.dmg" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
   xcrun stapler staple "$DIST/yt2md.dmg"
 elif [ "$IDENTITY" = - ]; then
-  echo "Signed for this Mac only. Other Macs will refuse to open it."
+  echo "Not signed with a Developer ID. Other Macs block it until "Open Anyway" is chosen."
 fi
 du -sh "$APP" "$DIST/yt2md.dmg"

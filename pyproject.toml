@@ -1,7 +1,9 @@
 [project]
 name = "youtube-to-markdown"
-version = "0.1.0"
+version = "2.0.0"
 description = "Turn a YouTube video (or local MP4 + SRT) into a readable Markdown digest with embedded frame images."
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "imagehash>=4.3.1",

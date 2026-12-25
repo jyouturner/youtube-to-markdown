@@ -47,11 +47,21 @@ markdown. The only thing that leaves is the prompts sent to the AI provider you 
 
 The app has a reader, a video player and background subscription checks from
 the menu bar (Mac) or notification area (Windows). It needs an Apple silicon Mac
-with macOS 14 or later, or 64-bit Windows 10 or 11 on Intel or AMD. There's no
-ready-made download yet: build it as described in
-[desktop/README.md](desktop/README.md). The Windows app is new and has only been
-checked on GitHub's build machines. The app carries everything it needs,
-so you can skip the command-line install below.
+with macOS 14 or later, or 64-bit Windows 10 or 11 on Intel or AMD. It carries
+everything it needs, so you can skip the command-line install below.
+
+**[Download it from the Releases page](https://github.com/jyouturner/youtube-to-markdown/releases)**
+
+- **Mac**: open `yt2md.dmg` and drag yt2md to Applications. The first time you open
+  it, macOS blocks it, because it isn't signed with an Apple developer account.
+  Open System Settings → Privacy & Security, scroll down and choose **Open Anyway**.
+- **Windows**: unzip `yt2md-windows-x64.zip` somewhere like Documents, then open
+  `yt2md.exe` in the folder. If Windows says it protected your PC, choose
+  **More info**, then **Run anyway**.
+
+Only do that for a copy from the page above. These are test versions; the Windows
+one has only been checked on GitHub's build machines. To build the app yourself, see
+[desktop/README.md](desktop/README.md).
 
 ### The command line
 
@@ -322,3 +332,12 @@ for an API key. Then run commands from the checkout with `uv run yt2md …`;
 edits to `youtube_to_markdown.py` take effect on the next command.
 
 Uninstall the curl-bash install with `uv tool uninstall youtube-to-markdown`.
+
+---
+
+## Licence
+
+yt2md is under the [GNU General Public License, version 3](LICENSE). That covers the
+code, not the videos you digest or what their owners say about copying them. The
+desktop app also contains other people's programs, listed with their licences and
+source code in [THIRD-PARTY.md](desktop/packaging/THIRD-PARTY.md).

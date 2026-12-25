@@ -72,15 +72,16 @@ uv run --project .. python ../tests/check_engine.py dist/yt2md.app
 ```
 
 Signing goes from the inside out: each engine file, then the app. Without a
-Developer ID, the result opens only on the Mac that built it. With an Apple
-Developer membership:
+Developer ID, other Macs block the app until its owner chooses Open Anyway in
+System Settings. With an Apple Developer membership:
 
 ```bash
 APPLE_SIGN_IDENTITY="Developer ID Application: …" APPLE_NOTARY_PROFILE=… ./package.sh
 ```
 
 The ffmpeg build is GPL version 3, so sharing the app means offering ffmpeg's
-source too. See `packaging/THIRD-PARTY.md`.
+source too. `packaging/THIRD-PARTY.md` does that; keep its links in step with
+`tools.txt`, `tools-windows.txt` and the locked version of PyAV.
 
 ### Windows
 
@@ -100,6 +101,13 @@ takes pictures. The zip and the pictures are at the bottom of the run's page:
 ```bash
 gh run list --workflow windows.yml
 ```
+
+## Release it
+
+1. Raise the version in `../pyproject.toml` and `Cargo.toml` (and both lock files).
+2. Build and check the Mac app, push, and wait for the Windows workflow to pass.
+3. Put `yt2md.dmg` and the workflow's `yt2md-windows-x64.zip` on a GitHub release,
+   with their SHA-256 checksums and a link to `packaging/THIRD-PARTY.md`.
 
 ## Move to a newer Rune
 
