@@ -879,7 +879,56 @@ there = data / "digests" / "quickquick1" / "digest.md"
 there.parent.mkdir(parents=True); there.write_text("x")
 out["quick"].append(quick())
 there.unlink(); there.parent.rmdir()
+out["quick"].append(y.start_quick_digest("https://youtu.be/quickquick1", 9 * 3600)["status"])
 y.digest_video = really
+
+def entry(id, ts=None, **k):
+    return {"id": id, "title": id, "timestamp": ts, "url": "https://www.youtube.com/watch?v=" + id,
+            "thumbnails": [{"url": f"https://i.ytimg.com/{id}/s.jpg", "width": 1},
+                           {"url": f"https://i.ytimg.com/{id}/l.jpg", "width": 9}], **k}
+pages = {
+    "ytsearch24:two words": {"entries": [
+        entry("found000001", channel="C"), entry("live0000001", live_status="is_live"),
+        entry("soon0000001", live_status="is_upcoming"), {"id": "UCchannelpage"}, None,
+        entry("short000001", url="https://www.youtube.com/shorts/short000001"),
+        entry("found000002", thumbnails=[{"url": "https://elsewhere.example/x.jpg"}])]},
+    "@tabs": {"channel": "Tabs", "entries": [{"entries": [entry("tab00000001", 50)]},
+                                              {"entries": [entry("both0000001", 10)]}]},
+    "@flat": {"channel": "Flat", "entries": [entry("flat0000001", 30), entry("both0000001", 10),
+                                              entry("undated0001")]},
+}
+listed, pictures = [], []
+class Listing:
+    def __init__(self, browser=""): self.browser = browser
+    def run(self, opts, action): return action(self)
+    def extract_info(self, url, download):
+        assert download is False
+        listed.append([url, self.browser])
+        if url == "@private" and self.browser: return {"entries": [entry("private0001", 40)]}
+        if url not in pages: raise DownloadError("ERROR: gone\\nmore")
+        return pages[url]
+def picture(url, path, **k):
+    pictures.append(url); path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b"p")
+    return True
+kept = y._YtDlp, y.download_image, y.read_channels, y.load_settings
+y._YtDlp, y.download_image = Listing, picture
+y.read_channels = lambda: ["@tabs", "@gone", "@flat", "@private"]
+y.load_settings = lambda: {"cookies_from_browser": "safari"}
+found = y.search_youtube("  two   words ")
+out["search"] = [[v["id"], v["channel"], Path(v["cover"]).name] for v in found]
+out["search pictures"], out["no words"] = list(pictures), y.search_youtube("  ")
+out["search cookies"] = [b for _, b in listed]
+try: y.search_youtube("nothing")
+except RuntimeError as e: out["search error"] = str(e)
+listed.clear()
+feed = y.subscription_feed()
+out["feed"] = [[v["id"] for v in feed["videos"]], feed["sources"], feed["failed"]]
+out["feed channels"] = [v["channel"] for v in feed["videos"][:3]]
+count = []
+for fresh in (False, True):
+    listed.clear(); y.subscription_feed(fresh); count.append(sorted({u for u, _ in listed}))
+out["feed reuse"] = count
+y._YtDlp, y.download_image, y.read_channels, y.load_settings = kept
 
 out["percent"] = [y._download_percent(t) for t in (
     "", "[download]  50.0% of   80.00KiB at 1MiB/s",
@@ -958,7 +1007,21 @@ real.write(json.dumps(out))
         check("a channel is removed by its @name", len(got["channels"]) == 1
               and "two" in got["channels"][0], got["channels"])
         check("a cheap video starts at once; a dear, blocked or known one asks",
-              got["quick"] == ["started", "ask", "ask", "ask"], got["quick"])
+              got["quick"] == ["started", "ask", "ask", "ask", "ask"], got["quick"])
+        check("a search leaves out Shorts, streams and strange pictures", got["search"] == [
+            ["found000001", "C", "found000001.jpg"], ["found000002", "", ""]]
+              and got["search pictures"] == ["https://i.ytimg.com/found000001/l.jpg"], got["search"])
+        check("a search uses no sign-in", got["search cookies"] == [""] and got["no words"] == [],
+              got["search cookies"])
+        check("a failed search says why", got.get("search error")
+              == "YouTube's search didn't answer: gone", got.get("search error"))
+        check("subscriptions are merged, newest first, naming the bad one", got["feed"] == [
+            ["tab00000001", "private0001", "flat0000001", "both0000001", "undated0001"], 4,
+            [{"url": "@gone", "error": "gone"}]], got["feed"])
+        check("a video names its channel", got["feed channels"] == ["Tabs", "", "Flat"],
+              got["feed channels"])
+        check("listings are reused until asked again", got["feed reuse"] == [
+            ["@gone"], ["@flat", "@gone", "@private", "@tabs"]], got["feed reuse"])
         check("download progress follows the video, not its captions or sound",
               got["percent"] == [None, None, 42, 100], got["percent"])
         check("a waiting video gets its name and picture",
@@ -997,6 +1060,10 @@ real.write(json.dumps(out))
     check("bad interval refused", e.call("/schedule", {"poll_interval_hours": "nan"})[0] == 400)
     check("interval saved", e.call("/schedule", {"poll_interval_hours": 12})[1]
           ["poll_interval_hours"] == 12)
+    status, feed = e.call("/discover")
+    check("a subscription that can't be read is named", status == 200 and feed["videos"] == []
+          and [f["url"] for f in feed["failed"]] == ["https://127.0.0.1:9/@nobody"], feed)
+    check("an empty search finds nothing", e.call("/discover/search?q=+")[1] == {"videos": []})
     check("backfill needs a known source",
           e.call("/backfill/start", {"url": "https://x", "confirm_count": "1"})[0] == 400)
     settings = json.loads((data / "settings.json").read_text())

@@ -123,6 +123,8 @@ who writes your digests in Settings.
   Unread digests are marked.
 - **Add** — paste a YouTube link or choose a recording. The whole pipeline
   runs in the background (5–10 minutes for a typical video).
+- **Discover** — search YouTube and see the newest videos from your
+  subscribed channels, each with a Digest button. Looking around is free.
 - **Subscriptions** — add a YouTube channel (its URL or `@handle`). New videos
   get digested in the background while the app is running, every 6 hours
   unless you change it.

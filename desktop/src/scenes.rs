@@ -51,7 +51,22 @@ pub const ALL: &[Scene] = &[
         s.open_add(Vec::new());
         // Made up: sending a link from here could start a digest that costs money.
         let plan = crate::model::obj([("video_id", "jNQXAC9IVRw".into()), ("exists", true.into())]);
-        s.add.picks.push(Pick { url: "https://youtu.be/jNQXAC9IVRw".into(), path: String::new(), plan: Some(Ok(plan)), started: None });
+        s.add.picks.push(Pick { url: "https://youtu.be/jNQXAC9IVRw".into(), path: String::new(), title: String::new(), plan: Some(Ok(plan)), started: None });
+    }),
+    ("discover", |s| to(s, Route::Discover)),
+    ("discover-search", |s| {
+        to(s, Route::Discover);
+        s.discover.query = rune::TextEdit::new("zero trust architecture");
+        s.search_youtube();
+        pretend_found(s);
+    }),
+    ("discover-long", |s| {
+        start(s);
+        s.route = Route::Discover;
+        // Made up, like the one above.
+        let llm = crate::model::obj([("ready", true.into())]);
+        let plan = crate::model::obj([("est_usd", 0.62.into()), ("duration_secs", 42900.0.into()), ("basis", "your past videos".into()), ("long", true.into()), ("llm", llm)]);
+        s.open_add(vec![Pick { url: "https://youtu.be/jNQXAC9IVRw".into(), path: String::new(), title: "A whole day of talks".into(), plan: Some(Ok(plan)), started: None }]);
     }),
     ("subscriptions", |s| to(s, Route::Subscriptions)),
     ("activity", |s| to(s, Route::Activity)),
@@ -96,6 +111,17 @@ fn pretend_jobs(s: &mut App) {
         job(902, "A talk whose digest is being written", 3, "Writing the digest", None),
         Job { phase: "error".into(), error: "DownloadError: ERROR: Private video. Sign in to watch.".into(), ended_at: now(), ..job(901, "A private video", 1, "", None) },
     ];
+}
+
+/// The first found videos downloading, failed, being asked for and in the library.
+fn pretend_found(s: &mut App) {
+    pretend_jobs(s);
+    let ids: Vec<String> = s.discover.shown().and_then(|r| r.as_ref().ok()).into_iter().flatten().take(4).map(|v| v.id.clone()).collect();
+    let [a, b, c, d] = &ids[..] else { return };
+    s.jobs[0].video_id = a.clone();
+    s.jobs[2].video_id = b.clone();
+    s.discover.starting.insert(c.clone(), 0);
+    s.digests.push(crate::model::Digest { id: d.clone(), ..Default::default() });
 }
 
 fn to(s: &mut App, route: Route) {

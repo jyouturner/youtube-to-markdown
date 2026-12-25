@@ -86,6 +86,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
 fn pick(i: usize, p: &Pick, k: &Kit) -> El {
     let name = match &p.plan {
         Some(Ok(v)) if !st(v, "title").is_empty() => st(v, "title").to_owned(),
+        _ if !p.title.is_empty() => p.title.clone(),
         _ if p.path.is_empty() => p.url.clone(),
         _ => crate::os::file_name(&p.path).to_owned(),
     };
@@ -143,6 +144,9 @@ fn pick(i: usize, p: &Pick, k: &Kit) -> El {
                         .child(stretch(note(k, format!("{length} · based on {}", st(v, "basis")))))
                         .child(text(format!("About {}", usd(num(v, "est_usd")))).font(k.ty.ui_medium).color(k.c.text_base)),
                 );
+                if flag(v, "long") {
+                    c = c.child(Callout::warning().title("This is a long video").description("It can cost more than the usual price shown here.").build(k));
+                }
             }
         }
     }

@@ -166,6 +166,41 @@ impl Job {
     }
 }
 
+/// A video on YouTube, from a search or a subscription.
+#[derive(Clone, Default)]
+pub struct Found {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub channel: String,
+    pub duration: Option<f64>,
+    pub published: Option<f64>,
+    pub views: Option<f64>,
+    pub cover: String,
+}
+
+impl Found {
+    pub fn from(v: &Value) -> Found {
+        Found {
+            id: st(v, "id").into(),
+            title: st(v, "title").into(),
+            url: st(v, "url").into(),
+            channel: st(v, "channel").into(),
+            duration: num_opt(v, "duration_secs").filter(|d| *d > 0.0),
+            published: num_opt(v, "published_ts"),
+            views: num_opt(v, "views"),
+            cover: st(v, "cover").into(),
+        }
+    }
+
+    /// "Channel · 3 weeks ago · 42K views", with whatever is known.
+    pub fn byline(&self) -> String {
+        let channel = Some(self.channel.clone()).filter(|c| !c.is_empty());
+        let views = self.views.map(|v| if v == 1.0 { "1 view".into() } else { format!("{} views", count(v)) });
+        [channel, self.published.map(ago), views].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Hit {
     pub id: String,
@@ -228,6 +263,11 @@ impl Tab {
     }
 }
 
+/// A subscription's link without the part they all share.
+pub fn channel_name(url: &str) -> &str {
+    url.trim_start_matches("https://www.youtube.com/").trim_end_matches("/videos")
+}
+
 /// `1:04`, `1:02:09`.
 pub fn clock(seconds: f64) -> String {
     let t = seconds.max(0.0) as u64;
@@ -270,6 +310,30 @@ pub fn relative(at: f64) -> String {
         },
     };
     if delta >= 0.0 { format!("{amount} ago") } else { format!("in {amount}") }
+}
+
+/// Like `relative` for something past, but in weeks, months and years too.
+pub fn ago(at: f64) -> String {
+    let days = ((now() - at) / 86400.0).max(0.0) as u64;
+    let (n, unit) = match days {
+        0 => return relative(at.min(now())),
+        1..7 => (days, "day"),
+        7..30 => (days / 7, "week"),
+        30..365 => (days / 30, "month"),
+        _ => (days / 365, "year"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+/// `942`, `42K`, `1.2M`: rounded down, as YouTube does.
+pub fn count(n: f64) -> String {
+    let short = |x: f64, unit: &str| if x < 10.0 { format!("{}{unit}", (x * 10.0).floor() / 10.0) } else { format!("{}{unit}", x as u64) };
+    match n {
+        n if n >= 1e9 => short(n / 1e9, "B"),
+        n if n >= 1e6 => short(n / 1e6, "M"),
+        n if n >= 1e3 => short(n / 1e3, "K"),
+        n => format!("{}", n.max(0.0) as u64),
+    }
 }
 
 /// Bytes a URL path or query value may keep; the rest are percent-encoded.
@@ -315,6 +379,16 @@ mod tests {
         assert_eq!(day("2026-12-04T10:00:00Z"), "Dec 4, 2026");
         assert_eq!(day("20261204"), "20261204");
         assert_eq!(encode("a b/é"), "a%20b%2F%C3%A9");
+    }
+
+    #[test]
+    fn found_videos_say_how_old_and_popular_they_are() {
+        let days = |n: f64| ago(now() - n * 86400.0 - 5.0);
+        assert_eq!([days(1.0), days(13.0), days(61.0), days(1462.0)], ["1 day ago", "1 week ago", "2 months ago", "4 years ago"]);
+        assert_eq!(ago(now() + 50.0), "just now");
+        assert_eq!([942.0, 1000.0, 1990.0, 42_647.0, 1_250_000.0].map(count), ["942", "1K", "1.9K", "42K", "1.2M"]);
+        let v = Found { channel: "TED".into(), views: Some(1.0), ..Found::default() };
+        assert_eq!(v.byline(), "TED · 1 view");
     }
 
     #[test]

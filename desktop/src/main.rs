@@ -151,6 +151,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match ev.key {
         Key::Command('n') => s.open_add(Vec::new()),
+        Key::Command('f') if s.route == Route::Discover => tx.focus_when_shown("discover-search", true),
         Key::Command('f') => {
             if s.route != Route::Library {
                 s.go(Route::Library);

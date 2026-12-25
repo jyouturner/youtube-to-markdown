@@ -3,8 +3,8 @@ use rune_kit::{ButtonVariant, Kit, Spinner, TextInput, glyphs};
 
 use super::*;
 
-const WIDEST: f32 = 1080.0;
-const GAP: f32 = 18.0;
+pub(super) const WIDEST: f32 = 1080.0;
+pub(super) const GAP: f32 = 18.0;
 
 /// The library as cards. `room` is the width of the page.
 pub fn view(s: &App, k: &Kit, room: f32) -> El {
@@ -105,15 +105,22 @@ fn cards(s: &App, mut rows: Vec<&Digest>, k: &Kit, room: f32) -> El {
     {
         c = c.child(up_next(s, rows.remove(i), k));
     }
+    c.children(grid(rows.iter().map(|d| card(s, d, k)).collect(), room))
+}
+
+/// Cards in rows of as many as fit.
+pub(super) fn grid(cards: Vec<El>, room: f32) -> Vec<El> {
     let columns = if room.min(WIDEST) >= 800.0 { 3 } else { 2 };
-    for (n, some) in rows.chunks(columns).enumerate() {
-        let mut line = row().key(format!("row-{n}")).w_full().gap(GAP).children(some.iter().map(|d| card(s, d, k)));
-        for _ in some.len()..columns {
-            line = line.child(el().w(0.0).grow(1.0));
+    let mut cards = cards.into_iter().peekable();
+    let mut rows = Vec::new();
+    while cards.peek().is_some() {
+        let mut line = row().key(format!("row-{}", rows.len())).w_full().gap(GAP);
+        for _ in 0..columns {
+            line = line.child(cards.next().unwrap_or_else(|| el().w(0.0).grow(1.0)));
         }
-        c = c.child(line);
+        rows.push(line);
     }
-    c
+    rows
 }
 
 /// What a digest's card is coloured by: its first topic, or itself.
@@ -139,7 +146,7 @@ fn pressable(e: El, d: &Digest, k: &Kit) -> El {
 }
 
 /// The video's picture, or a drawn one while there is none.
-fn picture(s: &App, id: &str, p: theme::Pen, k: &Kit) -> El {
+pub(super) fn picture(s: &App, id: &str, p: theme::Pen, k: &Kit) -> El {
     let face = match s.covers.get(id).filter(|(_, i)| i.is_ready()) {
         Some((_, image)) => el().w_full().h_full().pixels_fit(image.pixels(), SurfaceFit::Fill),
         None => el()

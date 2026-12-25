@@ -8708,6 +8708,136 @@ def remove_subscription(channel_url: str) -> dict:
     return {"url": url, "status": "removed"}
 
 
+# ---- discover (free: only YouTube's public listings, no AI) ----
+
+DISCOVER_RESULTS = 24        # videos a search shows
+DISCOVER_PER_CHANNEL = 12    # newest videos taken from each subscription
+DISCOVER_FEED = 48           # and shown from all of them together
+_DISCOVER_FRESH_SECS = 600   # how long a subscription's listing is reused
+_discover_listings: dict = {}  # subscription URL -> (when it was read, videos)
+
+
+def _list_videos(url: str, limit: int, browser: str = "") -> List[dict]:
+    """What YouTube's listing at `url` (a channel, a playlist or yt-dlp's
+    "ytsearchN:words") says about its videos. Reads no video pages, so dates are
+    as rough as the "3 weeks ago" YouTube shows. Leaves out Shorts and streams
+    that haven't ended: neither makes a digest."""
+    opts = {
+        "quiet": True, "no_warnings": True, "skip_download": True,
+        "extract_flat": "in_playlist", "playlistend": limit, "socket_timeout": 20,
+        "extractor_args": {"youtubetab": {"approximate_date": [""]}},
+    }
+    info = _YtDlp(browser).run(opts, lambda ydl: ydl.extract_info(url, download=False)) or {}
+    videos: List[dict] = []
+
+    def take(listing: dict, channel: str) -> None:
+        for e in listing.get("entries") or []:
+            if not e:
+                continue
+            if "entries" in e:  # a channel's front page lists its tabs
+                take(e, channel)
+                continue
+            vid = e.get("id") or ""
+            if (not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or "/shorts/" in (e.get("url") or "")
+                    or e.get("live_status") in ("is_live", "is_upcoming")):
+                continue
+            pictures = [t for t in e.get("thumbnails") or [] if t.get("url")]
+            videos.append({
+                "id": vid,
+                "title": e.get("title") or vid,
+                "url": video_url_for(vid),
+                "channel": e.get("channel") or e.get("uploader") or channel,
+                "duration_secs": e.get("duration"),
+                "published_ts": e.get("timestamp"),
+                "views": e.get("view_count"),
+                "thumbnail_url": max(pictures, key=lambda t: t.get("width") or 0)["url"]
+                                 if pictures else "",
+            })
+
+    take(info, info.get("channel") or info.get("uploader") or "")
+    return videos
+
+
+def _with_pictures(videos: List[dict]) -> List[dict]:
+    """The videos with the path of each one's picture as `cover`, fetching those
+    that aren't here yet. They're kept a month, in a folder that's safe to delete."""
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlparse
+    folder = get_data_dir() / "cache" / "discover"
+    for old in folder.glob("*.jpg"):
+        try:
+            if _t.time() - old.stat().st_mtime > 30 * 86400:
+                old.unlink()
+        except OSError:
+            pass
+
+    def one(video: dict) -> dict:
+        v = dict(video)
+        url, path = v.pop("thumbnail_url"), folder / f"{v['id']}.jpg"
+        ours = (urlparse(url).hostname or "").endswith(".ytimg.com")
+        there = path.is_file() or (ours and download_image(url, path, timeout=6))
+        return {**v, "cover": str(path) if there else ""}
+
+    with ThreadPoolExecutor(12) as pool:
+        return list(pool.map(one, videos))
+
+
+def search_youtube(query: str, limit: int = DISCOVER_RESULTS) -> List[dict]:
+    """YouTube's own search results, best match first."""
+    query = " ".join(query.split())
+    if not query:
+        return []
+    try:
+        # Never with the browser's cookies: a search needs no account.
+        found = _list_videos(f"ytsearch{limit}:{query}", limit)
+    except Exception as e:
+        raise RuntimeError(f"YouTube's search didn't answer: {_first_line(e)}") from e
+    return _with_pictures(found)
+
+
+def subscription_feed(fresh: bool = False) -> dict:
+    """The newest videos of every subscription together, newest first, whether
+    or not they're digested. Changes nothing: the scheduler keeps its own record
+    of what it has seen. A source that can't be read is named in `failed`."""
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+    sources = read_channels()
+    browser = load_settings().get("cookies_from_browser") or ""
+
+    def read(url: str) -> Tuple[Optional[List[dict]], str]:
+        at, videos = _discover_listings.get(url, (None, []))
+        if at is not None and not fresh and _t.monotonic() - at < _DISCOVER_FRESH_SECS:
+            return videos, ""
+        try:
+            try:
+                videos = _list_videos(url, DISCOVER_PER_CHANNEL)
+            except Exception:
+                if not browser:
+                    raise
+                videos = _list_videos(url, DISCOVER_PER_CHANNEL, browser)  # a private playlist
+        except Exception as e:
+            print(f"[discover] couldn't list {url}: {e}", file=sys.stderr, flush=True)
+            return None, _first_line(e)
+        _discover_listings[url] = (_t.monotonic(), videos)
+        return videos, ""
+
+    with ThreadPoolExecutor(8) as pool:
+        read_all = list(zip(sources, pool.map(read, sources)))
+    newest = {v["id"]: v for _, (videos, _) in read_all for v in videos or []}
+    ordered = sorted(newest.values(), key=lambda v: -(v["published_ts"] or 0))
+    return {
+        "videos": _with_pictures(ordered[:DISCOVER_FEED]),
+        "sources": len(sources),
+        "failed": [{"url": url, "error": why} for url, (videos, why) in read_all if videos is None],
+    }
+
+
+def _first_line(e: BaseException) -> str:
+    line = (str(e).splitlines() or [""])[0].removeprefix("ERROR: ").strip()
+    return line or type(e).__name__
+
+
 def cmd_doctor(args) -> int:
     """Diagnose prerequisites and config. Prints check/X per item with fix hints.
 
@@ -9276,6 +9406,8 @@ def _budget_message(action: str) -> str:
 
 # A single video expected to cost less than this starts without asking first.
 ASK_ABOVE_USD = 1.00
+# So does one known to run longer: the estimate is a typical video's.
+ASK_ABOVE_SECS = 2 * 3600
 
 
 def typical_digest() -> dict:
@@ -9284,12 +9416,15 @@ def typical_digest() -> dict:
             "ask_above_usd": ASK_ABOVE_USD}
 
 
-def start_quick_digest(url: str) -> dict:
+def start_quick_digest(url: str, duration_secs: Optional[float] = None) -> dict:
     """Start a link right away if nothing about it needs a decision. Otherwise
-    {"status": "ask", "estimate": …}, with nothing started."""
+    {"status": "ask", "estimate": …}, with nothing started. `duration_secs` is
+    how long the video is, where the caller knows."""
     est = estimate_new_digest(url=url)
+    est["duration_secs"] = duration_secs
+    est["long"] = (duration_secs or 0) > ASK_ABOVE_SECS
     if (est["exists"] or est["running"] or est["blocked"] or not est["llm"]["ready"]
-            or est["est_usd"] >= ASK_ABOVE_USD):
+            or est["long"] or est["est_usd"] >= ASK_ABOVE_USD):
         return {"status": "ask", "estimate": est}
     return {**digest_video(url), "est_usd": est["est_usd"]}
 
@@ -9602,7 +9737,9 @@ def create_engine_app(token: str):
     def new_digest():
         d = body()
         if d.get("quick") is True:
-            result = start_quick_digest(d.get("url", ""))
+            secs = d.get("duration_secs")
+            result = start_quick_digest(
+                d.get("url", ""), secs if isinstance(secs, (int, float)) else None)
             result.pop("digest", None)
             return jsonify(result)
         if d.get("confirm") is not True:
@@ -9652,6 +9789,16 @@ def create_engine_app(token: str):
         if d.get("remove"):
             return jsonify(remove_subscription(d["remove"]))
         return jsonify(add_subscription(d.get("add", "")))
+
+    # ---- discover ----
+
+    @app.get("/discover")
+    def discover():
+        return jsonify(subscription_feed(fresh=request.args.get("fresh") == "1"))
+
+    @app.get("/discover/search")
+    def discover_search():
+        return jsonify(videos=search_youtube(request.args.get("q", "")[:200]))
 
     @app.post("/schedule")
     def schedule_change():

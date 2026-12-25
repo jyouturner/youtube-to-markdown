@@ -18,6 +18,7 @@ use crate::os::{COMPUTER, SYSTEM};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Route {
     Library,
+    Discover,
     Reader,
     Jobs,
     Subscriptions,
@@ -99,6 +100,8 @@ pub struct Reader {
 pub struct Pick {
     pub url: String,
     pub path: String,
+    /// Its name, if it's known before the engine has looked at it.
+    pub title: String,
     pub plan: Option<Result<Value, String>>,
     pub started: Option<Result<String, String>>,
 }
@@ -120,6 +123,39 @@ pub struct Backfill {
     pub error: Option<String>,
     pub count: TextEdit,
     pub starting: bool,
+}
+
+#[derive(Default)]
+pub struct Discover {
+    pub query: TextEdit,
+    /// The search shown, or empty for the subscriptions' newest videos.
+    pub searched: String,
+    /// What the search found; `None` while it runs.
+    pub results: Option<Result<Vec<Found>, String>>,
+    pub feed: Option<Result<Vec<Found>, String>>,
+    pub loading: bool,
+    /// How many subscriptions there are, and the ones that couldn't be read.
+    pub sources: usize,
+    pub failed: Vec<String>,
+    /// Videos asked for here, with each one's newest job before that: it's starting
+    /// until a newer job shows up.
+    pub starting: HashMap<String, i64>,
+}
+
+impl Discover {
+    /// The list on the page, once it's there.
+    pub fn shown(&self) -> Option<&Result<Vec<Found>, String>> {
+        if self.searched.is_empty() { self.feed.as_ref() } else { self.results.as_ref() }
+    }
+}
+
+/// How far a found video is from being a digest.
+pub enum Stage<'a> {
+    New,
+    Starting,
+    Running(&'a Job),
+    Failed(&'a Job),
+    Here,
 }
 
 #[derive(Default)]
@@ -166,6 +202,7 @@ pub struct App {
     pub put_away: HashSet<i64>,
 
     pub reader: Option<Reader>,
+    pub discover: Discover,
     pub add: Add,
     /// What one more video usually costs, and from what price the engine asks.
     pub usual: Value,
@@ -224,6 +261,7 @@ impl App {
             job_log: None,
             put_away: HashSet::new(),
             reader: None,
+            discover: Discover::default(),
             add: Add::default(),
             usual: Value::Null,
             deleting: false,
@@ -680,9 +718,14 @@ impl App {
         }
         // A digest's own picture wins over the one its job showed.
         let jobs = self.jobs.iter().filter(|j| j.running() || j.failed()).map(|j| (j.video_id.as_str(), j.cover.as_str()));
+        // Only while they're on screen: they are many and large.
+        let found = [&self.discover.feed, &self.discover.results].into_iter().filter(|_| self.route == Route::Discover);
+        let found = found.filter_map(|r| r.as_ref()?.as_ref().ok()).flatten().map(|v| (v.id.as_str(), v.cover.as_str()));
         let wanted: HashMap<&str, &str> =
-            jobs.chain(self.digests.iter().map(|d| (d.id.as_str(), d.cover.as_str()))).filter(|(_, cover)| !cover.is_empty()).collect();
-        self.covers.retain(|id, (path, _)| wanted.get(id.as_str()) == Some(&path.as_str()));
+            found.chain(jobs).chain(self.digests.iter().map(|d| (d.id.as_str(), d.cover.as_str()))).filter(|(_, cover)| !cover.is_empty()).collect();
+        // Discover's copy is the same picture: changing it would leave the card blank for a moment.
+        let same = |path: &str| std::path::Path::new(path).parent().is_some_and(|p| p.ends_with("cache/discover"));
+        self.covers.retain(|id, (path, _)| wanted.get(id.as_str()).is_some_and(|w| *w == path.as_str() || same(path)));
         let missing: Vec<(String, String)> =
             wanted.into_iter().filter(|(id, _)| !self.covers.contains_key(*id)).map(|(id, cover)| (id.to_owned(), cover.to_owned())).collect();
         if missing.is_empty() {
@@ -879,18 +922,22 @@ impl App {
         if !self.add.open {
             self.add = Add { open: true, run: self.add.run + 1, ..Add::default() };
         }
-        self.get("/estimate", |s, r| {
-            if let Ok(v) = r {
-                s.usual = v;
-            }
-        });
+        self.load_usual();
         self.add.link.focused = picks.is_empty();
         self.add.picks.extend(picks);
         self.price_picks();
     }
 
+    fn load_usual(&mut self) {
+        self.get("/estimate", |s, r| {
+            if let Ok(v) = r {
+                s.usual = v;
+            }
+        });
+    }
+
     pub fn add_files(&mut self, files: &[PathBuf]) {
-        let picks = files.iter().map(|p| Pick { url: String::new(), path: p.to_string_lossy().into_owned(), plan: None, started: None });
+        let picks = files.iter().map(|p| Pick { url: String::new(), path: p.to_string_lossy().into_owned(), title: String::new(), plan: None, started: None });
         let picks = picks.collect();
         self.open_add(picks);
     }
@@ -951,7 +998,7 @@ impl App {
             if plan.is_ok() {
                 s.add.link = TextEdit::new(""); // a link that was refused stays, to be corrected
             }
-            s.add.picks.push(Pick { url, path: String::new(), plan: Some(plan), started: None });
+            s.add.picks.push(Pick { url, path: String::new(), title: String::new(), plan: Some(plan), started: None });
         });
     }
 
@@ -997,6 +1044,106 @@ impl App {
                 }
             });
         }
+    }
+
+    // ---- discover ----
+
+    /// Reads the subscriptions' newest videos. The engine reuses a recent answer unless
+    /// `fresh`; what's on the page stays until the new list is here.
+    pub fn load_feed(&mut self, fresh: bool) {
+        if std::mem::replace(&mut self.discover.loading, true) {
+            return;
+        }
+        self.get(if fresh { "/discover?fresh=1" } else { "/discover" }, |s, r| {
+            let d = &mut s.discover;
+            d.loading = false;
+            match r {
+                Ok(v) => {
+                    d.sources = num(&v, "sources") as usize;
+                    d.failed = list(&v, "failed").iter().map(|f| channel_name(st(f, "url")).to_owned()).collect();
+                    d.feed = Some(Ok(list(&v, "videos").iter().map(Found::from).collect()));
+                }
+                Err(e) if matches!(d.feed, Some(Ok(_))) => s.fail(e),
+                Err(e) => d.feed = Some(Err(e)),
+            }
+            s.load_covers();
+        });
+    }
+
+    pub fn search_youtube(&mut self) {
+        let q = self.discover.query.text.trim().to_owned();
+        if q.is_empty() {
+            return self.leave_results();
+        }
+        // A pasted link isn't something to search for.
+        if q.contains("youtube.com/") || q.contains("youtu.be/") {
+            self.discover.query = TextEdit::new("");
+            self.open_add(Vec::new());
+            self.add.link = TextEdit::new(&q);
+            self.add.link.focused = true;
+            return;
+        }
+        if self.discover.searched == q && !matches!(self.discover.results, Some(Err(_))) {
+            return;
+        }
+        self.discover.searched = q.clone();
+        self.discover.results = None;
+        self.get(format!("/discover/search?q={}", encode(&q)), move |s, r| {
+            if s.discover.searched == q {
+                s.discover.results = Some(r.map(|v| list(&v, "videos").iter().map(Found::from).collect()));
+                s.load_covers();
+            }
+        });
+    }
+
+    /// Back from a search to the subscriptions' videos.
+    pub fn leave_results(&mut self) {
+        self.discover.query = TextEdit::new("");
+        self.discover.searched.clear();
+        self.discover.results = None;
+        self.load_covers();
+    }
+
+    pub fn stage(&self, id: &str) -> Stage<'_> {
+        let job = self.jobs.iter().find(|j| j.kind == "digest" && j.video_id == id);
+        if self.digests.iter().any(|d| d.id == id) {
+            return Stage::Here;
+        }
+        match job {
+            Some(j) if j.running() => Stage::Running(j),
+            _ if self.discover.starting.get(id).is_some_and(|&before| before == job.map_or(0, |j| j.id)) => Stage::Starting,
+            Some(j) if j.failed() && j.error != "Cancelled" => Stage::Failed(j),
+            _ => Stage::New,
+        }
+    }
+
+    /// Digests a found video. If there's something to decide first, the Add window asks.
+    pub fn digest_found(&mut self, id: &str) {
+        let shown = self.discover.shown().and_then(|r| r.as_ref().ok());
+        let Some(v) = shown.into_iter().flatten().find(|v| v.id == id).cloned() else { return };
+        if !matches!(self.stage(id), Stage::New | Stage::Failed(_)) {
+            return;
+        }
+        let newest = self.jobs.iter().find(|j| j.kind == "digest" && j.video_id == id).map_or(0, |j| j.id);
+        self.discover.starting.insert(v.id.clone(), newest);
+        let body = obj([
+            ("url", Value::from(v.url.as_str())),
+            ("quick", Value::from(true)),
+            ("duration_secs", v.duration.map_or(Value::Null, Value::from)),
+        ]);
+        self.post("/digest", body, move |s, r| {
+            if !r.as_ref().is_ok_and(|a| st(a, "status") == "started") {
+                s.discover.starting.remove(&v.id);
+            }
+            match r {
+                Ok(a) if st(&a, "status") == "ask" => {
+                    let plan = a.get("estimate").cloned().unwrap_or(Value::Null);
+                    s.open_add(vec![Pick { url: v.url, path: String::new(), title: v.title, plan: Some(Ok(plan)), started: None }]);
+                }
+                Ok(a) => s.asked(Ok(a)),
+                Err(e) => s.fail(e),
+            }
+        });
     }
 
     // ---- jobs ----
@@ -1051,6 +1198,10 @@ impl App {
         self.route = route;
         match route {
             Route::Subscriptions => self.fill("/subscriptions", |s| &mut s.subs),
+            Route::Discover => {
+                self.load_usual();
+                self.load_feed(false);
+            }
             Route::Activity => {
                 self.load_activity();
                 self.fill("/budget", |s| &mut s.budget);
@@ -1258,6 +1409,22 @@ mod tests {
         assert_eq!(ids(&s), [8, 9]);
         s.put_away.insert(9);
         assert_eq!(ids(&s), [8]);
+    }
+
+    #[test]
+    fn a_found_video_knows_how_far_it_is() {
+        let job = |id: i64, video: &str, phase: &str, error: &str| Job { id, video_id: video.into(), kind: "digest".into(), phase: phase.into(), error: error.into(), ..Job::default() };
+        let mut s = App::new();
+        s.jobs = vec![job(5, "a", "running", ""), job(4, "a", "error", "x"), job(3, "b", "error", "x"), job(2, "c", "error", "Cancelled"), job(1, "d", "running", "")];
+        s.digests = vec![Digest { id: "d".into(), ..Digest::default() }];
+        assert!(matches!(s.stage("a"), Stage::Running(j) if j.id == 5));
+        assert!(matches!(s.stage("b"), Stage::Failed(_)));
+        assert!(matches!(s.stage("c"), Stage::New));
+        assert!(matches!(s.stage("d"), Stage::Here));
+        s.discover.starting.insert("b".into(), 3);
+        assert!(matches!(s.stage("b"), Stage::Starting));
+        s.jobs.insert(0, job(6, "b", "error", "again"));
+        assert!(matches!(s.stage("b"), Stage::Failed(j) if j.id == 6));
     }
 
     /// The page is only built again when `poll` says so. Without that, a picture that

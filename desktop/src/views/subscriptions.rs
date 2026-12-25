@@ -32,7 +32,7 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         rows = rows.child(note(k, "Subscribe to a channel and new videos are digested as they come out."));
     }
     for url in channels {
-        let name = url.trim_start_matches("https://www.youtube.com/").trim_end_matches("/videos").to_owned();
+        let name = channel_name(&url).to_owned();
         let (open, plan, drop) = (url.clone(), url.clone(), url.clone());
         rows = rows.child(
             row()

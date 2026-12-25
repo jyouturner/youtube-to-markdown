@@ -2,6 +2,7 @@
 
 mod activity;
 mod add;
+mod discover;
 mod jobs;
 mod library;
 mod reader;
@@ -24,6 +25,7 @@ macro_rules! icon {
 }
 icon!(LIBRARY, "yt-library", r##"<path d="M2.5 3v10M5.5 3v10M8.5 3.5l3.5 9.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"##);
 icon!(UNREAD, "yt-unread", r##"<circle cx="8" cy="8" r="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/>"##);
+icon!(COMPASS, "yt-compass", r##"<circle cx="8" cy="8" r="5.7" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.6 5.4L9.1 9.1L5.4 10.6L6.9 6.9z" fill="currentColor"/>"##);
 icon!(PLAY, "yt-play", r##"<path d="M5 2.8v10.4a.6.6 0 0 0 .9.5l8-5.2a.6.6 0 0 0 0-1l-8-5.2a.6.6 0 0 0-.9.5z" fill="currentColor"/>"##);
 icon!(PAUSE, "yt-pause", r##"<rect x="3.6" y="2.8" width="3.2" height="10.4" rx="1" fill="currentColor"/><rect x="9.2" y="2.8" width="3.2" height="10.4" rx="1" fill="currentColor"/>"##);
 icon!(CHART, "yt-chart", r##"<path d="M3 13V8M8 13V3M13 13V6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"##);
@@ -38,6 +40,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         (Link::Starting, _) => middle(&k).child(Spinner::new().size(20.0).build(&k)).child(note(&k, "Starting yt2md")),
         (Link::Down(why), _) => down(&k, why),
         (_, Route::Library) => library::view(s, &k, cx.window_width() - s.sidebar.shown_width() - 16.0),
+        (_, Route::Discover) => discover::view(s, &k, cx.window_width() - s.sidebar.shown_width() - 16.0),
         (_, Route::Reader) => reader::view(s, &k, &mut layer),
         (_, Route::Jobs) => jobs::view(s, &k),
         (_, Route::Subscriptions) => subscriptions::view(s, &k, &mut layer),
@@ -144,6 +147,7 @@ fn toolbar(s: &App, k: &Kit) -> Toolbar {
             Filter::Hidden => "Hidden".into(),
             Filter::Topic(t) => t.clone(),
         },
+        Route::Discover => "Discover".into(),
         Route::Reader => String::new(),
         Route::Jobs => "Jobs".into(),
         Route::Subscriptions => "Subscriptions".into(),
@@ -192,6 +196,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
         .child(filter("nav-library", "Library", &LIBRARY, Some(s.total), Filter::All))
         .child(filter("nav-unread", "Unread", &UNREAD, Some(s.unread), Filter::Unread))
         .child(filter("nav-saved", "Saved", &glyphs::STAR, None, Filter::Saved))
+        .child(page("nav-discover", "Discover", &COMPASS, Route::Discover))
         .child(jobs);
     if hidden {
         bar = bar.child(filter("nav-hidden", "Hidden", &glyphs::EYE_OFF, None, Filter::Hidden));
