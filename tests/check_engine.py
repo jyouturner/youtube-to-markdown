@@ -216,7 +216,10 @@ class Engine:
             with urllib.request.urlopen(req, timeout=40) as r:
                 return r.status, json.load(r)
         except urllib.error.HTTPError as e:
-            return e.code, json.load(e)
+            answer = json.load(e)
+            if e.code >= 500:
+                print(f"  engine error on {path}: {answer}", flush=True)
+            return e.code, answer
 
     def wait_job(self, job, timeout=60):
         deadline = time.time() + timeout
@@ -340,8 +343,9 @@ try:
     check("ffmpeg and ffprobe found", all(t["path"] for t in tools[:2]), tools)
     if BUNDLE:
         check("and they are the app's own",
-              all(t["path"].startswith(str(BUNDLE)) for t in tools[:2])
-              and any(t["path"] == str(BUNDLE / "bin" / f"deno{EXE}") for t in tools), tools)
+              # As paths, because Windows may answer ffmpeg.EXE.
+              {BUNDLE / "bin" / f"{n}{EXE}" for n in ("ffmpeg", "ffprobe", "deno")}
+              <= {Path(t["path"]) for t in tools if t["path"]}, tools)
 
     print("Adding a recording")
     one = str(rec / "clip one.mp4")
@@ -827,6 +831,9 @@ finally:
         shutil.copytree(data, os.environ["YT2MD_KEEP_LIBRARY"], dirs_exist_ok=True)
     if failures:
         print(f"\n{len(failures)} failed: {', '.join(failures)}\nLeft for a look: {tmp}")
+        if (tmp / "engine.log").exists():
+            log = (tmp / "engine.log").read_text(encoding="utf-8", errors="replace")
+            print("End of the engine's log:\n" + "\n".join(log.splitlines()[-40:]))
     else:
         shutil.rmtree(tmp, ignore_errors=WIN)  # Windows keeps files that are still open
         print("\nAll passed")

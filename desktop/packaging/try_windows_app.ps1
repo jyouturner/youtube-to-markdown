@@ -1,8 +1,11 @@
 # Draws the main screens of a packaged app, then opens it for real, checks that its engine
 # starts and that both stop when the app does.
 #
-#   try_windows_app.ps1 <app folder> <library to show> <folder for the pictures>
-param([string]$App, [string]$Library, [string]$Out)
+#   try_windows_app.ps1 <app folder> <library to show> <folder for the pictures> <development build>
+#
+# The pictures come from the development build with the packaged engine, because the app
+# people get is built without Rune's snapshot mode.
+param([string]$App, [string]$Library, [string]$Out, [string]$DevExe)
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Out, $Library | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -11,15 +14,19 @@ $env:YT2MD_DATA = (Resolve-Path $Library).Path
 $env:PYTHON_DOTENV_DISABLED = '1'
 $bad = @()
 
+$DevExe = (Resolve-Path $DevExe).Path
+$env:YT2MD_ENGINE_PYTHON = Join-Path (Resolve-Path $App).Path 'engine\python\python.exe'
+$env:YT2MD_ENGINE_SCRIPT = Join-Path (Resolve-Path $App).Path 'engine\youtube_to_markdown.py'
 foreach ($scene in 'library', 'reader', 'subscriptions', 'activity', 'settings', 'setup', 'add') {
     $png = Join-Path $Out "$scene.png"
-    $p = Start-Process $exe -PassThru -ArgumentList '--snap', "`"$png`"", '--scene', $scene, '--settle' `
+    $p = Start-Process $DevExe -PassThru -ArgumentList '--snap', "`"$png`"", '--scene', $scene, '--settle' `
         -RedirectStandardError (Join-Path $Out "$scene.txt")
     $null = $p.Handle  # or ExitCode stays empty
-    if (-not $p.WaitForExit(90000)) { $p.Kill(); $bad += "$scene took too long" }
+    if (-not $p.WaitForExit(40000)) { $p.Kill(); $bad += "$scene took too long" }
     elseif ($p.ExitCode -ne 0 -or -not (Test-Path $png)) { $bad += "$scene exited with $($p.ExitCode)" }
     Write-Host "$scene done"
 }
+Remove-Item Env:YT2MD_ENGINE_PYTHON, Env:YT2MD_ENGINE_SCRIPT
 
 function Engines { @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -match ' engine ' }) }
 $p = Start-Process $exe -PassThru

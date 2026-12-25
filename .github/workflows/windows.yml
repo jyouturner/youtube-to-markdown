@@ -9,6 +9,7 @@ on:
     paths:
       - .github/workflows/windows.yml
       - desktop/**
+      - '!desktop/README.md'
       - tests/check_engine.py
       - youtube_to_markdown.py
       - pyproject.toml
@@ -60,9 +61,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with: { workspaces: desktop, cache-on-failure: true }
       - run: cargo test --locked
+      - run: cargo build --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: development-build, path: desktop/target/debug/yt2md-desktop.exe, retention-days: 3 }
 
   check:
-    needs: package
+    needs: [package, app-tests]
     strategy:
       fail-fast: false
       matrix:
@@ -89,9 +93,12 @@ jobs:
         run: |
           $env:YT2MD_TOOLS_DIR = "$env:RUNNER_TEMP\Mes vidéos\yt2md\engine\bin"
           uv run --frozen --python 3.12 python tests\check_engine.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.engine == 'packaged' && !cancelled()
+        with: { name: development-build, path: dev }
       - name: Open the app and take pictures of it
         if: matrix.engine == 'packaged' && !cancelled()
-        run: .\desktop\packaging\try_windows_app.ps1 "$env:RUNNER_TEMP\Mes vidéos\yt2md" "$env:RUNNER_TEMP\library" shots
+        run: .\desktop\packaging\try_windows_app.ps1 "$env:RUNNER_TEMP\Mes vidéos\yt2md" "$env:RUNNER_TEMP\library" shots dev\yt2md-desktop.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.engine == 'packaged' && !cancelled()
         with: { name: screenshots, path: shots }

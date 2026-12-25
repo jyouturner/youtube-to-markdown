@@ -5951,9 +5951,17 @@ def list_jobs(*, phase: Optional[str] = None, limit: int = 50) -> List[dict]:
         f"SELECT * FROM jobs {where}ORDER BY id DESC LIMIT ?", (*params, limit))]
 
 
-def _owns_process_group(pid: Optional[int]) -> bool:
+def _can_stop_alone(pid: Optional[int]) -> bool:
+    """True when stopping this job's process stops only this job.
+
+    A video being digested by a poll or backfill shares that run's process
+    group; signalling it would stop the whole run. Windows has no process
+    groups: it stops a process and what it started, never what started it,
+    so there it's always safe."""
     if not pid:
         return False
+    if sys.platform == "win32":
+        return True
     try:
         return os.getpgid(pid) == pid
     except OSError:
@@ -5969,10 +5977,7 @@ def cancel_job(job_id: int) -> dict:
         raise ValueError(f"No job {job_id}")
     if job["phase"] != "running":
         return {"job": job_id, "status": job["phase"]}
-    # A video being digested by a poll or backfill shares that run's process
-    # group; signalling it would stop the whole run. Windows stops a process
-    # and what it started, never what started it, so there it's always safe.
-    if not job["pid"] or (sys.platform != "win32" and not _owns_process_group(job["pid"])):
+    if not _can_stop_alone(job["pid"]):
         raise ValueError("This video is part of a larger run; stop that instead.")
     finish_job(job_id, 1, "Cancelled")
     if sys.platform == "win32":
@@ -9271,7 +9276,7 @@ def _engine_snapshot() -> dict:
     jobs = list_jobs(limit=30)
     for j in jobs:
         j["title"] = j["title"] or _digest_title(j["video_id"]) or j["url"] or j["kind"]
-        j["can_cancel"] = j["phase"] == "running" and _owns_process_group(j["pid"])
+        j["can_cancel"] = j["phase"] == "running" and _can_stop_alone(j["pid"])
         for private in ("args", "cwd"):
             del j[private]
     out = {
