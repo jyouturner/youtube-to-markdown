@@ -9802,8 +9802,11 @@ IDEA_PROMPTS = {
         "find. Word them the way such a person would title a post (\"we measured\", \"I "
         "counted\", \"what happened when\"). Avoid product launches and news. At least two "
         "web searches must look for failures or surprises. Never include a person's name or "
-        "anything about the reader. `web` holds six searches; `keywords` holds four, of two "
-        "or three words each, that name the subject and not a turn of phrase.\n\n"
+        "anything about the reader. `web` holds six searches; `keywords` holds four, of one "
+        "or two words each: the plain names of the subject, as the title of a post or a "
+        "paper about it would carry them (\"code review\", \"flaky tests\"). They go to two "
+        "title searches where every word must match, so a third word, or a word like "
+        "\"versus\", finds nothing.\n\n"
         "The claims listed after the question are ideas this reader has already had or "
         "turned down, on any of their questions. They are there only so that you don't head "
         "for the same findings. They are not the subject, and they don't show what this "
@@ -10175,13 +10178,45 @@ def _ideas_get(host: str, path: str, params: dict) -> bytes:
     return data
 
 
+_IDEA_SMALL_WORDS = frozenset(
+    "a an and are as at by for from in is of on or the to versus vs with".split())
+IDEA_HN_WIDE_DAYS = 365   # how far back a keyword search looks when recent weeks hold little
+_IDEA_HN_ENOUGH = 3
+
+
+def _idea_search_words(query: str) -> List[str]:
+    """The words of a keyword that carry its subject. Both free services
+    want every word they are given, so small words only lose results."""
+    words = re.findall(r"[^\W_][\w.+#-]*", str(query or ""))
+    kept = [w for w in words if w.lower() not in _IDEA_SMALL_WORDS]
+    return kept or words
+
+
+def _hn_keyword(keyword: str, since: int, wide: int) -> List[dict]:
+    """Stories whose title holds the keyword's words: the recent weeks first,
+    then, when those hold next to nothing, the past year. Every item carries
+    its date, so what counts as recent is still decided later."""
+    query = " ".join(_idea_search_words(keyword))
+    if not query:
+        return []
+    got = _hn_search(query, since, titles=True)
+    if len(got) < _IDEA_HN_ENOUGH and wide < since:
+        seen = {i["url"] for i in got}
+        got += [i for i in _hn_search(query, wide, titles=True) if i["url"] not in seen]
+    return got
+
+
 def _hn_search(query: str, since: int, *, comments: bool = False,
-               points: int = 20, per: int = 20) -> List[dict]:
+               points: int = 20, per: int = 20, titles: bool = False) -> List[dict]:
     """Hacker News stories (or comments) as items: title, address, date."""
     import datetime
     params = {"tags": "comment" if comments else "story", "hitsPerPage": str(per)}
     if query:
         params["query"] = query
+    if titles:   # or a launch post that mentions the words in passing matches
+        params["restrictSearchableAttributes"] = "title"
+        params["queryType"] = "prefixNone"   # whole words: "hype" isn't "hyperlink"
+        params["typoTolerance"] = "false"
     if not comments:
         params["numericFilters"] = f"created_at_i>{since},points>{points}"
     hits = json.loads(_ideas_get("hn.algolia.com", "/api/v1/search", params)).get("hits")
@@ -10204,8 +10239,15 @@ def _hn_search(query: str, since: int, *, comments: bool = False,
 
 def _arxiv_search(query: str) -> List[dict]:
     import xml.etree.ElementTree as ET
+    # Each word somewhere in the title or summary. The exact phrase, asked for
+    # before, matched almost no paper.
+    words = [re.sub(r"[^\w.+#-]", "", w) for w in _idea_search_words(query)]
+    words = [w for w in words if w]
+    if not words:
+        return []
     data = _ideas_get("export.arxiv.org", "/api/query", {
-        "search_query": f'all:"{query}"', "sortBy": "submittedDate",
+        "search_query": " AND ".join(f"abs:{w}" for w in words) if len(words) > 1
+                        else f"ti:{words[0]}", "sortBy": "submittedDate",
         "sortOrder": "descending", "max_results": "15"})
     if b"<!doctype" in data[:2000].lower() or b"<!entity" in data.lower():
         raise RuntimeError("arXiv sent something that isn't its usual answer")
@@ -11104,6 +11146,8 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     today = _idea_date(ctx["today"])
     since = int(datetime.datetime.combine(
         today - datetime.timedelta(days=IDEA_FRESH_DAYS), datetime.time()).timestamp())
+    wide = int(datetime.datetime.combine(
+        today - datetime.timedelta(days=IDEA_HN_WIDE_DAYS), datetime.time()).timestamp())
     question = ctx["question"]
     known = {"used": ctx["used"], "rejected": ctx["rejected"]}
     lost: List[dict] = []
@@ -11131,7 +11175,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     hn_ok = web_ok = False
     for k in keywords:
         got = run.free("hn", {"search": k, "kind": "stories"},
-                       lambda k=k: _hn_search(k, since))
+                       lambda k=k: _hn_keyword(k, since, wide))
         hn_ok |= got is not None
         _idea_merge(found, got)
     got = run.free("hn", {"search": "", "kind": "top stories"},

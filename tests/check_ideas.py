@@ -171,9 +171,11 @@ def scenario(**kw):
                          "here": "The second review will mostly stand idle."}]})
     S.update(kw)
     SEEN.clear()
+    FREE.clear()
 
 
 SEEN = []   # (what was asked for, the request) for every model call
+FREE = []   # (service, what was asked) for every free search
 
 
 def blocks_of(text):
@@ -243,6 +245,11 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if u.path.startswith("/hn.algolia.com/"):
             if S["hn"] != 200:
                 return self.send({"message": "down"}, S["hn"])
+            FREE.append(("hn", q))
+            recent = "created_at_i>" in q.get("numericFilters", "") and int(
+                q["numericFilters"].split("created_at_i>")[1].split(",")[0]) > time.time() - 200 * 86400
+            if S.get("hn_thin") and q.get("query") and recent:
+                return self.send({"hits": []})
             if q.get("tags") == "comment":
                 return self.send({"hits": [{
                     "objectID": "901", "story_title": "Review steps", "created_at_i": 1,
@@ -252,6 +259,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
                  "created_at_i": PAGES[url]["stamp"], "points": 90}
                 for i, url in enumerate(MAIN)]})
         if u.path.startswith("/export.arxiv.org/"):
+            FREE.append(("arxiv", q))
             day = PAGES["https://arxiv.org/html/2612.00001v1"]["day"]
             return self.send((
                 '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry>'
@@ -336,7 +344,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 "about": "Whether dropping a review step makes small teams faster.",
                 "web": [f"we measured review steps {i}" for i in range(4)]
                 + ["what went wrong when we cut reviews", "write to me at someone@example.com"],
-                "keywords": ["review steps", "merge time", "small teams", "code review"]})
+                "keywords": ["review steps", "merge time", "small teams",
+                             "code review versus tests"]})
         elif "Pick up to" in system:
             first = "Pick up to 10" in system
             fresh = "Nothing read so far is recent" in system
@@ -622,6 +631,18 @@ print("OUT" + json.dumps(out))
           not any("someone@example.com" in json.dumps(q) for k, q in SEEN if k == "search"))
     plan = next(q for k, q in SEEN if k == "plan")
     sort = next(q for k, q in SEEN if k == "sort")
+    words = [q.get("query") for k, q in FREE
+             if k == "hn" and q.get("restrictSearchableAttributes") == "title"]
+    papers = [q.get("search_query", "") for k, q in FREE if k == "arxiv"]
+    check("a keyword search matches titles, without small words like \"versus\"",
+          "code review tests" in words and "review steps" in words, words)
+    check("a keyword search matches whole words only",
+          all(q.get("queryType") == "prefixNone" for k, q in FREE
+              if k == "hn" and q.get("restrictSearchableAttributes") == "title"))
+    check("arXiv is asked for each word, not the exact phrase",
+          papers and all('"' not in a and " AND " in a for a in papers), papers)
+    check("with enough recent stories no keyword search goes further back",
+          len(words) == 4, words)
     check("the plan must say what the question asks, and is told earlier claims aren't its subject",
           "about" in json.dumps(plan.get("output_config") or plan)
           and "They are not the subject" in json.dumps(plan), json.dumps(plan)[:300])
@@ -786,6 +807,14 @@ print("OUT" + json.dumps(out))
     check("nothing good gives no idea, and the reason",
           idea.get("status") == "nothing" and idea.get("reason") == "Nothing here is new."
           and not idea.get("claim") and not idea.get("bet"), idea)
+    scenario(hn_thin=True)
+    idea, r = run("--question", str(THIRD))
+    words = [q.get("query") for k, q in FREE
+             if k == "hn" and q.get("restrictSearchableAttributes") == "title"]
+    check("when recent weeks hold nothing, each keyword is searched again over the past year",
+          len(words) == 8 and len(set(words)) == 4, words)
+    scenario(ideas=[])
+    idea, r = run("--question", str(THIRD))
     check("with --json the progress lines go to stderr, not into the answer",
           r.stdout.lstrip().startswith("{") and "[idea] step" in r.stderr, r.stdout[:80])
     long_why = " ".join(f"Reason number {i} is a plain sentence about the made-up notes."
