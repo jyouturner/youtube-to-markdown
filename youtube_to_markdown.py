@@ -9792,15 +9792,27 @@ IDEA_OPENING = (
     "date. Saying that nothing is good enough is a correct answer.\n\n")
 IDEA_PROMPTS = {
     "plan": (
-        "Write searches that would find people who built, measured or ran something and "
-        "reported what happened, on the question below. Word them the way such a person "
-        "would title a post (\"we measured\", \"I counted\", \"what happened when\"). Avoid "
-        "product launches and news. At least two web searches must look for failures or "
-        "surprises. Never include a person's name or anything about the reader. `web` holds "
-        "six searches; `keywords` holds four, of two or three words each."),
+        "First say in `about`, in one plain sentence, what the question below asks: the "
+        "thing a good answer would be about. If the question is abstract, name what someone "
+        "would have to measure, count or watch to answer it. Don't narrow it to a subject "
+        "the question doesn't name.\n\n"
+        "Then write searches that would find people who built, measured or ran something and "
+        "reported what happened, on exactly that. Every search must be about the subject in "
+        "`about`: a search on another subject is wasted, however good the reports it would "
+        "find. Word them the way such a person would title a post (\"we measured\", \"I "
+        "counted\", \"what happened when\"). Avoid product launches and news. At least two "
+        "web searches must look for failures or surprises. Never include a person's name or "
+        "anything about the reader. `web` holds six searches; `keywords` holds four, of two "
+        "or three words each, that name the subject and not a turn of phrase.\n\n"
+        "The claims listed after the question are ideas this reader has already had or "
+        "turned down, on any of their questions. They are there only so that you don't head "
+        "for the same findings. They are not the subject, and they don't show what this "
+        "question is about."),
     "search": "Search the web once for exactly the text given, then answer \"done\".",
     "sort": (
-        "Pick up to 10 items that most likely hold a first-hand report on the question. "
+        "Pick up to 10 items that most likely hold a first-hand report that helps answer "
+        "the question. An item on another subject is not a pick, however good or first-hand "
+        "it is. Picking fewer than 10 is right when few fit. "
         "Prefer the original over a retelling, results over opinions, and different authors "
         "and sites. Include at least one likely to disagree with the rest. Skip launches, "
         "lists of tips and pages that sell something, unless they hold their own "
@@ -9909,6 +9921,7 @@ def _idea_schemas():
     from pydantic import BaseModel
 
     class Plan(BaseModel):
+        about: str
         web: List[str]
         keywords: List[str]
 
@@ -9916,6 +9929,7 @@ def _idea_schemas():
         id: int
         why: str
         first_hand: bool
+        on_topic: bool
 
     class Sorted(BaseModel):
         picks: List[Pick]
@@ -10052,6 +10066,19 @@ def _idea_plain(text, limit: int = 0) -> str:
     t = re.sub(r"(?:https?:|www\.)\S+", "", t)
     t = " ".join(t.split())
     return t[:limit].rstrip() if limit and len(t) > limit else t
+
+
+def _idea_whole(text, limit: int) -> str:
+    """Plain text no longer than the limit, ending at the end of a sentence
+    where one fits, so a stored reason never stops mid-sentence."""
+    t = _idea_plain(text)
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    ends = [m.end() for m in re.finditer(r"[.!?][\"')\]]*(?=\s)", cut)]
+    if ends and ends[-1] >= limit // 3:
+        return cut[:ends[-1]]
+    return cut.rsplit(" ", 1)[0].rstrip(",;:") + "…"
 
 
 def _idea_data(value) -> str:
@@ -10734,16 +10761,22 @@ def _idea_merge(found: List[dict], more: Optional[List[dict]], kind: str = "") -
 def _idea_sort(run: _IdeaRun, name: str, prompt: str, lead: str, items: List[dict],
                most: int) -> List[dict]:
     """Have the small model choose what to read; code keeps it to `most`
-    pages and two per site."""
+    pages and two per site, and drops a pick the model itself says is off the
+    subject."""
     items = items[:150]
     listed = [{"id": n, "title": i["title"], "site": _idea_host(i["url"]),
                "date": i.get("date") or i.get("age") or ""} for n, i in enumerate(items, 1)]
+    prompt += (" For each pick say in `why` how it bears on what is asked here, and set "
+               "`on_topic` to whether its title shows that it does. Be strict: a pick that "
+               "is off the subject is dropped.")
     got = run.must(run.ask("sort", name, system=IDEA_OPENING + prompt,
                            user=f"{lead}\n\nItems:\n{_idea_data(listed)}",
                            schema=_idea_schemas().Sorted), "Choosing what to read")
     chosen, per_host = [], {}
     for p in got["picks"]:
         if not 1 <= p["id"] <= len(items) or items[p["id"] - 1] in chosen:
+            continue
+        if p.get("on_topic") is False:
             continue
         item = items[p["id"] - 1]
         host = _idea_host(item["url"])
@@ -11080,7 +11113,12 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     plan = run.must(run.ask(
         "plan", "plan", system=IDEA_OPENING + IDEA_PROMPTS["plan"], schema=S.Plan,
         user=f"Question: {question}\nToday: {ctx['today']}\n\n"
-             f"Claims already used or rejected:\n{_idea_data(known)}"), "Planning the search")
+             f"Claims already used or rejected, on any question:\n{_idea_data(known)}"),
+        "Planning the search")
+    # What the question asks, in the planner's words, travels with it from here
+    # on, so that a later step can't drift to whatever the searches turned up.
+    about = _idea_plain(plan.get("about"), 300)
+    asked = f"Question: {question}" + (f"\nWhat it asks: {about}" if about else "")
     web = [q for q in map(_idea_query, plan["web"]) if q][:6]
     keywords = [q for q in map(_idea_query, plan["keywords"]) if q][:4]
     if not web or not keywords:
@@ -11127,9 +11165,10 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
 
     # 3. Choose what to read.
     run.step(1, "Choosing what to read")
-    chosen = _idea_sort(run, "sort", IDEA_PROMPTS["sort"], f"Question: {question}", found, 10)
+    chosen = _idea_sort(run, "sort", IDEA_PROMPTS["sort"], asked, found, 10)
     if not chosen:
-        raise _IdeaStop("nothing", "Nothing the searches found looked like a first-hand report.")
+        raise _IdeaStop("nothing", "Nothing the searches found looked like a first-hand report "
+                        "on the question.")
 
     # 4. Read, one page per call.
     sources: dict = {}
@@ -11165,7 +11204,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             _idea_merge(more, _idea_search_web(run, _idea_query(f"{q} {today.strftime('%B %Y')}") or q))
         late += [i for i in more if i["url"] not in tried and i["url"] not in {x["url"] for x in late}]
         picks = _idea_sort(run, "sort", IDEA_PROMPTS["sort_fresh"],
-                           f"Question: {question}\nToday: {ctx['today']}", late, 4) if late else []
+                           f"{asked}\nToday: {ctx['today']}", late, 4) if late else []
         read_all(picks, 2, False)
         chosen = chosen + picks
         if not recent():
@@ -11225,7 +11264,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             candidates.append(c)
     if not candidates:
         why = (lost[0]["why_lost"] if lost else
-               _idea_plain(ideas["none_because"], 400) or "Nothing in the notes made an idea.")
+               _idea_whole(ideas["none_because"], 700) or "Nothing in the notes made an idea.")
         stop = _IdeaStop("nothing", why, lost[0]["claim"] if lost else "")
         stop.lost = lost
         raise stop
@@ -11911,7 +11950,10 @@ def _cmd_idea_run(args) -> int:
             question_id = _idea_pick_question(args.question)["id"]
         idea_id = _idea_new_row(question_id)
     try:
-        d = run_idea(idea_id, replay=args.replay or "", by_hand=args.by_hand)
+        # With --json the answer is the only thing on stdout; progress goes
+        # to stderr, so the output can be read as JSON as it is.
+        say = (lambda *a, **k: print(*a, file=sys.stderr, **k)) if args.json else print
+        d = run_idea(idea_id, replay=args.replay or "", by_hand=args.by_hand, log=say)
     except _IdeaNeedsAnswer as e:
         _idea_drop_row(idea_id)
         request = Path(str(e))

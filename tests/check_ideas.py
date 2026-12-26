@@ -164,7 +164,7 @@ def scenario(**kw):
                                                    "cedar.example"], "test": "Divide 19 by 6."}],
               "slow": 0.0, "hn": 200, "web": "ok", "loose_figure": False, "familiar": False, "dull": False,
               "same_claim": "", "refuted": False, "link_backed": True,
-              "extra": {}, "named": [],
+              "extra": {}, "named": [], "off_topic": [],
               "also": [], "link_picks": ["quay.example"],
               "links": [{"pattern": "A second step that mostly waits.", "sources": [1, 2],
                          "field": "shop queueing", "there": "Shops added a second till.",
@@ -330,9 +330,10 @@ class Stub(http.server.BaseHTTPRequestHandler):
                                  "shows": "Merges were about 3.17 times quicker at one team.",
                                  "does_not_show": "Anything about defects.", "made_up": "",
                                  "numbers": ["3.17"]})
-        elif "Write searches that would find" in system:
+        elif "write searches that would find" in system:
             SEEN.append(("plan", req))
             answer = json.dumps({
+                "about": "Whether dropping a review step makes small teams faster.",
                 "web": [f"we measured review steps {i}" for i in range(4)]
                 + ["what went wrong when we cut reviews", "write to me at someone@example.com"],
                 "keywords": ["review steps", "merge time", "small teams", "code review"]})
@@ -346,7 +347,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
                     S["link_picks"] if link else S["challenge"])
             items = blocks_of(user)[0]
             answer = json.dumps({"picks": [
-                {"id": i["id"], "why": "x", "first_hand": True}
+                {"id": i["id"], "why": "x", "first_hand": True,
+                 "on_topic": i["site"] not in S["off_topic"]}
                 for host in want for i in items if i["site"] == host]})
         elif "rough connections to other fields. For each" in system:
             SEEN.append(("connect", req))
@@ -354,7 +356,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
         elif "propose up to four ideas" in system:
             SEEN.append(("think", req))
             n = numbers_by_host(blocks_of(user)[0])
-            answer = json.dumps({"none_because": "Nothing here is new." if not S["ideas"] else "",
+            answer = json.dumps({"none_because": (S.get("why_none") or "Nothing here is new.")
+                                 if not S["ideas"] else "",
                                  "ideas": [{
                 "claim": i["claim"], "twist": "Like queueing in a shop: the second till is idle.",
                 "sources": [n.get(h, 99) for h in i["hosts"]],
@@ -436,8 +439,7 @@ def run(*args, env=env):
     """One `idea run`, as (the idea, the whole process result)."""
     r = yt("idea", "run", "--json", *args, env=env)
     try:
-        out = "\n" + r.stdout
-        return json.loads(out[out.index("\n{\n"):]), r
+        return json.loads(r.stdout), r   # nothing but the answer is on stdout
     except ValueError:
         return {}, r
 
@@ -618,6 +620,13 @@ print("OUT" + json.dumps(out))
           and "http" not in json.dumps(b) and "utm_" not in json.dumps(idea), b.get("evidence"))
     check("a private search from the plan is never run",
           not any("someone@example.com" in json.dumps(q) for k, q in SEEN if k == "search"))
+    plan = next(q for k, q in SEEN if k == "plan")
+    sort = next(q for k, q in SEEN if k == "sort")
+    check("the plan must say what the question asks, and is told earlier claims aren't its subject",
+          "about" in json.dumps(plan.get("output_config") or plan)
+          and "They are not the subject" in json.dumps(plan), json.dumps(plan)[:300])
+    check("the page choice is told what the question asks",
+          "What it asks: Whether dropping a review step" in json.dumps(sort), json.dumps(sort)[:400])
     check("the paper's date comes from arXiv's record",
           any(s["host"] == "arxiv.org" and s["published"] for s in src.values()), src)
     check("the page that gives orders is skipped",
@@ -777,6 +786,16 @@ print("OUT" + json.dumps(out))
     check("nothing good gives no idea, and the reason",
           idea.get("status") == "nothing" and idea.get("reason") == "Nothing here is new."
           and not idea.get("claim") and not idea.get("bet"), idea)
+    check("with --json the progress lines go to stderr, not into the answer",
+          r.stdout.lstrip().startswith("{") and "[idea] step" in r.stderr, r.stdout[:80])
+    long_why = " ".join(f"Reason number {i} is a plain sentence about the made-up notes."
+                        for i in range(1, 30))
+    scenario(ideas=[], why_none=long_why)
+    idea, r = run("--question", str(THIRD))
+    why = idea.get("reason", "")
+    check("a long reason is kept to whole sentences",
+          idea.get("status") == "nothing" and 300 < len(why) <= 700 and why.endswith("notes.")
+          and long_why.startswith(why), why[-80:])
     print("What stops an idea, and what is only a note")
     fifth = [{"claim": "A fifth claim.", "hosts": ["alder.example", "birch.example",
                                                    "cedar.example"]}]
@@ -894,6 +913,12 @@ print("OUT" + json.dumps(out))
     check("the command shows the dispute beside it",
           "the last check disputed this sentence under what isn't proven" in shown
           and "The page says tripled." in shown, shown[-900:])
+    scenario(off_topic=["gum.example"], ideas=[{"claim": "A narrow claim.", "hosts": hosts}])
+    idea, r = run("--question", str(THIRD))
+    read = {s["host"] for s in idea.get("sources", [])}
+    check("a pick the chooser calls off the subject isn't read",
+          idea.get("status") == "ready" and "gum.example" not in read and "alder.example" in read,
+          (idea.get("status"), idea.get("reason"), sorted(read)))
     scenario(ideas=[{"claim": "An uncut claim.", "hosts": hosts}])
     idea, r = run("--question", str(THIRD))
     check("an idea with nothing cut says so", idea.get("status") == "ready"
@@ -970,7 +995,7 @@ print("OUT" + json.dumps(out))
              "sys.argv = ['yt2md', 'idea', 'run', '--json', '--replay', sys.argv[2]]\n"
              "sys.exit(y.main())")
     r = yt(str(kept), code=block)
-    again = json.loads(r.stdout[r.stdout.index("\n{\n"):]) if "\n{\n" in r.stdout else {}
+    again = json.loads(r.stdout) if r.stdout.lstrip().startswith("{") else {}
     check("a replay gives the same idea with every connection blocked",
           again.get("status") == "ready" and again.get("claim") == CLAIM and not SEEN
           and len(again.get("sources", [])) == 8, (again.get("status"), again.get("reason"),
