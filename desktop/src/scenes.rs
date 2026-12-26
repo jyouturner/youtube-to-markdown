@@ -96,10 +96,11 @@ pub const ALL: &[Scene] = &[
         pretend_ideas(s, "", "", "null", &idea, "[]", "[]", QUESTIONS);
     }),
     ("ideas-cut", |s| {
-        // One sentence still said too much after the rewrite, so code took it out.
+        // One sentence still said too much after the rewrite, so code took it out;
+        // a disputed caveat stays, with what the check disputed.
         let idea = an_idea("null").replace(
             r#""checker_note":null"#,
-            r#""checker_note":null,"cut":[{"field":"unproven","sentence":"Every bakery that tries a second till will keep it.","why":"No page follows a bakery for longer than one season."}]"#,
+            r#""checker_note":null,"cut":[{"field":"unproven","sentence":"Every bakery that tries a second till will keep it.","why":"No page follows a bakery for longer than one season."}],"disputed":[{"field":"unproven","sentence":"Nobody has published a before-and-after from a shop that made the change.","why":"One page that was read gives a before-and-after, though only for a single week."}]"#,
         );
         pretend_ideas(s, "", "", "null", &idea, "[]", "[]", QUESTIONS);
         s.ideas.open.extend(["cut"]);

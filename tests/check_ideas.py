@@ -212,7 +212,7 @@ def written(user):
                      "customers. See [the post](https://evil.example/x).", "sources": [c]}],
         "against": "A group of 30 found that one review fewer doubled its defects.",
         "against_sources": against[:1],
-        "reply": "That group was six times larger; the claim is about small teams.",
+        "reply": "That group was six times larger; the claim is about small teams." + more("reply"),
         "unproven": "That the saving holds beyond a handful of teams is my reasoning."
                     + more("unproven"),
         "bet": "By the end date, two more teams of under ten will publish merge times after "
@@ -860,13 +860,14 @@ print("OUT" + json.dumps(out))
         return idea, idea.get("body") or {}, [k for k, _ in SEEN]
 
     idea, body, kinds = cut_run("A trimmed claim.", [
-        {"field": "unproven", "sentence": TOO_MUCH, "why": "No source follows a team that long."}],
-        {"unproven": TOO_MUCH})
+        {"field": "reply", "sentence": TOO_MUCH, "why": "No source follows a team that long."}],
+        {"reply": TOO_MUCH})
     check("a sentence named after the rewrite is cut and the idea stays",
-          idea.get("status") == "ready" and body.get("unproven") == UNPROVEN
+          idea.get("status") == "ready" and body.get("disputed") == []
+          and body.get("reply") == "That group was six times larger; the claim is about small teams."
           and [c["sentence"] for c in body.get("cut", [])] == [TOO_MUCH]
           and body["cut"][0]["why"] == "No source follows a team that long.",
-          (idea.get("status"), idea.get("reason"), body.get("unproven"), body.get("cut")))
+          (idea.get("status"), idea.get("reason"), body.get("reply"), body.get("cut")))
     check("one rewrite, and nothing is written after the last check",
           kinds.count("rewrite") == 1 and kinds.count("check") == 2 and kinds[-1] == "check", kinds)
     shown = yt("idea", "show", str(idea["id"])).stdout
@@ -878,10 +879,26 @@ print("OUT" + json.dumps(out))
     check("a whole row can go while enough evidence is left",
           idea.get("status") == "ready" and len(body.get("evidence", [])) == 2
           and len(body.get("cut", [])) == 1, (idea.get("status"), idea.get("reason")))
+    AGAINST = "A group of 30 found that one review fewer doubled its defects."
+    idea, body, kinds = cut_run("A doubted claim.", [
+        {"field": "unproven", "sentence": UNPROVEN, "why": "The pages don't say whose reasoning."},
+        {"field": "against", "sentence": AGAINST, "why": "The page says tripled."}])
+    check("a disputed caveat is kept where it was, with what the check disputed",
+          idea.get("status") == "ready" and body.get("cut") == []
+          and body.get("unproven") == UNPROVEN and body.get("against") == AGAINST
+          and [(d["field"], d["sentence"], d["why"]) for d in body.get("disputed", [])] == [
+              ("unproven", UNPROVEN, "The pages don't say whose reasoning."),
+              ("against", AGAINST, "The page says tripled.")],
+          (idea.get("status"), idea.get("reason"), body.get("disputed")))
+    shown = yt("idea", "show", str(idea["id"])).stdout
+    check("the command shows the dispute beside it",
+          "the last check disputed this sentence under what isn't proven" in shown
+          and "The page says tripled." in shown, shown[-900:])
     scenario(ideas=[{"claim": "An uncut claim.", "hosts": hosts}])
     idea, r = run("--question", str(THIRD))
     check("an idea with nothing cut says so", idea.get("status") == "ready"
-          and (idea.get("body") or {}).get("cut") == [], (idea.get("status"), idea.get("reason")))
+          and (idea.get("body") or {}).get("cut") == []
+          and (idea.get("body") or {}).get("disputed") == [], (idea.get("status"), idea.get("reason")))
     for n, (label, named, word) in enumerate([
         ("in the main claim", [{"field": "claim", "sentence": "An unused claim a.",
                                 "why": "It says all teams."}], "the claim"),
@@ -891,12 +908,8 @@ print("OUT" + json.dumps(out))
                            "why": "Enough is too strong."}], "the title"),
         ("in the bet", [{"field": "bet", "sentence": "both will show a drop",
                          "why": "x"}], "the bet"),
-        ("that empties the argument against it", [
-            {"field": "against", "sentence": "A group of 30 found that one review fewer doubled "
-                                             "its defects.", "why": "It says tripled."}],
-         "the argument against it"),
-        ("that empties what isn't proven", [
-            {"field": "unproven", "sentence": UNPROVEN, "why": "x"}], "what isn't proven"),
+        ("in a caveat, that isn't a whole sentence of it", [
+            {"field": "unproven", "sentence": "is my reasoning", "why": "x"}], "whole sentence"),
         ("that leaves too little evidence", [
             {"field": "evidence", "sentence": "One team saw median time to merge fall from 19 "
                                               "hours to 6 hours.", "why": "x"},

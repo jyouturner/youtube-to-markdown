@@ -281,9 +281,9 @@ fn the_idea(s: &App, idea: &Value, k: &Kit) -> El {
         .child(section(
             k,
             "The best argument against it",
-            col().w_full().gap(10.0).child(para(k, format!("{} {}", st(b, "against"), cited(b, "against_sources")).trim().to_owned())).child(labelled(k, "The reply", st(b, "reply"))),
+            col().w_full().gap(10.0).child(para(k, format!("{} {}", st(b, "against"), cited(b, "against_sources")).trim().to_owned())).child(disputes(b, "against", k)).child(labelled(k, "The reply", st(b, "reply"))),
         ))
-        .child(section(k, "What isn't proven", para(k, st(b, "unproven"))))
+        .child(section(k, "What isn't proven", col().w_full().gap(10.0).child(para(k, st(b, "unproven"))).child(disputes(b, "unproven", k))))
         .child(section(
             k,
             "The bet",
@@ -345,6 +345,26 @@ fn borrowed(link: &Value, k: &Kit) -> El {
 
 /// What the final check thought of the idea as a matter of taste. It never
 /// stops an idea: the reader decides.
+/// Caveats the last check disputed. They stay in the text above; this says
+/// which sentence and what the check thought was wrong with it.
+fn disputes(b: &Value, field: &str, k: &Kit) -> El {
+    let mut c = col().w_full().gap(8.0);
+    if !list(b, "disputed").iter().any(|d| st(d, "field") == field) {
+        return el();
+    }
+    for d in list(b, "disputed").iter().filter(|d| st(d, "field") == field) {
+        c = c.child(
+            card(k)
+                .gap(4.0)
+                .child(text("The check disputed a sentence here").font(k.ty.small_medium).color(k.c.text_muted))
+                .child(para(k, format!("\u{201c}{}\u{201d}", st(d, "sentence"))))
+                .child(labelled(k, "What it disputed", st(d, "why")))
+                .child(small(k, "The sentence was kept, because it is one of the idea's own caveats.").wrap()),
+        );
+    }
+    c
+}
+
 fn checker_note(n: &Value, k: &Kit) -> El {
     let what = match (flag(n, "familiar"), flag(n, "not_worth_saying")) {
         (true, true) => "The check thought this may be familiar already, and may not be worth bringing up.",

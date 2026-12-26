@@ -10980,7 +10980,7 @@ def _idea_reader_note(verdict: dict) -> Optional[dict]:
 
 
 _IDEA_NEVER_CUT = ("title", "claim", "say_it", "bet")
-_IDEA_MUST_REMAIN = ("against", "unproven")   # a cut may never hide a weakness
+_IDEA_NEVER_HIDE = ("against", "unproven")   # a cut may never hide a weakness
 
 
 def _idea_sentences(text: str) -> List[str]:
@@ -10989,16 +10989,19 @@ def _idea_sentences(text: str) -> List[str]:
 
 
 def _idea_cut(idea: dict, problems: List[dict], sources: dict, tested: Optional[dict],
-              ctx: dict) -> Tuple[Optional[dict], List[dict], str]:
+              ctx: dict) -> Tuple[Optional[dict], List[dict], List[dict], str]:
     """The idea with every sentence the last check named taken out, the
-    sentences taken out, and why it can't be done ("" when it can).
+    sentences taken out, the ones kept but disputed, and why it can't be done
+    ("" when it can).
 
     Code cuts and writes nothing: only whole sentences, only the ones named,
-    never from the title, the claim, the line to say aloud or the bet. What is
-    left must still pass every rule code checks, and the argument against the
-    idea and what isn't proven must each still say something."""
+    never from the title, the claim, the line to say aloud or the bet. A named
+    sentence in the argument against the idea or in what isn't proven stays
+    where it is, since those are the idea's own caveats, and is shown with what
+    the check disputed. What is left must still pass every rule code checks."""
     out = json.loads(json.dumps(idea))
     cuts: List[dict] = []
+    disputed: List[dict] = []
 
     def take(text: str, named: str) -> Optional[str]:
         parts, want = _idea_sentences(text), _idea_norm(named)
@@ -11012,12 +11015,15 @@ def _idea_cut(idea: dict, problems: List[dict], sources: dict, tested: Optional[
         field = (re.match(r"[a-z_]+", str(p.get("field") or "").lower()) or [""])[0]
         named = p.get("sentence") or ""
         if field in _IDEA_NEVER_CUT:
-            return None, [], f"the overstatement is in the {field.replace('_', ' ')}, which is the idea itself"
+            return None, [], [], f"the overstatement is in the {field.replace('_', ' ')}, which is the idea itself"
         if not _idea_norm(named):
-            return None, [], f"the check named no sentence to cut ({p.get('why')})"
-        if any(c["field"] == field and _idea_norm(c["sentence"]) == _idea_norm(named) for c in cuts):
+            return None, [], [], f"the check named no sentence to cut ({p.get('why')})"
+        if any(c["field"] == field and _idea_norm(c["sentence"]) == _idea_norm(named)
+               for c in cuts + disputed):
             continue
-        if field in ("changing", "evidence"):
+        if field in _IDEA_NEVER_HIDE:
+            left = out[field] if take(out[field], named) is not None else None
+        elif field in ("changing", "evidence"):
             for row in out[field]:
                 left = take(row["text"], named)
                 if left is not None:
@@ -11026,24 +11032,21 @@ def _idea_cut(idea: dict, problems: List[dict], sources: dict, tested: Optional[
             else:
                 left = None
             out[field] = [r for r in out[field] if r["text"].strip()]
-        elif field in ("against", "reply", "unproven", "said_already"):
+        elif field in ("reply", "said_already"):
             left = take(out[field], named)
             if left is not None:
                 out[field] = left
         else:
             left = None
         if left is None:
-            return None, [], "a sentence the check named isn't a whole sentence of the write-up"
-        cuts.append({"field": field, "sentence": _idea_plain(named, 700),
-                     "why": _idea_plain(p.get("why"), 300)})
-    for field in _IDEA_MUST_REMAIN:
-        if len(out[field].split()) < 6:
-            return None, [], ("cutting would leave nothing under "
-                              + ("the argument against it" if field == "against" else "what isn't proven"))
+            return None, [], [], "a sentence the check named isn't a whole sentence of the write-up"
+        (disputed if field in _IDEA_NEVER_HIDE else cuts).append(
+            {"field": field, "sentence": _idea_plain(named, 700),
+             "why": _idea_plain(p.get("why"), 300)})
     left = _idea_code_problems(out, sources, tested, ctx)
     if left:
-        return None, [], f"the cuts would leave too little: {left[0]['field']}: {left[0]['why']}"
-    return out, cuts, ""
+        return None, [], [], f"the cuts would leave too little: {left[0]['field']}: {left[0]['why']}"
+    return out, cuts, disputed, ""
 
 
 def _idea_clean_idea(idea: dict) -> dict:
@@ -11345,6 +11348,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             return ""
 
         cuts: List[dict] = []
+        disputed: List[dict] = []
         problems, verdict = check(idea)
         reason = flagged(verdict)
         if not reason and problems:
@@ -11361,7 +11365,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             if not reason and problems:
                 # Nothing more is written after the last check: code cuts the
                 # sentences it named, if the idea can stand without them.
-                shorter, cuts, why_not = _idea_cut(idea, problems, sources, tested, ctx)
+                shorter, cuts, disputed, why_not = _idea_cut(idea, problems, sources, tested, ctx)
                 if shorter is None:
                     p = problems[0]
                     reason = (f"After one rewrite a claim still said more than its sources: "
@@ -11381,7 +11385,8 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
                         "sources": backed, "guess": not backed}
             return {"idea": idea, "tested": tested, "lost": lost, "videos": videos[:10],
                     "who_said_it": [n for n in verdict["who_said_it"] if n in sources],
-                    "link": link, "checker_note": _idea_reader_note(verdict), "cut": cuts}
+                    "link": link, "checker_note": _idea_reader_note(verdict), "cut": cuts,
+                    "disputed": disputed}
         lost.append({"claim": c["claim"], "why_lost": reason})
         if not (verdict["same_as_used"] or _idea_same_claim(verdict, sources)
                 or verdict["refuted"]):
@@ -11462,7 +11467,8 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
         body = {**idea, "tested": got["tested"], "question": ctx["question"],
                 "video_titles": got["videos"], "who_said_it": got["who_said_it"],
                 "link": got["link"], "checker_note": got["checker_note"],
-                "cut": got.get("cut") or [], "notes": run.notes}
+                "cut": got.get("cut") or [], "disputed": got.get("disputed") or [],
+                "notes": run.notes}
         with _library_connect() as conn:
             conn.execute("INSERT OR REPLACE INTO idea_bets (idea_id, text, ends_on, confidence, "
                          "result) VALUES (?, ?, ?, ?, 'open')",
@@ -11777,6 +11783,10 @@ def _print_idea(d: dict) -> None:
                   "for saying more than the sources:")
             for c in cut:
                 print(f"  - \"{c['sentence']}\"\n    {c['why']}")
+        for d in b.get("disputed") or []:
+            print("\nKept, but the last check disputed this sentence under "
+                  + ("the argument against it" if d["field"] == "against" else "what isn't proven")
+                  + f":\n  \"{d['sentence']}\"\n  {d['why']}")
         note = b.get("checker_note")
         if note:
             print("\nA note from the check, for you to weigh: "
