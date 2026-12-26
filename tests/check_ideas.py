@@ -317,6 +317,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
                         ["https://hazel.example/post"] if "defects" in user else
                         ["https://ivy.example/post"] if "everybody" in user else
                         ["https://quay.example/post"] if "grocers" in user else
+                        [f"https://{h}/post" for h in S.get("follow_web", [])]
+                        if "same trouble" in user else
                         MAIN + S["also"])
                 used("web_search", {"type": "web_search_tool_result", "content": [
                     {"type": "web_search_result", "url": u + "?utm_source=x",
@@ -369,6 +371,26 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 + ["what went wrong when we cut reviews", "write to me at someone@example.com"],
                 "keywords": ["review steps", "merge time", "small teams",
                              "code review versus tests"]})
+        elif "Choose the one finding most worth following" in system:
+            SEEN.append(("follow", req))
+            n = numbers_by_host(blocks_of(user)[0])
+            host = S.get("follow")
+            answer = json.dumps({
+                "source": n.get(host, 0) if host else 0,
+                "finding": "One team's merges got three times quicker with one review fewer."
+                if host else "",
+                "problem": "A second check that mostly waits costs more than it catches."
+                if host else "",
+                "searches": ["same trouble with a second check", "same trouble in a shop",
+                             "same trouble someone@example.com", "same trouble a fourth time"]
+                if host else [],
+                "none_because": "" if host else "Nothing stood out."})
+        elif "One finding is being followed" in system:
+            SEEN.append(("sort_follow", req))
+            items = blocks_of(user)[0]
+            answer = json.dumps({"picks": [
+                {"id": i["id"], "why": "x", "first_hand": True, "on_topic": True}
+                for host in S.get("follow_picks", []) for i in items if i["site"] == host]})
         elif "Pick up to" in system:
             first = "Pick up to 10" in system
             fresh = "Nothing read so far is recent" in system
@@ -566,7 +588,7 @@ setting(idea_cap_usd=2.0, idea_month_usd=0.10)
 b = y._idea_new_row(q)
 out["month"] = stop(lambda: y.idea_reserve(b, "x", "claude-sonnet-5-6", 0.06))
 out["gate at the month's limit"] = y.idea_gate()
-setting(idea_cap_usd=2.0, idea_month_usd=8.0)
+setting(idea_cap_usd=2.0, idea_month_usd=12.0)
 c = y._idea_new_row(q)
 y.idea_settle(y.idea_reserve(c, "x", "claude-sonnet-5-6", 1.55), 1.55)
 out["leave room"] = [y.idea_reserve(c, "extra", "claude-sonnet-5-6", 0.05, optional=True),
@@ -795,6 +817,69 @@ print("OUT" + json.dumps(out))
     check("two authors on a shared site are two sources",
           "write" in [k for k, _ in SEEN] and "separate" not in idea.get("reason", ""),
           (idea.get("status"), idea.get("reason")))
+
+    print("The second search")
+    spent_to = yt(code="print(y._idea_rows('SELECT MAX(id) AS n FROM idea_spend')[0]['n'] or 0)").stdout.strip()
+    two = ["alder.example", "larch.example"]
+    more = ["maple.example", "oak.example", "quay.example"]
+    scenario(picks=two, follow="alder.example", follow_web=more,
+             follow_picks=["maple.example", "oak.example"],
+             ideas=[{"claim": "A second check is paid for in waiting, in code and elsewhere.",
+                     "hosts": ["alder.example", "maple.example", "oak.example"]}])
+    idea, r = run("--question", str(THIRD))
+    kinds = [k for k, _ in SEEN]
+    b = idea.get("body") or {}
+    f = b.get("followed") or {}
+    notes = b.get("notes") or []
+    check("a recent first-hand finding is followed with a second search",
+          kinds.count("follow") == 1 and "sort_follow" in kinds
+          and kinds.index("follow") < kinds.index("connect"), kinds)
+    asked_web = [q["messages"][0]["content"] for k, q in SEEN if k == "search"]
+    asked_web = [a if isinstance(a, str) else json.dumps(a) for a in asked_web]
+    check("with at most three searches, and nothing private in them",
+          sum("same trouble" in a for a in asked_web) == 3
+          and not any("example.com" in a or "ZEBRA" in a for a in asked_web), asked_web)
+    check("pages of any age it finds count as sources, and the idea goes on to be written",
+          "write" in kinds and "separate" not in idea.get("reason", "") and f.get("added") == 2 and f.get("first_hand") == 2
+          and f.get("source") == 1, (idea.get("status"), idea.get("reason"), f))
+    check("the page says what was followed",
+          any("Followed one finding" in n and "2 more pages, 2 of them first-hand" in n
+              for n in notes), notes)
+    told = {k: q["messages"][0]["content"] for k, q in SEEN if k in ("connect", "think", "follow")}
+    check("the thinking steps are told the finding and its problem",
+          all("A second check that mostly waits" in json.dumps(told.get(k)) for k in ("connect", "think")),
+          list(told))
+    check("the plan for it sees no note and no private field",
+          "ZEBRA" not in json.dumps(told.get("follow")))
+    scenario(picks=two, follow="alder.example", follow_web=more, follow_picks=["quay.example"],
+             ideas=[])
+    idea, r = run("--question", str(THIRD))
+    check("the bar doesn't move: two first-hand pages and one more still aren't an idea's three "
+          "separate recent sources unless thinking finds one",
+          idea.get("status") == "nothing" and (idea.get("body") or {}).get("followed", {}).get("added") == 1
+          and any("Followed one finding" in n for n in (idea.get("body") or {}).get("notes") or []),
+          (idea.get("status"), idea.get("reason"), idea.get("body")))
+    scenario(picks=two, follow="larch.example", follow_web=more, follow_picks=more, ideas=[])
+    idea, r = run("--question", str(THIRD))
+    kinds = [k for k, _ in SEEN]
+    check("an old finding isn't followed",
+          "sort_follow" not in kinds and idea.get("status") == "nothing"
+          and "needs 3" in idea.get("reason", "")
+          and any("No second search" in n for n in (idea.get("body") or {}).get("notes") or []),
+          (kinds, idea.get("reason"), idea.get("body")))
+    scenario(picks=["alder.example", "birch.example", "juniper.example"], follow="juniper.example",
+             follow_web=more, follow_picks=more, ideas=[])
+    idea, r = run("--question", str(THIRD))
+    check("nor one from a page that isn't first-hand",
+          "sort_follow" not in [k for k, _ in SEEN], [k for k, _ in SEEN])
+    settings(idea_cap_usd=0.50)
+    scenario(picks=two, follow="alder.example", follow_web=more, follow_picks=more, ideas=[])
+    idea, r = run("--question", str(THIRD))
+    check("with little money left the second search is skipped, not the writing",
+          "follow" not in [k for k, _ in SEEN], ([k for k, _ in SEEN], idea.get("reason")))
+    settings(idea_cap_usd=2.0)
+    yt(spent_to, code="import sys\nwith y._library_connect() as c:\n"
+       "    c.execute('DELETE FROM idea_spend WHERE id > ?', (int(sys.argv[2]),))")
 
     print("Links to other fields")
     yt("idea", "fields", "--add", "ZEBRA-FIELD two")
@@ -1074,7 +1159,7 @@ print("OUT" + json.dumps(out))
     code, pg = engine.call("/ideas")
     check("the page data", code == 200 and pg["ready"] and pg["choose"]
           and pg["next_question"] is None and "quick look at each of your 2" in pg["choose_line"]
-          and pg["price_line"] == "Usually about $1.35, and never more than $2.00."
+          and pg["price_line"] == "Usually about $1.55, and never more than $2.00."
           and pg["current"] and len(pg["questions"]) == 3 and pg["leaves"], (pg.get("reason"), pg.get("choose_line")))
     rev = engine.call("/snapshot")[1].get("ideas_rev") if engine.call("/snapshot")[0] == 200 else None
     scenario(slow=0.4)
@@ -1145,7 +1230,7 @@ print("OUT" + json.dumps(out))
     check("at the month's limit nothing starts, and the page says when it resets",
           blocked.get("status") == "blocked" and not pg["ready"] and pg["why"] == "blocked"
           and "starts again on" in pg["reason"], (blocked, pg["reason"]))
-    settings(idea_month_usd=8.0)
+    settings(idea_month_usd=12.0)
     r = yt(code="print('EST', y.estimate_video_cost_usd(batched=False))")
     check("a digest's price estimate is the same after ideas have run",
           estimate is not None and r.stdout.strip() == f"EST {estimate}", (estimate, r.stdout))

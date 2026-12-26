@@ -128,7 +128,7 @@ who writes your digests in Settings.
   Find an idea and it researches one of them on the web for a few minutes,
   then shows one idea with its sources, a test and the best argument against
   it, or says it found nothing good enough. Needs an Anthropic key; a run is
-  usually about $1.35 and never more than $2, and it never starts by itself.
+  usually about $1.55 and never more than $2, and it never starts by itself.
 - **Discover** — search YouTube and see the newest videos from your
   subscribed channels, each with a Digest button. Looking around is free.
 - **Subscriptions** — add a YouTube channel (its URL or `@handle`). New videos
@@ -162,7 +162,7 @@ yt2md ask "agent pricing" --sources              # only the passages (free)
 yt2md idea questions --add "a question you keep returning to"
 yt2md idea fields --add "a field you know well"   # private; used to link a question to problems solved elsewhere
 yt2md idea run --dry-run                         # the steps and the most it can cost; calls nothing
-yt2md idea run                                   # research one question on the web (Anthropic key; about $1.35, never over $2)
+yt2md idea run                                   # research one question on the web (Anthropic key; about $1.55, never over $2)
 yt2md idea list                                  # ideas so far, and what you answered
 yt2md digest "https://youtu.be/..." --wait       # ingest (blocking)
 yt2md local recording.mp4                        # ingest your own recording

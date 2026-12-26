@@ -9760,6 +9760,7 @@ IDEA_STEPS = {
     "check":  ("think", "medium", 10000),
     "scout":  ("think", "low", 8000),
     "count":  ("sort", "medium", 4000),
+    "follow": ("think", "low", 6000),
 }
 IDEA_PROGRESS_STEPS = 5      # Search, Read, Think, Challenge, Write
 IDEA_NEEDS_ANSWER = 3        # exit code of a by-hand run that waits for an answer
@@ -9768,8 +9769,13 @@ IDEA_FRESH_DAYS = 45
 # Sites where anyone publishes: there, a source is an author, not the site.
 _IDEA_SHARED_HOSTS = frozenset({"arxiv.org", "dev.to", "medium.com", "github.com", "substack.com",
                                 "news.ycombinator.com", "reddit.com", "buttondown.com"})
-IDEA_TYPICAL_USD = 1.35
-IDEA_LEAST_USD = 0.78        # a run that stops after thinking
+# The second search: one finding from the first round of reading is followed
+# to other people who met the same problem, in any field and of any age.
+IDEA_FOLLOW_SEARCHES = 3
+IDEA_FOLLOW_PAGES = 4
+IDEA_FOLLOW_USD = 0.20       # what it adds: one call, three searches, a choice, four pages
+IDEA_TYPICAL_USD = 1.55
+IDEA_LEAST_USD = 0.98        # a run that stops after thinking
 IDEA_LEAVE_USD = 0.42        # optional work must leave this for writing and checking
 IDEA_SEARCH_FEE_USD = 0.01
 # Choosing the question: every active question gets one small search first,
@@ -9859,6 +9865,30 @@ IDEA_PROMPTS = {
         "first-hand report on the question, written in the last few weeks. Prefer results "
         "over opinions and skip launches and pages that sell something. If none fits, pick "
         "none. Name each pick by its `id`."),
+    # The second search. After the first round of reading, one finding is followed.
+    "follow": (
+        "Below are notes on the pages read so far. Choose the one finding most worth "
+        "following: a result from a first-hand page published on or after the date given, "
+        "that would surprise someone who works on this and that bears on the question. "
+        "Prefer something measured to an opinion. Give that page's number in `source` and "
+        "the finding in `finding`, in one sentence that says no more than the note does.\n\n"
+        "Then say in `problem`, in one or two plain sentences, the problem underneath it, "
+        "in words that someone in another field who had the same problem would recognise: "
+        "no product names, and none of this field's own terms where a plain word will do.\n\n"
+        "Then write three web searches in `searches` that would find other people who met "
+        "that same problem and reported what happened, in any field and of any age: a "
+        "report from years ago is as good as one from last week. Word them the way such a "
+        "person would title their report. At least one must look outside the field of the "
+        "question. Never include a person's name or anything about the reader.\n\n"
+        "If no finding in the notes is first-hand, recent and surprising, set `source` to "
+        "0, leave the rest empty and say why in `none_because`."),
+    "sort_follow": (
+        "One finding is being followed. Pick up to 4 items that most likely hold a "
+        "first-hand report of the same problem: someone met it and says what happened. Any "
+        "field and any age will do; an old report is as good as a new one. Prefer results "
+        "over opinions, and different authors and sites. Spread the picks over different "
+        "fields where you can, with no more than two from one field. Skip launches, lists of tips and "
+        "pages that sell something. If none fits, pick none. Name each pick by its `id`."),
     # Step 6 has no prompt in the plan this was built from; this one follows the sort.
     "sort_link": (
         "An idea rests on what happened in another field. Pick up to 2 items that most "
@@ -9970,6 +10000,13 @@ def _idea_schemas():
     class Scout(BaseModel):
         questions: List[ScoutOne]
 
+    class Follow(BaseModel):
+        source: int
+        finding: str
+        problem: str
+        searches: List[str]
+        none_because: str
+
     class Pick(BaseModel):
         id: int
         why: str
@@ -10069,7 +10106,7 @@ def _idea_schemas():
         worth_saying: bool
         note: str
 
-    return _SN(Plan=Plan, Scout=Scout, Sorted=Sorted, Notes=Notes, Links=Links, Ideas=Ideas, Tested=Tested,
+    return _SN(Plan=Plan, Scout=Scout, Follow=Follow, Sorted=Sorted, Notes=Notes, Links=Links, Ideas=Ideas, Tested=Tested,
                Idea=Idea, Verdict=Verdict)
 
 
@@ -10867,16 +10904,21 @@ def _idea_merge(found: List[dict], more: Optional[List[dict]], kind: str = "") -
 
 
 def _idea_sort(run: _IdeaRun, name: str, prompt: str, lead: str, items: List[dict],
-               most: int) -> List[dict]:
+               most: int, problem: bool = False) -> List[dict]:
     """Have the small model choose what to read; code keeps it to `most`
     pages and two per site, and drops a pick the model itself says is off the
-    subject."""
+    subject. With `problem` the subject is a problem that any field may
+    have met, not the question's own field."""
     items = items[:150]
     listed = [{"id": n, "title": i["title"], "site": _idea_host(i["url"]),
                "date": i.get("date") or i.get("age") or ""} for n, i in enumerate(items, 1)]
-    prompt += (" For each pick say in `why` how it bears on what is asked here, and set "
-               "`on_topic` to whether its title shows that it does. Be strict: a pick that "
-               "is off the subject is dropped.")
+    prompt += ((" For each pick say in `why` how it bears on the problem, and set `on_topic` "
+                "to whether its title shows someone meeting that problem. The field doesn't "
+                "matter: a hospital, a factory or a newsroom with the same problem is on the "
+                "subject. A pick that is about something else is dropped.") if problem else
+               (" For each pick say in `why` how it bears on what is asked here, and set "
+                "`on_topic` to whether its title shows that it does. Be strict: a pick that "
+                "is off the subject is dropped."))
     got = run.must(run.ask("sort", name, system=IDEA_OPENING + prompt,
                            user=f"{lead}\n\nItems:\n{_idea_data(listed)}",
                            schema=_idea_schemas().Sorted), "Choosing what to read")
@@ -11245,7 +11287,7 @@ def _idea_cut(idea: dict, problems: List[dict], sources: dict, tested: Optional[
         if field in _IDEA_NEVER_CUT:
             return None, [], [], f"the overstatement is in the {field.replace('_', ' ')}, which is the idea itself"
         if not _idea_norm(named):
-            return None, [], [], f"the check named no sentence to cut ({p.get('why')})"
+            return None, [], [], "the check named no sentence to cut"
         if any(c["field"] == field and _idea_norm(c["sentence"]) == _idea_norm(named)
                for c in cuts + disputed):
             continue
@@ -11287,6 +11329,63 @@ def _idea_clean_idea(idea: dict) -> dict:
         out[k] = [{"text": _idea_plain(r["text"], 700), "sources": list(dict.fromkeys(r["sources"]))}
                   for r in idea[k]]
     out["against_sources"] = list(dict.fromkeys(idea["against_sources"]))
+    return out
+
+
+def _idea_follow(run: _IdeaRun, sources: dict, asked: str, today_text: str, cutoff,
+                 chosen: List[dict], read_all, known: dict) -> dict:
+    """The second search of a run. Has the model name the one recent
+    first-hand finding most worth following and the problem it shows, searches
+    for others who met that problem, and reads a few of them into `sources`.
+    Code checks that the finding's page is first-hand and recent; if it isn't,
+    or there is no room under the limit, nothing more is read. Returns what
+    was followed, with `told`: the lines the thinking steps are given."""
+    import datetime
+    S = _idea_schemas()
+    out = {"finding": "", "problem": "", "source": 0, "added": 0, "first_hand": 0, "told": ""}
+    run.step(2, "Following the most striking finding")
+    got = run.ask(
+        "follow", "follow", system=IDEA_OPENING + IDEA_PROMPTS["follow"], schema=S.Follow,
+        optional=True,
+        user=(f"{asked}\nToday: {today_text}\n"
+              f"A recent page is one published on or after {cutoff.isoformat()}.\n\n"
+              f"Notes on the pages read:\n{_idea_data([_idea_note(s) for s in sources.values()])}"
+              f"\n\nClaims already used or rejected, so not worth following again:\n"
+              f"{_idea_data(known)}"))
+    if got is None:
+        return out
+    if got["why"]:
+        run.notes.append("The second search was skipped: its plan couldn't be read.")
+        return out
+    plan = got["answer"]
+    src = sources.get(plan["source"])
+    finding, problem = _idea_plain(plan["finding"], 400), _idea_plain(plan["problem"], 400)
+    if (not src or not finding or not problem or not src["first_hand"]
+            or (_idea_date(src["published"]) or datetime.date.min) < cutoff):
+        run.notes.append("No second search was made: no recent first-hand finding stood out "
+                         "enough to follow.")
+        return out
+    out.update(finding=finding, problem=problem, source=src["n"])
+    out["told"] = (f"One finding was followed with a second search, from source {src['n']}: "
+                   f"{finding}\nThe problem it shows: {problem}\n")
+    tried = {i["url"] for i in chosen}
+    more: List[dict] = []
+    for q in [q for q in map(_idea_query, plan["searches"]) if q][:IDEA_FOLLOW_SEARCHES]:
+        _idea_merge(more, _idea_search_web(run, q, optional=True))
+    # Only what this search found: offered the first round's unread titles
+    # too, the choice went back to the question's own field.
+    more = [i for i in more if i["url"] not in tried]
+    picks = _idea_sort(run, "sort", IDEA_PROMPTS["sort_follow"],
+                       f"The finding: {finding}\nThe problem it shows: {problem}",
+                       more, IDEA_FOLLOW_PAGES, problem=True) if more else []
+    before = set(sources)
+    read_all(picks, 2, True, f"\nA problem to take notes on too, in any field: {problem}")
+    chosen.extend(picks)
+    new = [sources[n] for n in sources if n not in before]
+    out.update(added=len(new), first_hand=sum(1 for s in new if s["first_hand"]))
+    run.notes.append(
+        f"Followed one finding with a second search: {finding} It read {len(new)} more "
+        f"page{'' if len(new) == 1 else 's'}, {out['first_hand']} of them first-hand.")
     return out
 
 
@@ -11373,10 +11472,10 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     # 4. Read, one page per call.
     sources: dict = {}
 
-    def read_all(items: List[dict], step: int, optional: bool) -> None:
+    def read_all(items: List[dict], step: int, optional: bool, looking_for: str = "") -> None:
         for i, item in enumerate(items, 1):
             run.step(step, f"Reading {i} of {len(items)}")
-            src = _idea_read(run, item, question, today, optional=optional)
+            src = _idea_read(run, item, question + looking_for, today, optional=optional)
             if src is None:
                 break   # no room left for optional reading
             if not src["skipped_why"]:
@@ -11411,6 +11510,14 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             raise _IdeaStop("nothing", (
                 f"None of the first-hand reports read was dated in the last {IDEA_FRESH_DAYS} "
                 "days, and an idea needs one that recent."))
+
+    # The second search. The first one was planned before anything was read.
+    # Now one recent finding is followed to others who met the same problem,
+    # whatever their field and however long ago. It is optional work: it is
+    # skipped when it would leave too little for writing and checking.
+    followed = _idea_follow(run, sources, asked, ctx["today"], cutoff, chosen,
+                            read_all, known)
+    run.followed = {k: v for k, v in followed.items() if k != "told"} if followed["finding"] else {}
     first = [s for s in sources.values() if s["first_hand"]]
     if len(first) < ctx["need_sources"]:
         raise _IdeaStop("nothing", (
@@ -11426,7 +11533,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     links = []
     for l in run.must(run.ask(
             "connect", "connect", system=IDEA_OPENING + IDEA_PROMPTS["connect"], schema=S.Links,
-            user=(f"Question: {question}\nToday: {ctx['today']}\n\n"
+            user=(f"Question: {question}\nToday: {ctx['today']}\n" + followed["told"] + "\n"
                   f"Fields the reader knows:\n{_idea_data(ctx.get('fields') or [])}\n\n"
                   f"Notes on the pages read:\n{notes}\n\n"
                   f"Claims already used or rejected:\n{_idea_data(known)}")),
@@ -11443,6 +11550,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
               f"at least one of them published on or after {cutoff.isoformat()}."
               + ("\nWrite four searches for someone who has already said it, not two."
                  if ctx["more_said"] else "")
+              + ("\n" + followed["told"].rstrip() if followed["told"] else "")
               + f"\n\nNotes on the pages read:\n{notes}"
               f"\n\nRough connections to other fields:\n{_idea_data(links)}"
               f"\n\nClaims already used or rejected:\n{_idea_data(known)}"
@@ -11608,8 +11716,9 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
                 if shorter is None:
                     p = problems[0]
                     reason = (f"After one rewrite a claim still said more than its sources: "
-                              f"{p['why']}" + (f" (\"{p['sentence'][:140]}\")" if p["sentence"] else "")
-                              + f" It couldn't simply be cut: {why_not}.")
+                              f"{str(p['why']).rstrip('. ')}"
+                              + (f" (\"{p['sentence'][:140]}\")" if p["sentence"] else "")
+                              + f". It couldn't simply be cut: {why_not}.")
                     lost.append({"claim": c["claim"], "why_lost": reason})
                     break   # the bar isn't lowered, and a rewrite isn't tried twice
                 idea = shorter
@@ -11696,6 +11805,7 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
     elif question_id:
         raise ValueError("The idea's question is gone.")
     lost: List[dict] = []
+    run = None
     try:
         backend = None
         if not replay:
@@ -11716,7 +11826,7 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
                 "video_titles": got["videos"], "who_said_it": got["who_said_it"],
                 "link": got["link"], "checker_note": got["checker_note"],
                 "cut": got.get("cut") or [], "disputed": got.get("disputed") or [],
-                "notes": run.notes}
+                "notes": run.notes, "followed": getattr(run, "followed", {})}
         with _library_connect() as conn:
             conn.execute("INSERT OR REPLACE INTO idea_bets (idea_id, text, ends_on, confidence, "
                          "result) VALUES (?, ?, ?, ?, 'open')",
@@ -11731,8 +11841,13 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
         body = {"closest": e.closest, "question": ctx.get("question") or ""}
         if getattr(e, "counts", None):
             body["counts"] = e.counts
-        if ctx.get("chosen_note"):   # why this question, even when it found nothing
+        # Why this question, and what was followed, even when it found nothing.
+        if run is not None and run.notes:
+            body["notes"] = list(run.notes)
+        elif ctx.get("chosen_note"):
             body["notes"] = [ctx["chosen_note"]]
+        if getattr(run, "followed", None):
+            body["followed"] = run.followed
         _idea_finish(idea_id, e.status, reason=e.reason, body=body,
                      lost=getattr(e, "lost", None))
     except (LLMError, RuntimeError, OSError) as e:
@@ -12047,6 +12162,9 @@ def idea_dry_run(question_id: Optional[int] = None) -> dict:
                   "Choose up to 10 pages to read (1 call)",
                   "Read them, one page per call",
                   "If none is recent: web search 2 more, up to 4 more pages",
+                  "Follow the most striking recent finding to others who met the same problem, "
+                  f"in any field and of any age (1 call, web search {IDEA_FOLLOW_SEARCHES}, "
+                  f"up to {IDEA_FOLLOW_PAGES} more pages; about ${IDEA_FOLLOW_USD:.2f})",
                   "List links to problems solved in other fields (1 call)",
                   "Choose the idea (1 call)",
                   "Look for who disagrees and who said it already: web 4, Hacker News 2, "

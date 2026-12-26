@@ -271,8 +271,8 @@ fn pretend_ideas(s: &mut App, why: &str, reason: &str, running: &str, current: &
     start(s);
     s.route = Route::Ideas;
     let text = format!(
-        r#"{{"ready":{ready},"why":"{why}","reason":"{reason}","cap_usd":2.0,"month_cap_usd":8.0,"month_spent_usd":2.43,"typical_usd":1.35,
-        "price_line":"Usually about $1.35, and never more than $2.00.","questions":{questions},"next_question":1,"ask_pause":null,
+        r#"{{"ready":{ready},"why":"{why}","reason":"{reason}","cap_usd":2.0,"month_cap_usd":8.0,"month_spent_usd":2.43,"typical_usd":1.55,
+        "price_line":"Usually about $1.55, and never more than $2.00.","questions":{questions},"next_question":1,"ask_pause":null,
         "running":{running},"current":{current},"ideas":{ideas},"bets":{bets},
         "answers":[{{"key":"bring_up","label":"I'd bring it up"}},{{"key":"not_mine","label":"Good, not my topic"}},{{"key":"obvious","label":"Too obvious"}},{{"key":"unconvinced","label":"Not convinced"}}],
         "leaves":"What leaves this computer: your questions, the fields you know, the notes and your answers go to Anthropic. Search words go to Hacker News, arXiv and Anthropic's web search.",
