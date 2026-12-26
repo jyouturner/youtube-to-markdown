@@ -130,18 +130,25 @@ fn start_here(s: &App, k: &Kit) -> El {
 fn next_up(s: &App, k: &Kit, last: Option<&Value>) -> El {
     let i = &s.ideas;
     let p = &i.page;
-    let Some(q) = i.next_question() else { return el() };
+    let chooses = i.chooses();
+    let q = i.next_question();
+    if q.is_none() && !chooses {
+        return el();
+    }
     let label = match last {
         _ if i.starting => "Starting…",
         _ => "Find an idea",
     };
-    let mut c = card(k).child(small(k, "Next question")).child(text(st(q, "text").to_owned()).font(title_font(k, 18.0)).color(k.c.text_base).wrap());
-    if !st(q, "why").is_empty() {
-        c = c.child(note(k, st(q, "why")));
+    let title = q.map_or("Ideas will choose the question", |q| st(q, "text"));
+    let why = q.map_or(st(p, "choose_line"), |q| st(q, "why"));
+    let mut c = card(k).child(small(k, "Next question")).child(text(title.to_owned()).font(title_font(k, 18.0)).color(k.c.text_base).wrap());
+    if !why.is_empty() {
+        c = c.child(note(k, why));
     }
     let mut press = buttons().child(button(k, "idea-find", label, ButtonVariant::Contrast, |s, _| s.find_idea()));
     if i.active().len() > 1 {
-        press = press.child(button(k, "idea-other", "Another question", ButtonVariant::Ghost, |s, _| s.another_question()));
+        let other = if chooses { "Pick one myself" } else { "Another question" };
+        press = press.child(button(k, "idea-other", other, ButtonVariant::Ghost, |s, _| s.another_question()));
     }
     let month = format!("{} {} of {} used this month.", st(p, "price_line"), usd(num(p, "month_spent_usd")), usd(num(p, "month_cap_usd")));
     c.child(press).child(small(k, month).wrap())
@@ -181,6 +188,9 @@ fn no_idea(idea: &Value, k: &Kit, again: Option<&str>) -> El {
         }
         if !st(idea, "reason").is_empty() {
             c = c.child(labelled(k, "Why it fell short", st(idea, "reason")));
+        }
+        for n in strings(part(idea, "body"), "notes") {
+            c = c.child(small(k, n).wrap());
         }
         return c.child(small(k, cost));
     }

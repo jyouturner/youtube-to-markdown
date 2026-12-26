@@ -248,6 +248,13 @@ class Stub(http.server.BaseHTTPRequestHandler):
             FREE.append(("hn", q))
             recent = "created_at_i>" in q.get("numericFilters", "") and int(
                 q["numericFilters"].split("created_at_i>")[1].split(",")[0]) > time.time() - 200 * 86400
+            first_look = re.match(r"kw(\d+)([ab])$", q.get("query", ""))
+            if first_look:   # the choice of question: one made-up keyword per question
+                urls = S.get("choose", {}).get(int(first_look.group(1)), [])
+                return self.send({"hits": [
+                    {"objectID": str(300 + i), "title": PAGES[url]["title"], "url": url,
+                     "created_at_i": PAGES[url]["stamp"], "points": 9}
+                    for i, url in enumerate(urls)] if first_look.group(2) == "a" else []})
             if S.get("hn_thin") and q.get("query") and recent:
                 return self.send({"hits": []})
             if q.get("tags") == "comment":
@@ -305,13 +312,16 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 used("web_search", {"type": "web_search_tool_result", "content": {
                     "type": "web_search_tool_result_error", "error_code": "too_many_requests"}})
             else:
-                urls = (["https://hazel.example/post"] if "defects" in user else
+                first_look = re.search(r"first look q(\d+)", user)
+                urls = (S.get("choose_web", {}).get(int(first_look.group(1)), []) if first_look else
+                        ["https://hazel.example/post"] if "defects" in user else
                         ["https://ivy.example/post"] if "everybody" in user else
                         ["https://quay.example/post"] if "grocers" in user else
                         MAIN + S["also"])
                 used("web_search", {"type": "web_search_tool_result", "content": [
                     {"type": "web_search_result", "url": u + "?utm_source=x",
-                     "title": PAGES[u]["title"], "encrypted_content": "x", "page_age": "recent"}
+                     "title": PAGES[u]["title"], "encrypted_content": "x",
+                     "page_age": "3 days ago" if first_look else "recent"}
                     for u in urls]})
                 searches = 1
             answer = "done"
@@ -338,6 +348,19 @@ class Stub(http.server.BaseHTTPRequestHandler):
                                  "shows": "Merges were about 3.17 times quicker at one team.",
                                  "does_not_show": "Anything about defects.", "made_up": "",
                                  "numbers": ["3.17"]})
+        elif "each by itself" in system:
+            SEEN.append(("scout", req))
+            answer = json.dumps({"questions": [
+                {"id": q["id"], "about": f"What question {q['id']} asks.",
+                 "web": f"first look q{q['id']} we measured",
+                 "keywords": [f"kw{q['id']}a", f"kw{q['id']}b"]}
+                for q in blocks_of(user)[0]]})
+        elif "Every item below was published in the last few weeks" in system:
+            SEEN.append(("count", req))
+            answer = json.dumps({"picks": [
+                {"id": i["id"], "why": "x", "on_topic": i["site"] not in S["off_topic"],
+                 "first_hand": i["site"] not in S.get("second_hand", ["arxiv.org"])}
+                for i in blocks_of(user)[0]]})
         elif "write searches that would find" in system:
             SEEN.append(("plan", req))
             answer = json.dumps({
@@ -1049,9 +1072,10 @@ print("OUT" + json.dumps(out))
     print("The app's engine")
     engine = Engine(env)
     code, pg = engine.call("/ideas")
-    check("the page data", code == 200 and pg["ready"] and pg["next_question"]
+    check("the page data", code == 200 and pg["ready"] and pg["choose"]
+          and pg["next_question"] is None and "quick look at each of your 2" in pg["choose_line"]
           and pg["price_line"] == "Usually about $1.35, and never more than $2.00."
-          and pg["current"] and len(pg["questions"]) == 3 and pg["leaves"], pg.get("reason"))
+          and pg["current"] and len(pg["questions"]) == 3 and pg["leaves"], (pg.get("reason"), pg.get("choose_line")))
     rev = engine.call("/snapshot")[1].get("ideas_rev") if engine.call("/snapshot")[0] == 200 else None
     scenario(slow=0.4)
     started = engine.call("/ideas/run", {"question_id": THIRD})[1]
@@ -1125,6 +1149,115 @@ print("OUT" + json.dumps(out))
     r = yt(code="print('EST', y.estimate_video_cost_usd(batched=False))")
     check("a digest's price estimate is the same after ideas have run",
           estimate is not None and r.stdout.strip() == f"EST {estimate}", (estimate, r.stdout))
+
+    print("Choosing the question")
+    settings(idea_month_usd=100.0)
+    for q in json.loads(yt("idea", "questions", "--json").stdout):
+        if q["status"] == "active":
+            yt("idea", "questions", "--pause", str(q["id"]))
+    NOTE = "ZEBRA-NOTE something only the notebook knows"
+    r = yt(code=f"""
+import json
+print(json.dumps([y.save_idea_question(text=t, why={NOTE!r})["id"] for t in (
+    "An invented question about build caches?", "An invented question about on-call rotas?",
+    "An invented question about design documents?")]))""")
+    QA, QB, QC = json.loads(r.stdout.strip().splitlines()[-1])
+    TEXT = {q["id"]: q["text"] for q in json.loads(yt("idea", "questions", "--json").stdout)}
+    url = lambda *hosts: [f"https://{h}/post" for h in hosts]
+    three = ["alder.example", "birch.example", "cedar.example"]
+    said = lambda r, n, q: f"[idea] {n} recent first-hand: {TEXT[q]}" in r.stderr
+
+    scenario()
+    r = yt("idea", "run", "--dry-run")
+    check("a dry run says what choosing adds", "Choosing the question adds about $0.0" in r.stdout
+          and "the one of your 3 questions" in r.stdout and not SEEN, r.stdout)
+    scenario(picks=three, ideas=[{"claim": "A ninth claim.", "hosts": three}],
+             choose={QA: url("alder.example"), QB: url(*three), QC: url("alder.example")},
+             choose_web={QC: url("oak.example")})
+    idea, r = run()
+    kinds = [k for k, _ in SEEN]
+    check("with no question given, the one with the most recent first-hand reports is researched",
+          idea.get("question") == TEXT[QB] and said(r, 1, QA) and said(r, 3, QB) and said(r, 2, QC),
+          (idea.get("question"), r.stderr[-600:]))
+    check("after one plan for all, one web search and one count per question",
+          kinds.count("scout") == 1 and kinds.count("count") == 3
+          and kinds.index("plan") > max(i for i, k in enumerate(kinds) if k == "count"), kinds)
+    check("the idea says why this question", any(
+        "Chosen out of 3 questions" in n and "3, and the next had 2" in n
+        for n in (idea.get("body") or {}).get("notes") or []), (idea.get("body") or {}).get("notes"))
+    counts = [json.dumps(q) for k, q in SEEN if k == "count"]
+    first = [json.dumps(q) for k, q in SEEN[:max(i for i, k in enumerate(kinds) if k == "count") + 1]]
+    check("each count sees one question only, and no call carries a note",
+          all(sum(t in c for t in TEXT.values()) == 1 for c in counts)
+          and not any(NOTE in c for c in first), counts[:1])
+    r2 = yt(code=f"""
+rows = y._idea_rows("SELECT stage, reserved_usd FROM idea_spend WHERE idea_id = ?", ({idea.get('id')},))
+print("STAGES", sorted({{r["stage"] for r in rows}}))""")
+    check("its cost is counted in the same run", "'count'" in r2.stdout and "'scout'" in r2.stdout
+          and "'plan'" in r2.stdout, r2.stdout)
+
+    scenario(picks=three, ideas=[{"claim": "A tenth claim.", "hosts": three}],
+             choose={QA: url("alder.example"), QB: url(*three), QC: url("alder.example", "birch.example")})
+    idea, r = run()
+    check("pages already read for a question don't count for it again",
+          idea.get("question") == TEXT[QC] and said(r, 0, QB) and said(r, 2, QC),
+          (idea.get("question"), r.stderr[-600:]))
+
+    late = ["fir.example", "gum.example"]
+    scenario(picks=late, ideas=[{"claim": "An eleventh claim.", "hosts": late}],
+             off_topic=["ivy.example"], second_hand=["arxiv.org", "juniper.example"],
+             choose={QA: url(*late), QC: url("larch.example"),
+                     QB: url("dogwood.example", "elm.example", "larch.example", "ivy.example",
+                             "juniper.example")})
+    idea, r = run()
+    check("old, off the subject and second-hand results aren't counted",
+          said(r, 2, QB) and said(r, 0, QC), r.stderr[-600:])
+    check("a tie goes to the question that has waited longest", idea.get("question") == TEXT[QA],
+          idea.get("question"))
+
+    scenario(picks=["dogwood.example", "elm.example"], ideas=[],
+             choose={QC: url("dogwood.example", "elm.example")})
+    idea, r = run()
+    check("a chosen question that leads to no idea still says why it was chosen",
+          idea.get("status") == "nothing" and idea.get("question") == TEXT[QC]
+          and any("Chosen out of 3 questions" in n
+                  for n in (idea.get("body") or {}).get("notes") or []),
+          (idea.get("status"), idea.get("reason"), r.stderr[-700:]))
+
+    scenario(choose={QA: url("dogwood.example")})
+    idea, r = run()
+    kinds = [k for k, _ in SEEN]
+    check("when no question has enough, it says so and researches nothing",
+          idea.get("status") == "nothing" and idea.get("reason", "").startswith(
+              "None of your 3 questions has enough recent first-hand reports")
+          and "the most was 1" in idea["reason"] and "plan" not in kinds and "page" not in kinds
+          and len((idea.get("body") or {}).get("counts") or []) == 3,
+          (idea.get("status"), idea.get("reason"), kinds))
+    listing = json.loads(yt("idea", "list", "--json").stdout)
+    check("and the list still reads", any(i.get("id") == idea.get("id") for i in listing["ideas"]),
+          list(listing))
+
+    scenario(picks=three, ideas=[{"claim": "A twelfth claim.", "hosts": three}])
+    idea, r = run("--question", str(QC))
+    check("a question picked by hand skips the choice",
+          idea.get("question") == TEXT[QC] and "scout" not in [k for k, _ in SEEN],
+          [k for k, _ in SEEN][:4])
+
+    pg = engine.call("/ideas")[1]
+    check("the page says it will choose", pg["choose"] and pg["next_question"] is None
+          and "each of your 3 questions" in pg["choose_line"] and "$0.0" in pg["choose_line"],
+          pg.get("choose_line"))
+    scenario(picks=late, ideas=[{"claim": "A thirteenth claim.", "hosts": late}],
+             choose={QB: url("dogwood.example", "elm.example")})
+    started = engine.call("/ideas/run", {})[1]
+    deadline = time.time() + 60
+    while time.time() < deadline and engine.call("/ideas")[1]["running"]:
+        time.sleep(0.3)
+    pg = engine.call("/ideas")[1]
+    job = engine.call(f"/jobs/{started.get('job')}")[1]
+    check("a press without a question chooses one, and the job takes its name",
+          started.get("status") == "started" and (pg["current"] or {}).get("question") == TEXT[QB]
+          and job.get("title") == TEXT[QB], (started, job.get("title")))
 except Exception as err:
     import traceback
     traceback.print_exc()

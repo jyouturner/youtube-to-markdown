@@ -9758,6 +9758,8 @@ IDEA_STEPS = {
     "test":   ("think", "medium", 10000),
     "write":  ("think", "medium", 16000),
     "check":  ("think", "medium", 10000),
+    "scout":  ("think", "low", 8000),
+    "count":  ("sort", "medium", 4000),
 }
 IDEA_PROGRESS_STEPS = 5      # Search, Read, Think, Challenge, Write
 IDEA_NEEDS_ANSWER = 3        # exit code of a by-hand run that waits for an answer
@@ -9770,6 +9772,11 @@ IDEA_TYPICAL_USD = 1.35
 IDEA_LEAST_USD = 0.78        # a run that stops after thinking
 IDEA_LEAVE_USD = 0.42        # optional work must leave this for writing and checking
 IDEA_SEARCH_FEE_USD = 0.01
+# Choosing the question: every active question gets one small search first,
+# and the one with the most recent first-hand reports is researched.
+IDEA_CHOOSE_ENOUGH = 2       # fewer recent reports than this and no question is researched
+IDEA_CHOOSE_MOST = 12        # questions looked at in one run, longest-waiting first
+IDEA_CHOOSE_USD_EACH = 0.015  # what looking at one question adds: a web search and a count
 IDEA_ANSWERS = {
     "bring_up": "I'd bring it up",
     "not_mine": "Good, not my topic",
@@ -9812,6 +9819,32 @@ IDEA_PROMPTS = {
         "for the same findings. They are not the subject, and they don't show what this "
         "question is about."),
     "search": "Search the web once for exactly the text given, then answer \"done\".",
+    # Before a question is chosen: one small search for each, to see which has news.
+    "scout": (
+        "Below are questions from one reader's notebook, each with an `id`. Answer for "
+        "every one, each by itself: nothing from one question goes into another's "
+        "searches.\n\n"
+        "First say in `about`, in one plain sentence, what the question asks: the thing a "
+        "good answer would be about. If the question is abstract, name what someone would "
+        "have to measure, count or watch to answer it. Don't narrow it to a subject the "
+        "question doesn't name.\n\n"
+        "Then give `web`: one web search that would find people who built, measured or ran "
+        "something in the last few weeks and reported what happened, on exactly that. Word "
+        "it the way such a person would title a post (\"we measured\", \"I counted\", "
+        "\"what happened when\"). Avoid product launches and news. And give `keywords`: "
+        "two, of one or two words each: the plain names of the subject, as the title of a "
+        "post or a paper about it would carry them (\"code review\", \"flaky tests\"). "
+        "They go to title searches where every word must match. Never include a person's "
+        "name or anything about the reader."),
+    "count": (
+        "Every item below was published in the last few weeks. Pick each one whose title "
+        "shows a first-hand report that helps answer the question: someone built, measured "
+        "or ran something and says what happened. An item on another subject is not a "
+        "pick, however good it is. Skip news, opinions, launches, lists of tips and pages "
+        "that sell something. Picking none is right when none fits. Name each pick by its "
+        "`id`, say in `why` how it bears on what is asked, and set `on_topic` to whether "
+        "its title shows that it does and `first_hand` to whether it reads as the author's "
+        "own work. Be strict: only a pick that is both is counted."),
     "sort": (
         "Pick up to 10 items that most likely hold a first-hand report that helps answer "
         "the question. An item on another subject is not a pick, however good or first-hand "
@@ -9928,6 +9961,15 @@ def _idea_schemas():
         web: List[str]
         keywords: List[str]
 
+    class ScoutOne(BaseModel):
+        id: int
+        about: str
+        web: str
+        keywords: List[str]
+
+    class Scout(BaseModel):
+        questions: List[ScoutOne]
+
     class Pick(BaseModel):
         id: int
         why: str
@@ -10027,7 +10069,7 @@ def _idea_schemas():
         worth_saying: bool
         note: str
 
-    return _SN(Plan=Plan, Sorted=Sorted, Notes=Notes, Links=Links, Ideas=Ideas, Tested=Tested,
+    return _SN(Plan=Plan, Scout=Scout, Sorted=Sorted, Notes=Notes, Links=Links, Ideas=Ideas, Tested=Tested,
                Idea=Idea, Verdict=Verdict)
 
 
@@ -10151,6 +10193,30 @@ def _idea_date(text) -> Optional["datetime.date"]:
     import datetime
     try:
         return datetime.date.fromisoformat(str(text or "")[:10])
+    except ValueError:
+        return None
+
+
+def _idea_item_date(item: dict, today) -> Optional["datetime.date"]:
+    """When a search result was published, as far as the result itself says:
+    its date, its age ("12 days ago"), or a date in its address. None when
+    nothing says, and then it can't be counted as recent."""
+    import datetime
+    day = _idea_date(item.get("date"))
+    if day:
+        return day
+    m = re.match(r"\s*(\d+)\s+(hour|day|week|month|year)s?\s+ago", str(item.get("age") or ""))
+    if m:
+        each = {"hour": 0, "day": 1, "week": 7, "month": 31, "year": 366}[m.group(2)]
+        return today - datetime.timedelta(days=int(m.group(1)) * each)
+    url = str(item.get("url") or "")
+    m = re.search(r"arxiv\.org/(?:abs|pdf|html)/(\d\d)(\d\d)\.\d{4,5}", url)
+    found = (2000 + int(m.group(1)), int(m.group(2)), 1) if m else None
+    if not found:
+        m = re.search(r"/(20\d\d)/(\d\d)(?:/(\d\d))?/", url)
+        found = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 1)) if m else None
+    try:   # a month alone counts as its first day, so it is never taken as newer than it is
+        return datetime.date(*found) if found else None
     except ValueError:
         return None
 
@@ -10831,6 +10897,93 @@ def _idea_sort(run: _IdeaRun, name: str, prompt: str, lead: str, items: List[dic
     return chosen
 
 
+def _idea_choose(run: _IdeaRun, questions: List[dict], today, read_before: dict) -> dict:
+    """Look at every question with one small search and say which has the most
+    recent first-hand reports. Returns {"question", "found", "counts", "note"};
+    raises _IdeaStop when none has enough. The words "recent" (a date the
+    result itself carries), "new" (not read for this question before) and the
+    count are decided here; the model only says which titles are first-hand
+    and on the subject."""
+    import datetime
+    import time as _t
+    S = _idea_schemas()
+    cutoff = today - datetime.timedelta(days=IDEA_FRESH_DAYS)
+    since = int(datetime.datetime.combine(cutoff, datetime.time()).timestamp())
+    questions = questions[:IDEA_CHOOSE_MOST]
+    run.step(1, f"Looking at {len(questions)} questions for recent reports")
+    plan = run.must(run.ask(
+        "scout", "scout", system=IDEA_OPENING + IDEA_PROMPTS["scout"], schema=S.Scout,
+        user=f"Today: {today.isoformat()}\n\nQuestions:\n"
+             + _idea_data([{"id": q["id"], "question": q["text"]} for q in questions])),
+        "Planning the first look")
+    planned = {p["id"]: p for p in plan["questions"]}
+    counts, papers_asked = [], 0
+    best, best_n = None, -1
+    for q in questions:
+        p = planned.get(q["id"]) or {}
+        about = _idea_plain(p.get("about"), 300)
+        found: List[dict] = []
+        keywords = [k for k in map(_idea_query, p.get("keywords") or []) if k][:2]
+        for k in keywords:
+            _idea_merge(found, run.free(
+                "hn", {"search": k, "kind": "recent stories"},
+                lambda k=k: _hn_search(" ".join(_idea_search_words(k)), since, titles=True)))
+        if keywords:
+            def papers(k=keywords[0], wait=bool(papers_asked)):
+                if wait and not os.environ.get("YT2MD_IDEAS_BASE"):
+                    _t.sleep(3)   # arXiv asks for no more than one request every three seconds
+                return _arxiv_search(k)
+            papers_asked += 1
+            _idea_merge(found, run.free("arxiv", {"search": keywords[0]}, papers))
+        web = _idea_query(p.get("web"))
+        if web:
+            _idea_merge(found, _idea_search_web(run, web))
+        old = read_before.get(q["id"]) or set()
+        recent = [i for i in found if i["url"] not in old
+                  and (_idea_item_date(i, today) or datetime.date.min) >= cutoff][:60]
+        n = 0
+        if recent:
+            listed = [{"id": k, "title": i["title"], "site": _idea_host(i["url"])}
+                      for k, i in enumerate(recent, 1)]
+            got = run.must(run.ask(
+                "count", "count", system=IDEA_OPENING + IDEA_PROMPTS["count"], schema=S.Sorted,
+                user=f"Question: {q['text']}" + (f"\nWhat it asks: {about}" if about else "")
+                     + f"\n\nItems:\n{_idea_data(listed)}"), "Counting recent reports")
+            seen, per_host = set(), {}
+            for pick in got["picks"]:
+                k = pick["id"]
+                if not 1 <= k <= len(recent) or k in seen:
+                    continue
+                if not (pick.get("on_topic") and pick.get("first_hand")):
+                    continue
+                seen.add(k)
+                host = _idea_host(recent[k - 1]["url"])
+                if host not in _IDEA_SHARED_HOSTS and per_host.get(host, 0) >= 2:
+                    continue   # a third page from one site isn't a third report
+                per_host[host] = per_host.get(host, 0) + 1
+                n += 1
+        counts.append({"question_id": q["id"], "question": q["text"], "recent": n,
+                       "dated": len(recent), "found": len(found)})
+        run.log(f"[idea] {n} recent first-hand: {q['text']}")
+        if n > best_n:   # a tie stays with the question that has waited longer
+            best, best_n = {"question": q, "found": found}, n
+    top = max((c["recent"] for c in counts), default=0)
+    if top < IDEA_CHOOSE_ENOUGH:
+        closest = next((c["question"] for c in counts if c["recent"] == top), "")
+        e = _IdeaStop("nothing", (
+            f"None of your {len(counts)} questions has enough recent first-hand reports "
+            f"just now: a question needs {IDEA_CHOOSE_ENOUGH}, and the most was {top}"
+            + (f", for \"{closest}\"" if top else "") + ". Nothing was researched. You can "
+            "still pick a question yourself."))
+        e.counts = counts
+        raise e
+    others = sorted((c["recent"] for c in counts if c["question_id"] != best["question"]["id"]),
+                    reverse=True)
+    note = (f"Chosen out of {len(counts)} questions because it had the most recent first-hand "
+            f"reports: {top}" + (f", and the next had {others[0]}." if others else "."))
+    return {**best, "counts": counts, "note": note}
+
+
 def _idea_read(run: _IdeaRun, item: dict, question: str, today, *,
                optional: bool = False) -> Optional[dict]:
     """Read one page and keep notes on it. Returns a source: used when its
@@ -11204,6 +11357,9 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
                         "so there was nothing to read. Try again later.")
     for name in sorted(down):
         run.notes.append(f"{name} didn't answer, so this run went without it.")
+    _idea_merge(found, ctx.get("seed"))   # what choosing the question already turned up
+    if ctx.get("chosen_note"):
+        run.notes.append(ctx["chosen_note"])
     if not found:
         raise _IdeaStop("nothing", "The searches found nothing to read.")
 
@@ -11526,16 +11682,18 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
     rows = _idea_rows("SELECT * FROM ideas WHERE id = ?", (idea_id,))
     if not rows or rows[0]["status"] != "running":
         raise ValueError(f"Idea {idea_id} isn't waiting to be run.")
-    question = _idea_rows("SELECT * FROM idea_questions WHERE id = ?", (rows[0]["question_id"],))
+    question_id = rows[0]["question_id"]
+    question = _idea_rows("SELECT * FROM idea_questions WHERE id = ?", (question_id,))
     folder = Path(replay) if replay else idea_run_dir(idea_id)
     folder.mkdir(parents=True, exist_ok=True)
     saved = folder / "question.json"
+    ctx: dict = {}
     if saved.exists():
         ctx = json.loads(saved.read_text())
     elif question:
         ctx = _idea_context(question[0])
         _atomic_write_json(saved, ctx)
-    else:
+    elif question_id:
         raise ValueError("The idea's question is gone.")
     lost: List[dict] = []
     try:
@@ -11543,6 +11701,13 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
         if not replay:
             backend = AnthropicAPIBackend(provider_key("anthropic"))
             backend.can_use(sorted({idea_model_for(r) for r in IDEA_MODELS}))
+        if not ctx:   # no question was picked by hand: the evidence picks one
+            ctx = _idea_choose_question(idea_id, folder, backend, replay=bool(replay),
+                                        by_hand=by_hand, log=log)
+            _atomic_write_json(saved, ctx)
+        if not question_id:
+            question_id = _idea_take_question(idea_id, ctx)
+            question = _idea_rows("SELECT * FROM idea_questions WHERE id = ?", (question_id,))
         run = _IdeaRun(idea_id, folder, replay=bool(replay), by_hand=by_hand,
                        backend=backend, log=log)
         got = _idea_steps(run, ctx, lambda s: _idea_save_source(idea_id, s))
@@ -11558,23 +11723,67 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
                          (idea_id, idea["bet"], idea["bet_ends"], idea["bet_confidence"]))
             if not replay or question:
                 conn.execute("UPDATE idea_questions SET standing = ? WHERE id = ?",
-                             (idea["standing"], rows[0]["question_id"]))
+                             (idea["standing"], question_id))
         _idea_finish(idea_id, "ready", claim=idea["claim"], body=body, lost=got["lost"])
     except _IdeaNeedsAnswer:
         raise
     except _IdeaStop as e:
-        _idea_finish(idea_id, e.status, reason=e.reason,
-                     body={"closest": e.closest, "question": ctx["question"]},
+        body = {"closest": e.closest, "question": ctx.get("question") or ""}
+        if getattr(e, "counts", None):
+            body["counts"] = e.counts
+        if ctx.get("chosen_note"):   # why this question, even when it found nothing
+            body["notes"] = [ctx["chosen_note"]]
+        _idea_finish(idea_id, e.status, reason=e.reason, body=body,
                      lost=getattr(e, "lost", None))
     except (LLMError, RuntimeError, OSError) as e:
         _idea_finish(idea_id, "failed", reason=_first_line(e)[:400],
-                     body={"question": ctx["question"]})
+                     body={"question": ctx.get("question") or ""})
     if not replay:
         _idea_prune_runs()
     return idea_detail(idea_id)
 
 
-def _idea_new_row(question_id: int) -> int:
+def _idea_choose_question(idea_id: int, folder: Path, backend, *, replay: bool,
+                          by_hand: bool, log) -> dict:
+    """Pick the question for a run that was started without one, and return
+    what the run knows before it starts. The small searches are kept in
+    `choose/` beside the run's own files, and cost money under the same idea."""
+    import datetime
+    active = _idea_rows("SELECT * FROM idea_questions WHERE status = 'active' "
+                        "ORDER BY COALESCE(last_used_at, 0), id")
+    if not active:
+        raise _IdeaStop("failed", "The notebook has no question to work on. Add one first.")
+    read_before: dict = {}
+    for r in _idea_rows("SELECT i.question_id, s.url FROM idea_sources s "
+                        "JOIN ideas i ON i.id = s.idea_id WHERE i.question_id IS NOT NULL"):
+        read_before.setdefault(r["question_id"], set()).add(r["url"])
+    look = _IdeaRun(idea_id, folder / "choose", replay=replay, by_hand=by_hand,
+                    backend=backend, log=log)
+    got = _idea_choose(look, active, datetime.date.today(), read_before)
+    ctx = _idea_context(got["question"])
+    ctx.update(seed=got["found"], chosen_note=got["note"], counts=got["counts"])
+    return ctx
+
+
+def _idea_take_question(idea_id: int, ctx: dict) -> Optional[int]:
+    """Give a run that chose its own question that question, here and on the
+    Jobs page."""
+    import time as _t
+    rows = _idea_rows("SELECT id FROM idea_questions WHERE id = ? AND text = ?",
+                      (ctx.get("question_id"), ctx.get("question")))
+    if not rows:     # a replay of a run from another library
+        return None
+    with _library_connect() as conn:
+        conn.execute("UPDATE idea_questions SET last_used_at = ? WHERE id = ?",
+                     (_t.time(), rows[0]["id"]))
+        conn.execute("UPDATE ideas SET question_id = ? WHERE id = ?", (rows[0]["id"], idea_id))
+        job = conn.execute("SELECT job_id FROM ideas WHERE id = ?", (idea_id,)).fetchone()[0]
+        if job:
+            conn.execute("UPDATE jobs SET title = ? WHERE id = ?", (ctx["question"], job))
+    return rows[0]["id"]
+
+
+def _idea_new_row(question_id: Optional[int]) -> int:
     import time as _t
     now = _t.time()
     with _library_connect() as conn:
@@ -11588,6 +11797,19 @@ def _idea_drop_row(idea_id: int) -> None:
         for table in ("idea_sources", "idea_candidates", "idea_spend", "idea_bets"):
             conn.execute(f"DELETE FROM {table} WHERE idea_id = ?", (idea_id,))
         conn.execute("DELETE FROM ideas WHERE id = ?", (idea_id,))
+
+
+def idea_chooses() -> int:
+    """How many questions a run started without one would look at: none when
+    there is nothing to choose between."""
+    n = len(_idea_rows("SELECT id FROM idea_questions WHERE status = 'active'"))
+    return min(n, IDEA_CHOOSE_MOST) if n > 1 else 0
+
+
+def _idea_fixed_question(question_id: Optional[int]) -> Optional[dict]:
+    """The question a run starts with: the one picked by hand, the only one
+    there is, or None when the run chooses by the evidence."""
+    return None if not question_id and idea_chooses() else _idea_pick_question(question_id)
 
 
 def _idea_pick_question(question_id: Optional[int]) -> dict:
@@ -11613,10 +11835,10 @@ def start_idea(question_id: Optional[int] = None) -> dict:
     gate = idea_gate()
     if gate:
         return {"status": "blocked", **gate}
-    question = _idea_pick_question(question_id)
-    idea_id = _idea_new_row(question["id"])
+    question = _idea_fixed_question(question_id)
+    idea_id = _idea_new_row(question["id"] if question else None)
     got = spawn_job(["idea", "run", "--id", str(idea_id)], kind="idea", video_id="idea",
-                    title=question["text"])
+                    title=question["text"] if question else "Choosing a question")
     if got["status"] != "started":
         _idea_drop_row(idea_id)
         return {"status": got["status"]}
@@ -11730,7 +11952,8 @@ def ideas_page() -> dict:
     gate = idea_gate()
     if gate is None and not any(q["status"] == "active" for q in questions):
         gate = {"why": "empty", "reason": "Start with a question you keep coming back to."}
-    following = next_idea_question()
+    choosing = idea_chooses()
+    following = None if choosing else next_idea_question()
     ideas = _idea_rows(
         "SELECT i.id, i.status, i.claim, i.reason, i.started_at, i.answer, i.brought_up_at, "
         "i.body, q.text AS question, "
@@ -11779,6 +12002,12 @@ def ideas_page() -> dict:
         "price_line": f"Usually about ${IDEA_TYPICAL_USD:.2f}, and never more than ${cap:.2f}.",
         "questions": [{**q, "guess": bool(q["guess"])} for q in questions],
         "next_question": following["id"] if following else None,
+        # With more than one question, a run that isn't given one picks it.
+        "choose": bool(choosing),
+        "choose_line": (f"Ideas first takes a quick look at each of your {choosing} questions and "
+                        "researches the one with the most recent first-hand reports. That adds "
+                        f"about ${choosing * IDEA_CHOOSE_USD_EACH:.2f}, inside the same limit."
+                        if choosing else ""),
         "ask_pause": pause,
         "running": running,
         "current": idea_detail(current["id"]) if current and current["status"] != "running" else None,
@@ -11803,11 +12032,17 @@ def _ideas_rev() -> list:
 
 def idea_dry_run(question_id: Optional[int] = None) -> dict:
     """What a run would do and the most it could cost. Calls nothing."""
-    question = _idea_pick_question(question_id)
+    question = _idea_fixed_question(question_id)
     cap, month_cap = _idea_caps()
+    n = 0 if question else idea_chooses()
     return {
-        "question": question["text"],
-        "steps": ["Plan the search (1 call)",
+        "question": question["text"] if question else
+        f"the one of your {n} questions with the most recent first-hand reports",
+        "choose_usd": round(n * IDEA_CHOOSE_USD_EACH, 2),
+        "steps": ([f"Choose the question: for each of {n}, Hacker News 2, arXiv 1, web search 1 "
+                   f"and a count ({n + 1} small calls). Stop if none has "
+                   f"{IDEA_CHOOSE_ENOUGH} recent first-hand reports"] if n else []) + [
+                  "Plan the search (1 call)",
                   "Gather titles: Hacker News 5, arXiv 2, web search 6",
                   "Choose up to 10 pages to read (1 call)",
                   "Read them, one page per call",
@@ -11821,7 +12056,7 @@ def idea_dry_run(question_id: Optional[int] = None) -> dict:
                   "Write it up (1 call)",
                   "Check every claim (1 call, then at most 1 rewrite and 1 recheck)"],
         "models": {r: idea_model_for(r) for r in IDEA_MODELS},
-        "typical_usd": IDEA_TYPICAL_USD, "most_usd": cap,
+        "typical_usd": round(IDEA_TYPICAL_USD + n * IDEA_CHOOSE_USD_EACH, 2), "most_usd": cap,
         "month_left_usd": round(max(0.0, month_cap - idea_month_spent()), 2),
         "blocked": (idea_gate() or {}).get("reason", ""),
     }
@@ -11958,6 +12193,9 @@ def _cmd_idea_run(args) -> int:
         print(f"Question: {plan['question']}\n")
         for n, step in enumerate(plan["steps"], 1):
             print(f"  {n}. {step}")
+        if plan["choose_usd"]:
+            print(f"\nChoosing the question adds about ${plan['choose_usd']:.2f}, inside the "
+                  "same limit. --question N skips it.")
         print(f"\nModels: {plan['models']['think']} and {plan['models']['sort']}")
         print(f"Usually about ${plan['typical_usd']:.2f}, and never more than "
               f"${plan['most_usd']:.2f}. Left for ideas this month: ${plan['month_left_usd']:.2f}.")
@@ -11982,7 +12220,7 @@ def _cmd_idea_run(args) -> int:
                 question_id = (rows[0]["id"] if rows else
                                save_idea_question(text=ctx["question"], status="paused")["id"])
             else:
-                question_id = _idea_pick_question(args.question)["id"]
+                question_id = (_idea_fixed_question(args.question) or {}).get("id")
         else:
             gate = idea_gate()
             if gate:
@@ -11991,7 +12229,7 @@ def _cmd_idea_run(args) -> int:
             if (not lock.acquire() or
                     _job_query("SELECT 1 FROM jobs WHERE kind = 'idea' AND phase = 'running'")):
                 sys.exit("An idea is already being worked on.")
-            question_id = _idea_pick_question(args.question)["id"]
+            question_id = (_idea_fixed_question(args.question) or {}).get("id")
         idea_id = _idea_new_row(question_id)
     try:
         # With --json the answer is the only thing on stdout; progress goes
@@ -13022,7 +13260,7 @@ def _subcommand_main(argv: List[str]) -> int:
     idea_sub = idea_p.add_subparsers(dest="idea_cmd", required=True)
     ir = idea_sub.add_parser("run", help="Find an idea (paid, unless --dry-run or --replay)")
     ir.add_argument("--question", type=int, help="Question number (default: the one "
-                                                 "that has waited longest)")
+                                                 "with the most recent first-hand reports)")
     ir.add_argument("--dry-run", action="store_true",
                     help="Print the question, the steps and the most it could cost; call nothing")
     ir.add_argument("--replay", metavar="DIR",

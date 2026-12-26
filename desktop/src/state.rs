@@ -219,8 +219,18 @@ impl Ideas {
         list(&self.page, "questions").iter().filter(|q| st(q, "status") == "active").collect()
     }
 
-    /// The question the next run would use.
+    /// True when the next run would choose its own question: the engine says it would, and
+    /// no question is picked here.
+    pub fn chooses(&self) -> bool {
+        let picked = self.pick.is_some_and(|id| self.active().iter().any(|q| num(q, "id") as i64 == id));
+        self.page.get("choose").and_then(Value::as_bool).unwrap_or(false) && !picked
+    }
+
+    /// The question the next run would use, or none when the run chooses it.
     pub fn next_question(&self) -> Option<&Value> {
+        if self.chooses() {
+            return None;
+        }
         let active = self.active();
         let by_id = |id: i64| active.iter().copied().find(|q| num(q, "id") as i64 == id);
         self.pick.and_then(by_id).or_else(|| num_opt(&self.page, "next_question").and_then(|id| by_id(id as i64))).or_else(|| active.first().copied())
@@ -1513,14 +1523,18 @@ impl App {
         });
     }
 
-    /// Starts a run on the question the page shows. The engine checks the limits again and
-    /// may say no.
+    /// Starts a run on the question the page shows, or with none when the engine is to choose.
+    /// The engine checks the limits again and may say no.
     pub fn find_idea(&mut self) {
-        let Some(question) = self.ideas.next_question().map(|q| num(q, "id") as i64) else { return };
+        let body = match self.ideas.next_question().map(|q| num(q, "id") as i64) {
+            Some(question) => obj([("question_id", question.into())]),
+            None if self.ideas.chooses() => obj([]),
+            None => return,
+        };
         if std::mem::replace(&mut self.ideas.starting, true) {
             return;
         }
-        self.post("/ideas/run", obj([("question_id", question.into())]), |s, r| {
+        self.post("/ideas/run", body, |s, r| {
             s.ideas.starting = false;
             match r {
                 Ok(v) if st(&v, "status") == "blocked" => s.fail(st(&v, "reason").to_owned()),
@@ -1540,12 +1554,18 @@ impl App {
         }
     }
 
-    /// Moves on to the active question after the one shown.
+    /// Moves on to the active question after the one shown. Where the engine chooses, the
+    /// first press picks the first question and the one after the last goes back to choosing.
     pub fn another_question(&mut self) {
         let ids: Vec<i64> = self.ideas.active().iter().map(|q| num(q, "id") as i64).collect();
         let now = self.ideas.next_question().map(|q| num(q, "id") as i64);
-        let at = ids.iter().position(|id| Some(*id) == now).unwrap_or(0);
-        self.ideas.pick = ids.get((at + 1) % ids.len().max(1)).copied();
+        let at = ids.iter().position(|id| Some(*id) == now);
+        let can_choose = self.ideas.page.get("choose").and_then(Value::as_bool).unwrap_or(false);
+        self.ideas.pick = match at {
+            None => ids.first().copied(),
+            Some(at) if can_choose && at + 1 == ids.len() => None,
+            Some(at) => ids.get((at + 1) % ids.len().max(1)).copied(),
+        };
     }
 
     pub fn show_idea(&mut self, id: i64) {
@@ -1919,5 +1939,26 @@ mod tests {
         assert_eq!(next(&s), Some(2));
         s.ideas.pick = Some(3); // paused since it was picked
         assert_eq!(next(&s), Some(2));
+    }
+
+    #[test]
+    fn where_the_engine_chooses_no_question_is_next_until_one_is_picked() {
+        let mut s = App::new();
+        s.ideas.page = rune_json::parse_owned(
+            r#"{"next_question": null, "choose": true, "questions": [{"id": 1, "status": "active"}, {"id": 2, "status": "active"}, {"id": 3, "status": "paused"}]}"#,
+        )
+        .unwrap();
+        let next = |s: &App| s.ideas.next_question().map(|q| num(q, "id") as i64);
+        assert!(s.ideas.chooses());
+        assert_eq!(next(&s), None);
+        s.another_question();
+        assert_eq!(next(&s), Some(1));
+        assert!(!s.ideas.chooses());
+        s.another_question();
+        assert_eq!(next(&s), Some(2));
+        s.another_question(); // after the last one, back to letting it choose
+        assert_eq!(next(&s), None);
+        s.ideas.pick = Some(3); // a paused pick doesn't count as picked
+        assert!(s.ideas.chooses());
     }
 }
