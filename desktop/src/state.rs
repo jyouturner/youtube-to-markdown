@@ -19,6 +19,7 @@ use crate::os::{COMPUTER, SYSTEM};
 pub enum Route {
     Library,
     Discover,
+    Ideas,
     Ask,
     Reader,
     Jobs,
@@ -157,6 +158,75 @@ pub struct Backfill {
     pub starting: bool,
 }
 
+/// What a note's "Open" button stands for when it opens the Ideas page and not a digest.
+/// No video's ID has a colon in it.
+pub const OPEN_IDEAS: &str = "page:ideas";
+
+/// The Ideas page: what the engine last said, and what is being typed. Costs, limits and
+/// which question comes next are the engine's; this holds none of them.
+pub struct Ideas {
+    /// `/ideas`, as the engine sent it.
+    pub page: Value,
+    pub rev: String,
+    pub error: Option<String>,
+    /// An older idea opened from the list, shown in place of the newest.
+    pub shown: Option<Value>,
+    /// The question to use next, when it isn't the one that has waited longest.
+    pub pick: Option<i64>,
+    pub starting: bool,
+    /// The question being written: 0 for a new one.
+    pub editing: Option<i64>,
+    pub question: TextEdit,
+    pub why: TextEdit,
+    pub note: TextEdit,
+    pub reaction: TextEdit,
+    pub field: TextEdit,
+    /// Choosing an answer again for an idea that has one.
+    pub changing: bool,
+    /// The folded parts that are open.
+    pub open: HashSet<&'static str>,
+}
+
+impl Default for Ideas {
+    fn default() -> Ideas {
+        let blank = || TextEdit::new("");
+        Ideas {
+            page: Value::Null,
+            rev: String::new(),
+            error: None,
+            shown: None,
+            pick: None,
+            starting: false,
+            editing: None,
+            question: blank(),
+            why: blank(),
+            note: blank(),
+            reaction: blank(),
+            field: blank(),
+            changing: false,
+            open: HashSet::new(),
+        }
+    }
+}
+
+impl Ideas {
+    /// The idea on the page: one opened from the list, or the newest that has ended.
+    pub fn idea(&self) -> Option<&Value> {
+        self.shown.as_ref().or_else(|| self.page.get("current").filter(|c| !c.is_null()))
+    }
+
+    pub fn active(&self) -> Vec<&Value> {
+        list(&self.page, "questions").iter().filter(|q| st(q, "status") == "active").collect()
+    }
+
+    /// The question the next run would use.
+    pub fn next_question(&self) -> Option<&Value> {
+        let active = self.active();
+        let by_id = |id: i64| active.iter().copied().find(|q| num(q, "id") as i64 == id);
+        self.pick.and_then(by_id).or_else(|| num_opt(&self.page, "next_question").and_then(|id| by_id(id as i64))).or_else(|| active.first().copied())
+    }
+}
+
 /// One question to the library and what came back.
 #[derive(Default)]
 pub struct Ask {
@@ -246,6 +316,7 @@ pub struct App {
     pub reader: Option<Reader>,
     pub discover: Discover,
     pub ask: Ask,
+    pub ideas: Ideas,
     /// The page the back button in a digest returns to.
     pub reader_from: Route,
     pub add: Add,
@@ -308,6 +379,7 @@ impl App {
             reader: None,
             discover: Discover::default(),
             ask: Ask::default(),
+            ideas: Ideas::default(),
             reader_from: Route::Library,
             add: Add::default(),
             usual: Value::Null,
@@ -438,6 +510,13 @@ impl App {
             self.library_rev = rev;
             self.refresh_library();
         }
+        let rev = st(v, "ideas_rev").to_owned();
+        if rev != self.ideas.rev {
+            self.ideas.rev = rev;
+            if self.route == Route::Ideas {
+                self.load_ideas();
+            }
+        }
         if let Some(change) = v.get("model_change").filter(|c| !c.is_null()) {
             self.model_changed(change);
         }
@@ -482,6 +561,9 @@ impl App {
         if job.error == "Cancelled" {
             return;
         }
+        if job.kind == "idea" {
+            return self.idea_ended(job);
+        }
         let failed = job.failed();
         let title = if failed { format!("{} failed", job.what()) } else { format!("{} {}", job.what(), if job.kind == "backfill" { "finished" } else { "ready" }) };
         let open = (!failed && !job.video_id.is_empty()).then(|| job.video_id.clone());
@@ -495,6 +577,28 @@ impl App {
         }
         let tone = if failed { Tone::Bad } else { Tone::Good };
         self.tell(format!("{title}: {}", job.name()), tone, open);
+    }
+
+    /// A finished run is read from the Ideas page, not from a digest, and most end with no
+    /// idea: say which it was.
+    fn idea_ended(&mut self, job: &Job) {
+        let key = format!("job-{}", job.id);
+        self.get("/ideas", move |s, r| {
+            let Ok(page) = r else { return };
+            let last = page.get("current").cloned().unwrap_or(Value::Null);
+            let (title, detail, tone) = match st(&last, "status") {
+                "ready" => ("An idea is ready".to_owned(), st(last.get("body").unwrap_or(&Value::Null), "title").to_owned(), Tone::Good),
+                "nothing" => ("No idea this time".to_owned(), "Nothing was good enough to bring you.".to_owned(), Tone::Good),
+                _ => ("The idea run stopped early".to_owned(), st(&last, "reason").to_owned(), Tone::Bad),
+            };
+            if s.handle.is_some() && !rune_notify::app_focused() && rune_notify::available() {
+                let note = rune_notify::Notification::new(key, title.clone()).body(detail.clone()).info("ideas", "1");
+                let _ = rune_notify::post(&note);
+            }
+            s.ideas.page = page;
+            let words = if detail.is_empty() { title } else { format!("{title}: {detail}") };
+            s.tell(words, tone, (s.route != Route::Ideas).then(|| OPEN_IDEAS.to_owned()));
+        });
     }
 
     pub fn running_for(&self, id: &str, kind: &str) -> bool {
@@ -1392,8 +1496,172 @@ impl App {
                 self.login_item = Some(rune::login_item_status()).filter(|x| x.is_supported()).map(|x| x.is_enabled());
             }
             Route::Setup => self.fill("/setup", |s| &mut s.setup),
+            Route::Ideas => self.load_ideas(),
             _ => {}
         }
+    }
+
+    // ---- ideas ----
+
+    pub fn load_ideas(&mut self) {
+        self.get("/ideas", |s, r| match r {
+            Ok(v) => {
+                s.ideas.page = v;
+                s.ideas.error = None;
+            }
+            Err(e) => s.ideas.error = Some(e),
+        });
+    }
+
+    /// Starts a run on the question the page shows. The engine checks the limits again and
+    /// may say no.
+    pub fn find_idea(&mut self) {
+        let Some(question) = self.ideas.next_question().map(|q| num(q, "id") as i64) else { return };
+        if std::mem::replace(&mut self.ideas.starting, true) {
+            return;
+        }
+        self.post("/ideas/run", obj([("question_id", question.into())]), |s, r| {
+            s.ideas.starting = false;
+            match r {
+                Ok(v) if st(&v, "status") == "blocked" => s.fail(st(&v, "reason").to_owned()),
+                Ok(_) => {
+                    s.ideas.shown = None;
+                    s.ideas.pick = None;
+                }
+                Err(e) => s.fail(e),
+            }
+            s.load_ideas();
+        });
+    }
+
+    pub fn stop_idea(&mut self) {
+        if let Some(job) = self.ideas.page.get("running").and_then(|r| num_opt(r, "job")) {
+            self.job_action(job as i64, "cancel");
+        }
+    }
+
+    /// Moves on to the active question after the one shown.
+    pub fn another_question(&mut self) {
+        let ids: Vec<i64> = self.ideas.active().iter().map(|q| num(q, "id") as i64).collect();
+        let now = self.ideas.next_question().map(|q| num(q, "id") as i64);
+        let at = ids.iter().position(|id| Some(*id) == now).unwrap_or(0);
+        self.ideas.pick = ids.get((at + 1) % ids.len().max(1)).copied();
+    }
+
+    pub fn show_idea(&mut self, id: i64) {
+        self.ideas.changing = false;
+        self.get(format!("/ideas/{id}"), |s, r| match r {
+            Ok(v) => s.ideas.shown = Some(v),
+            Err(e) => s.fail(e),
+        });
+    }
+
+    pub fn show_latest_idea(&mut self) {
+        self.ideas.shown = None;
+        self.ideas.changing = false;
+    }
+
+    /// What the reader says about the idea on the page. The engine answers with the idea.
+    fn say_of_idea(&mut self, what: &str, body: Value) {
+        let Some(id) = self.ideas.idea().map(|i| num(i, "id") as i64) else { return };
+        self.post(format!("/ideas/{id}/{what}"), body, |s, r| match r {
+            Ok(v) => {
+                if s.ideas.shown.is_some() {
+                    s.ideas.shown = Some(v);
+                }
+                s.ideas.changing = false;
+                s.ideas.note = TextEdit::new("");
+                s.ideas.reaction = TextEdit::new("");
+                s.load_ideas();
+            }
+            Err(e) => s.fail(e),
+        });
+    }
+
+    pub fn answer_idea(&mut self, answer: String) {
+        let note = self.ideas.note.text.trim().to_owned();
+        self.say_of_idea("answer", obj([("answer", answer.into()), ("note", note.into())]));
+    }
+
+    pub fn idea_brought_up(&mut self) {
+        let reaction = self.ideas.reaction.text.trim().to_owned();
+        self.say_of_idea("brought-up", obj([("reaction", reaction.into())]));
+    }
+
+    pub fn settle_bet(&mut self, idea: i64, result: &'static str) {
+        self.post(format!("/ideas/{idea}/bet"), obj([("result", result.into())]), |s, r| match r {
+            Ok(_) => s.load_ideas(),
+            Err(e) => s.fail(e),
+        });
+    }
+
+    pub fn copy_idea_line(&mut self) {
+        let Some(line) = self.ideas.idea().and_then(|i| i.get("body")).map(|b| st(b, "say_it").to_owned()) else { return };
+        let Some(handle) = self.handle.clone() else { return };
+        handle.update(move |_, tx| {
+            tx.copy_then(line, |s: &mut App, done, _| match done {
+                Ok(_) => s.tell("Copied.", Tone::Good, None),
+                Err(e) => s.fail(format!("Nothing was copied: {e}")),
+            });
+        });
+    }
+
+    pub fn toggle_idea_part(&mut self, part: &'static str) {
+        if !self.ideas.open.remove(part) {
+            self.ideas.open.insert(part);
+        }
+    }
+
+    /// Opens the box for a new question (0) or for changing one.
+    pub fn edit_question(&mut self, id: i64) {
+        let row = list(&self.ideas.page, "questions").iter().find(|q| num(q, "id") as i64 == id);
+        let (text, why) = row.map_or(("", ""), |q| (st(q, "text"), st(q, "why")));
+        self.ideas.question = TextEdit::new(text);
+        self.ideas.why = TextEdit::new(why);
+        self.ideas.editing = Some(id);
+    }
+
+    pub fn save_question(&mut self) {
+        let Some(id) = self.ideas.editing else { return };
+        let text = self.ideas.question.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let why = self.ideas.why.text.trim().to_owned();
+        let body = if id == 0 { obj([("text", text.into()), ("why", why.into())]) } else { obj([("id", id.into()), ("text", text.into()), ("why", why.into())]) };
+        self.post("/ideas/questions", body, |s, r| match r {
+            Ok(_) => {
+                s.ideas.editing = None;
+                s.load_ideas();
+            }
+            Err(e) => s.fail(e),
+        });
+    }
+
+    /// Keep, pause, bring back or remove a question.
+    pub fn change_question(&mut self, id: i64, key: &'static str, value: Value) {
+        if self.ideas.pick == Some(id) {
+            self.ideas.pick = None;
+        }
+        self.post("/ideas/questions", obj([("id", id.into()), (key, value)]), |s, r| match r {
+            Ok(_) => s.load_ideas(),
+            Err(e) => s.fail(e),
+        });
+    }
+
+    pub fn add_idea_field(&mut self) {
+        let text = self.ideas.field.text.trim().to_owned();
+        if !text.is_empty() {
+            self.ideas.field = TextEdit::new("");
+            self.change_idea_fields("add", text);
+        }
+    }
+
+    pub fn change_idea_fields(&mut self, how: &'static str, field: String) {
+        self.post("/ideas/fields", obj([(how, vec![Value::from(field)].into())]), |s, r| match r {
+            Ok(_) => s.load_ideas(),
+            Err(e) => s.fail(e),
+        });
     }
 
     pub fn load_activity(&mut self) {
@@ -1634,5 +1902,22 @@ mod tests {
         picture.wait().unwrap();
         assert!(s.pictures_arrived());
         assert!(!s.pictures_arrived());
+    }
+
+    #[test]
+    fn another_question_steps_through_the_active_ones() {
+        let mut s = App::new();
+        s.ideas.page = rune_json::parse_owned(
+            r#"{"next_question": 2, "questions": [{"id": 1, "status": "active"}, {"id": 2, "status": "active"}, {"id": 3, "status": "paused"}]}"#,
+        )
+        .unwrap();
+        let next = |s: &App| s.ideas.next_question().map(|q| num(q, "id") as i64);
+        assert_eq!(next(&s), Some(2));
+        s.another_question();
+        assert_eq!(next(&s), Some(1));
+        s.another_question();
+        assert_eq!(next(&s), Some(2));
+        s.ideas.pick = Some(3); // paused since it was picked
+        assert_eq!(next(&s), Some(2));
     }
 }

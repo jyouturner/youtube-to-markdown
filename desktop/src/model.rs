@@ -150,6 +150,7 @@ impl Job {
             "playback" => "Playable copy",
             "backfill" => "Backfill",
             "poll" => "Subscription check",
+            "idea" => "Idea",
             k if k.starts_with("audio") => "Audio",
             _ => "Job",
         }

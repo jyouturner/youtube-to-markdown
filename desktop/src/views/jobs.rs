@@ -46,6 +46,9 @@ fn job_row(s: &App, j: &Job, k: &Kit) -> El {
     head = head.child(words);
     if j.running() && j.can_cancel {
         head = head.child(button(k, &format!("cancel-{id}"), "Stop", ButtonVariant::Neutral, move |s, _| s.job_action(id, "cancel")));
+    } else if j.kind == "idea" && !j.running() {
+        // Trying again costs money, so it is done from the page that shows the price.
+        head = head.child(button(k, &format!("open-{id}"), "Open", ButtonVariant::Neutral, |s, _| s.go(Route::Ideas)));
     } else if j.failed() && j.kind != "backfill" {
         head = head.child(button(k, &format!("retry-{id}"), "Try again", ButtonVariant::Neutral, move |s, _| s.job_action(id, "retry")));
     } else if !j.running() && !video.is_empty() && s.digests.iter().any(|d| d.id == video) {

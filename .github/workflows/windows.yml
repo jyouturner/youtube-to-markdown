@@ -11,6 +11,7 @@ on:
       - desktop/**
       - '!desktop/README.md'
       - tests/check_engine.py
+      - tests/check_ideas.py
       - youtube_to_markdown.py
       - pyproject.toml
       - uv.lock
