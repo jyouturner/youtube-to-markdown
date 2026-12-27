@@ -1144,4 +1144,6 @@ finally:
 # The Ideas page has its own stand-ins, so it is checked in a file of its own.
 ideas = subprocess.run([sys.executable, str(Path(__file__).with_name("check_ideas.py")),
                         *sys.argv[1:]])
-sys.exit(bool(failures) or ideas.returncode != 0)
+# The rules that only need the source read, not run.
+rules = subprocess.run([sys.executable, str(Path(__file__).with_name("check_rules.py"))])
+sys.exit(bool(failures) or ideas.returncode != 0 or rules.returncode != 0)

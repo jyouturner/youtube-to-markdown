@@ -53,7 +53,35 @@ def main() -> int:
         )
         return 2
 
-    return 0
+    return check_house_rules(file_path, source)
+
+
+def check_house_rules(file_path: str, source: str) -> int:
+    """The rules a program can check (tests/check_rules.py), for the one file
+    they are about. Anything wrong with the checker itself is not a reason to
+    block an edit."""
+    from pathlib import Path
+    edited = Path(file_path).resolve()
+    rules = edited.parent / "tests" / "check_rules.py"
+    if edited.name != "youtube_to_markdown.py" or not rules.exists():
+        return 0
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_rules", rules)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        found = module.check(source, file_path)
+    except Exception as e:
+        print(f"check-py-syntax: couldn't run {rules.name}: {e}", file=sys.stderr)
+        return 0
+    if not found:
+        return 0
+    print(f"HOUSE RULE BROKEN in {file_path}", file=sys.stderr)
+    for line, rule, message in found:
+        print(f"  Line {line} [{rule}]: {message}", file=sys.stderr)
+    print("  Fix it, or if the line has a good reason add `# rule-ok: <rule>, <why>` to it.",
+          file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
