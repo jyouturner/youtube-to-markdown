@@ -9758,6 +9758,9 @@ IDEA_STEPS = {
     "test":   ("think", "medium", 10000),
     "write":  ("think", "medium", 16000),
     "check":  ("think", "medium", 10000),
+    "scout":  ("think", "low", 8000),
+    "count":  ("sort", "medium", 4000),
+    "follow": ("think", "low", 6000),
 }
 IDEA_PROGRESS_STEPS = 5      # Search, Read, Think, Challenge, Write
 IDEA_NEEDS_ANSWER = 3        # exit code of a by-hand run that waits for an answer
@@ -9766,10 +9769,20 @@ IDEA_FRESH_DAYS = 45
 # Sites where anyone publishes: there, a source is an author, not the site.
 _IDEA_SHARED_HOSTS = frozenset({"arxiv.org", "dev.to", "medium.com", "github.com", "substack.com",
                                 "news.ycombinator.com", "reddit.com", "buttondown.com"})
-IDEA_TYPICAL_USD = 1.35
-IDEA_LEAST_USD = 0.78        # a run that stops after thinking
+# The second search: one finding from the first round of reading is followed
+# to other people who met the same problem, in any field and of any age.
+IDEA_FOLLOW_SEARCHES = 3
+IDEA_FOLLOW_PAGES = 4
+IDEA_FOLLOW_USD = 0.20       # what it adds: one call, three searches, a choice, four pages
+IDEA_TYPICAL_USD = 1.55
+IDEA_LEAST_USD = 0.98        # a run that stops after thinking
 IDEA_LEAVE_USD = 0.42        # optional work must leave this for writing and checking
 IDEA_SEARCH_FEE_USD = 0.01
+# Choosing the question: every active question gets one small search first,
+# and the one with the most recent first-hand reports is researched.
+IDEA_CHOOSE_ENOUGH = 2       # fewer recent reports than this and no question is researched
+IDEA_CHOOSE_MOST = 12        # questions looked at in one run, longest-waiting first
+IDEA_CHOOSE_USD_EACH = 0.015  # what looking at one question adds: a web search and a count
 IDEA_ANSWERS = {
     "bring_up": "I'd bring it up",
     "not_mine": "Good, not my topic",
@@ -9792,15 +9805,56 @@ IDEA_OPENING = (
     "date. Saying that nothing is good enough is a correct answer.\n\n")
 IDEA_PROMPTS = {
     "plan": (
-        "Write searches that would find people who built, measured or ran something and "
-        "reported what happened, on the question below. Word them the way such a person "
-        "would title a post (\"we measured\", \"I counted\", \"what happened when\"). Avoid "
-        "product launches and news. At least two web searches must look for failures or "
-        "surprises. Never include a person's name or anything about the reader. `web` holds "
-        "six searches; `keywords` holds four, of two or three words each."),
+        "First say in `about`, in one plain sentence, what the question below asks: the "
+        "thing a good answer would be about. If the question is abstract, name what someone "
+        "would have to measure, count or watch to answer it. Don't narrow it to a subject "
+        "the question doesn't name.\n\n"
+        "Then write searches that would find people who built, measured or ran something and "
+        "reported what happened, on exactly that. Every search must be about the subject in "
+        "`about`: a search on another subject is wasted, however good the reports it would "
+        "find. Word them the way such a person would title a post (\"we measured\", \"I "
+        "counted\", \"what happened when\"). Avoid product launches and news. At least two "
+        "web searches must look for failures or surprises. Never include a person's name or "
+        "anything about the reader. `web` holds six searches; `keywords` holds four, of one "
+        "or two words each: the plain names of the subject, as the title of a post or a "
+        "paper about it would carry them (\"code review\", \"flaky tests\"). They go to two "
+        "title searches where every word must match, so a third word, or a word like "
+        "\"versus\", finds nothing.\n\n"
+        "The claims listed after the question are ideas this reader has already had or "
+        "turned down, on any of their questions. They are there only so that you don't head "
+        "for the same findings. They are not the subject, and they don't show what this "
+        "question is about."),
     "search": "Search the web once for exactly the text given, then answer \"done\".",
+    # Before a question is chosen: one small search for each, to see which has news.
+    "scout": (
+        "Below are questions from one reader's notebook, each with an `id`. Answer for "
+        "every one, each by itself: nothing from one question goes into another's "
+        "searches.\n\n"
+        "First say in `about`, in one plain sentence, what the question asks: the thing a "
+        "good answer would be about. If the question is abstract, name what someone would "
+        "have to measure, count or watch to answer it. Don't narrow it to a subject the "
+        "question doesn't name.\n\n"
+        "Then give `web`: one web search that would find people who built, measured or ran "
+        "something in the last few weeks and reported what happened, on exactly that. Word "
+        "it the way such a person would title a post (\"we measured\", \"I counted\", "
+        "\"what happened when\"). Avoid product launches and news. And give `keywords`: "
+        "two, of one or two words each: the plain names of the subject, as the title of a "
+        "post or a paper about it would carry them (\"code review\", \"flaky tests\"). "
+        "They go to title searches where every word must match. Never include a person's "
+        "name or anything about the reader."),
+    "count": (
+        "Every item below was published in the last few weeks. Pick each one whose title "
+        "shows a first-hand report that helps answer the question: someone built, measured "
+        "or ran something and says what happened. An item on another subject is not a "
+        "pick, however good it is. Skip news, opinions, launches, lists of tips and pages "
+        "that sell something. Picking none is right when none fits. Name each pick by its "
+        "`id`, say in `why` how it bears on what is asked, and set `on_topic` to whether "
+        "its title shows that it does and `first_hand` to whether it reads as the author's "
+        "own work. Be strict: only a pick that is both is counted."),
     "sort": (
-        "Pick up to 10 items that most likely hold a first-hand report on the question. "
+        "Pick up to 10 items that most likely hold a first-hand report that helps answer "
+        "the question. An item on another subject is not a pick, however good or first-hand "
+        "it is. Picking fewer than 10 is right when few fit. "
         "Prefer the original over a retelling, results over opinions, and different authors "
         "and sites. Include at least one likely to disagree with the rest. Skip launches, "
         "lists of tips and pages that sell something, unless they hold their own "
@@ -9811,6 +9865,30 @@ IDEA_PROMPTS = {
         "first-hand report on the question, written in the last few weeks. Prefer results "
         "over opinions and skip launches and pages that sell something. If none fits, pick "
         "none. Name each pick by its `id`."),
+    # The second search. After the first round of reading, one finding is followed.
+    "follow": (
+        "Below are notes on the pages read so far. Choose the one finding most worth "
+        "following: a result from a first-hand page published on or after the date given, "
+        "that would surprise someone who works on this and that bears on the question. "
+        "Prefer something measured to an opinion. Give that page's number in `source` and "
+        "the finding in `finding`, in one sentence that says no more than the note does.\n\n"
+        "Then say in `problem`, in one or two plain sentences, the problem underneath it, "
+        "in words that someone in another field who had the same problem would recognise: "
+        "no product names, and none of this field's own terms where a plain word will do.\n\n"
+        "Then write three web searches in `searches` that would find other people who met "
+        "that same problem and reported what happened, in any field and of any age: a "
+        "report from years ago is as good as one from last week. Word them the way such a "
+        "person would title their report. At least one must look outside the field of the "
+        "question. Never include a person's name or anything about the reader.\n\n"
+        "If no finding in the notes is first-hand, recent and surprising, set `source` to "
+        "0, leave the rest empty and say why in `none_because`."),
+    "sort_follow": (
+        "One finding is being followed. Pick up to 4 items that most likely hold a "
+        "first-hand report of the same problem: someone met it and says what happened. Any "
+        "field and any age will do; an old report is as good as a new one. Prefer results "
+        "over opinions, and different authors and sites. Spread the picks over different "
+        "fields where you can, with no more than two from one field. Skip launches, lists of tips and "
+        "pages that sell something. If none fits, pick none. Name each pick by its `id`."),
     # Step 6 has no prompt in the plan this was built from; this one follows the sort.
     "sort_link": (
         "An idea rests on what happened in another field. Pick up to 2 items that most "
@@ -9909,13 +9987,31 @@ def _idea_schemas():
     from pydantic import BaseModel
 
     class Plan(BaseModel):
+        about: str
         web: List[str]
         keywords: List[str]
+
+    class ScoutOne(BaseModel):
+        id: int
+        about: str
+        web: str
+        keywords: List[str]
+
+    class Scout(BaseModel):
+        questions: List[ScoutOne]
+
+    class Follow(BaseModel):
+        source: int
+        finding: str
+        problem: str
+        searches: List[str]
+        none_because: str
 
     class Pick(BaseModel):
         id: int
         why: str
         first_hand: bool
+        on_topic: bool
 
     class Sorted(BaseModel):
         picks: List[Pick]
@@ -10010,7 +10106,7 @@ def _idea_schemas():
         worth_saying: bool
         note: str
 
-    return _SN(Plan=Plan, Sorted=Sorted, Notes=Notes, Links=Links, Ideas=Ideas, Tested=Tested,
+    return _SN(Plan=Plan, Scout=Scout, Follow=Follow, Sorted=Sorted, Notes=Notes, Links=Links, Ideas=Ideas, Tested=Tested,
                Idea=Idea, Verdict=Verdict)
 
 
@@ -10052,6 +10148,19 @@ def _idea_plain(text, limit: int = 0) -> str:
     t = re.sub(r"(?:https?:|www\.)\S+", "", t)
     t = " ".join(t.split())
     return t[:limit].rstrip() if limit and len(t) > limit else t
+
+
+def _idea_whole(text, limit: int) -> str:
+    """Plain text no longer than the limit, ending at the end of a sentence
+    where one fits, so a stored reason never stops mid-sentence."""
+    t = _idea_plain(text)
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    ends = [m.end() for m in re.finditer(r"[.!?][\"')\]]*(?=\s)", cut)]
+    if ends and ends[-1] >= limit // 3:
+        return cut[:ends[-1]]
+    return cut.rsplit(" ", 1)[0].rstrip(",;:") + "…"
 
 
 def _idea_data(value) -> str:
@@ -10125,6 +10234,30 @@ def _idea_date(text) -> Optional["datetime.date"]:
         return None
 
 
+def _idea_item_date(item: dict, today) -> Optional["datetime.date"]:
+    """When a search result was published, as far as the result itself says:
+    its date, its age ("12 days ago"), or a date in its address. None when
+    nothing says, and then it can't be counted as recent."""
+    import datetime
+    day = _idea_date(item.get("date"))
+    if day:
+        return day
+    m = re.match(r"\s*(\d+)\s+(hour|day|week|month|year)s?\s+ago", str(item.get("age") or ""))
+    if m:
+        each = {"hour": 0, "day": 1, "week": 7, "month": 31, "year": 366}[m.group(2)]
+        return today - datetime.timedelta(days=int(m.group(1)) * each)
+    url = str(item.get("url") or "")
+    m = re.search(r"arxiv\.org/(?:abs|pdf|html)/(\d\d)(\d\d)\.\d{4,5}", url)
+    found = (2000 + int(m.group(1)), int(m.group(2)), 1) if m else None
+    if not found:
+        m = re.search(r"/(20\d\d)/(\d\d)(?:/(\d\d))?/", url)
+        found = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 1)) if m else None
+    try:   # a month alone counts as its first day, so it is never taken as newer than it is
+        return datetime.date(*found) if found else None
+    except ValueError:
+        return None
+
+
 # ---- the two free search services ----
 
 def _ideas_get(host: str, path: str, params: dict) -> bytes:
@@ -10148,13 +10281,45 @@ def _ideas_get(host: str, path: str, params: dict) -> bytes:
     return data
 
 
+_IDEA_SMALL_WORDS = frozenset(
+    "a an and are as at by for from in is of on or the to versus vs with".split())
+IDEA_HN_WIDE_DAYS = 365   # how far back a keyword search looks when recent weeks hold little
+_IDEA_HN_ENOUGH = 3
+
+
+def _idea_search_words(query: str) -> List[str]:
+    """The words of a keyword that carry its subject. Both free services
+    want every word they are given, so small words only lose results."""
+    words = re.findall(r"[^\W_][\w.+#-]*", str(query or ""))
+    kept = [w for w in words if w.lower() not in _IDEA_SMALL_WORDS]
+    return kept or words
+
+
+def _hn_keyword(keyword: str, since: int, wide: int) -> List[dict]:
+    """Stories whose title holds the keyword's words: the recent weeks first,
+    then, when those hold next to nothing, the past year. Every item carries
+    its date, so what counts as recent is still decided later."""
+    query = " ".join(_idea_search_words(keyword))
+    if not query:
+        return []
+    got = _hn_search(query, since, titles=True)
+    if len(got) < _IDEA_HN_ENOUGH and wide < since:
+        seen = {i["url"] for i in got}
+        got += [i for i in _hn_search(query, wide, titles=True) if i["url"] not in seen]
+    return got
+
+
 def _hn_search(query: str, since: int, *, comments: bool = False,
-               points: int = 20, per: int = 20) -> List[dict]:
+               points: int = 20, per: int = 20, titles: bool = False) -> List[dict]:
     """Hacker News stories (or comments) as items: title, address, date."""
     import datetime
     params = {"tags": "comment" if comments else "story", "hitsPerPage": str(per)}
     if query:
         params["query"] = query
+    if titles:   # or a launch post that mentions the words in passing matches
+        params["restrictSearchableAttributes"] = "title"
+        params["queryType"] = "prefixNone"   # whole words: "hype" isn't "hyperlink"
+        params["typoTolerance"] = "false"
     if not comments:
         params["numericFilters"] = f"created_at_i>{since},points>{points}"
     hits = json.loads(_ideas_get("hn.algolia.com", "/api/v1/search", params)).get("hits")
@@ -10177,8 +10342,15 @@ def _hn_search(query: str, since: int, *, comments: bool = False,
 
 def _arxiv_search(query: str) -> List[dict]:
     import xml.etree.ElementTree as ET
+    # Each word somewhere in the title or summary. The exact phrase, asked for
+    # before, matched almost no paper.
+    words = [re.sub(r"[^\w.+#-]", "", w) for w in _idea_search_words(query)]
+    words = [w for w in words if w]
+    if not words:
+        return []
     data = _ideas_get("export.arxiv.org", "/api/query", {
-        "search_query": f'all:"{query}"', "sortBy": "submittedDate",
+        "search_query": " AND ".join(f"abs:{w}" for w in words) if len(words) > 1
+                        else f"ti:{words[0]}", "sortBy": "submittedDate",
         "sortOrder": "descending", "max_results": "15"})
     if b"<!doctype" in data[:2000].lower() or b"<!entity" in data.lower():
         raise RuntimeError("arXiv sent something that isn't its usual answer")
@@ -10732,18 +10904,29 @@ def _idea_merge(found: List[dict], more: Optional[List[dict]], kind: str = "") -
 
 
 def _idea_sort(run: _IdeaRun, name: str, prompt: str, lead: str, items: List[dict],
-               most: int) -> List[dict]:
+               most: int, problem: bool = False) -> List[dict]:
     """Have the small model choose what to read; code keeps it to `most`
-    pages and two per site."""
+    pages and two per site, and drops a pick the model itself says is off the
+    subject. With `problem` the subject is a problem that any field may
+    have met, not the question's own field."""
     items = items[:150]
     listed = [{"id": n, "title": i["title"], "site": _idea_host(i["url"]),
                "date": i.get("date") or i.get("age") or ""} for n, i in enumerate(items, 1)]
+    prompt += ((" For each pick say in `why` how it bears on the problem, and set `on_topic` "
+                "to whether its title shows someone meeting that problem. The field doesn't "
+                "matter: a hospital, a factory or a newsroom with the same problem is on the "
+                "subject. A pick that is about something else is dropped.") if problem else
+               (" For each pick say in `why` how it bears on what is asked here, and set "
+                "`on_topic` to whether its title shows that it does. Be strict: a pick that "
+                "is off the subject is dropped."))
     got = run.must(run.ask("sort", name, system=IDEA_OPENING + prompt,
                            user=f"{lead}\n\nItems:\n{_idea_data(listed)}",
                            schema=_idea_schemas().Sorted), "Choosing what to read")
     chosen, per_host = [], {}
     for p in got["picks"]:
         if not 1 <= p["id"] <= len(items) or items[p["id"] - 1] in chosen:
+            continue
+        if p.get("on_topic") is False:
             continue
         item = items[p["id"] - 1]
         host = _idea_host(item["url"])
@@ -10754,6 +10937,93 @@ def _idea_sort(run: _IdeaRun, name: str, prompt: str, lead: str, items: List[dic
         if len(chosen) == most:
             break
     return chosen
+
+
+def _idea_choose(run: _IdeaRun, questions: List[dict], today, read_before: dict) -> dict:
+    """Look at every question with one small search and say which has the most
+    recent first-hand reports. Returns {"question", "found", "counts", "note"};
+    raises _IdeaStop when none has enough. The words "recent" (a date the
+    result itself carries), "new" (not read for this question before) and the
+    count are decided here; the model only says which titles are first-hand
+    and on the subject."""
+    import datetime
+    import time as _t
+    S = _idea_schemas()
+    cutoff = today - datetime.timedelta(days=IDEA_FRESH_DAYS)
+    since = int(datetime.datetime.combine(cutoff, datetime.time()).timestamp())
+    questions = questions[:IDEA_CHOOSE_MOST]
+    run.step(1, f"Looking at {len(questions)} questions for recent reports")
+    plan = run.must(run.ask(
+        "scout", "scout", system=IDEA_OPENING + IDEA_PROMPTS["scout"], schema=S.Scout,
+        user=f"Today: {today.isoformat()}\n\nQuestions:\n"
+             + _idea_data([{"id": q["id"], "question": q["text"]} for q in questions])),
+        "Planning the first look")
+    planned = {p["id"]: p for p in plan["questions"]}
+    counts, papers_asked = [], 0
+    best, best_n = None, -1
+    for q in questions:
+        p = planned.get(q["id"]) or {}
+        about = _idea_plain(p.get("about"), 300)
+        found: List[dict] = []
+        keywords = [k for k in map(_idea_query, p.get("keywords") or []) if k][:2]
+        for k in keywords:
+            _idea_merge(found, run.free(
+                "hn", {"search": k, "kind": "recent stories"},
+                lambda k=k: _hn_search(" ".join(_idea_search_words(k)), since, titles=True)))
+        if keywords:
+            def papers(k=keywords[0], wait=bool(papers_asked)):
+                if wait and not os.environ.get("YT2MD_IDEAS_BASE"):
+                    _t.sleep(3)   # arXiv asks for no more than one request every three seconds
+                return _arxiv_search(k)
+            papers_asked += 1
+            _idea_merge(found, run.free("arxiv", {"search": keywords[0]}, papers))
+        web = _idea_query(p.get("web"))
+        if web:
+            _idea_merge(found, _idea_search_web(run, web))
+        old = read_before.get(q["id"]) or set()
+        recent = [i for i in found if i["url"] not in old
+                  and (_idea_item_date(i, today) or datetime.date.min) >= cutoff][:60]
+        n = 0
+        if recent:
+            listed = [{"id": k, "title": i["title"], "site": _idea_host(i["url"])}
+                      for k, i in enumerate(recent, 1)]
+            got = run.must(run.ask(
+                "count", "count", system=IDEA_OPENING + IDEA_PROMPTS["count"], schema=S.Sorted,
+                user=f"Question: {q['text']}" + (f"\nWhat it asks: {about}" if about else "")
+                     + f"\n\nItems:\n{_idea_data(listed)}"), "Counting recent reports")
+            seen, per_host = set(), {}
+            for pick in got["picks"]:
+                k = pick["id"]
+                if not 1 <= k <= len(recent) or k in seen:
+                    continue
+                if not (pick.get("on_topic") and pick.get("first_hand")):
+                    continue
+                seen.add(k)
+                host = _idea_host(recent[k - 1]["url"])
+                if host not in _IDEA_SHARED_HOSTS and per_host.get(host, 0) >= 2:
+                    continue   # a third page from one site isn't a third report
+                per_host[host] = per_host.get(host, 0) + 1
+                n += 1
+        counts.append({"question_id": q["id"], "question": q["text"], "recent": n,
+                       "dated": len(recent), "found": len(found)})
+        run.log(f"[idea] {n} recent first-hand: {q['text']}")
+        if n > best_n:   # a tie stays with the question that has waited longer
+            best, best_n = {"question": q, "found": found}, n
+    top = max((c["recent"] for c in counts), default=0)
+    if top < IDEA_CHOOSE_ENOUGH:
+        closest = next((c["question"] for c in counts if c["recent"] == top), "")
+        e = _IdeaStop("nothing", (
+            f"None of your {len(counts)} questions has enough recent first-hand reports "
+            f"just now: a question needs {IDEA_CHOOSE_ENOUGH}, and the most was {top}"
+            + (f", for \"{closest}\"" if top else "") + ". Nothing was researched. You can "
+            "still pick a question yourself."))
+        e.counts = counts
+        raise e
+    others = sorted((c["recent"] for c in counts if c["question_id"] != best["question"]["id"]),
+                    reverse=True)
+    note = (f"Chosen out of {len(counts)} questions because it had the most recent first-hand "
+            f"reports: {top}" + (f", and the next had {others[0]}." if others else "."))
+    return {**best, "counts": counts, "note": note}
 
 
 def _idea_read(run: _IdeaRun, item: dict, question: str, today, *,
@@ -10980,7 +11250,7 @@ def _idea_reader_note(verdict: dict) -> Optional[dict]:
 
 
 _IDEA_NEVER_CUT = ("title", "claim", "say_it", "bet")
-_IDEA_MUST_REMAIN = ("against", "unproven")   # a cut may never hide a weakness
+_IDEA_NEVER_HIDE = ("against", "unproven")   # a cut may never hide a weakness
 
 
 def _idea_sentences(text: str) -> List[str]:
@@ -10989,16 +11259,19 @@ def _idea_sentences(text: str) -> List[str]:
 
 
 def _idea_cut(idea: dict, problems: List[dict], sources: dict, tested: Optional[dict],
-              ctx: dict) -> Tuple[Optional[dict], List[dict], str]:
+              ctx: dict) -> Tuple[Optional[dict], List[dict], List[dict], str]:
     """The idea with every sentence the last check named taken out, the
-    sentences taken out, and why it can't be done ("" when it can).
+    sentences taken out, the ones kept but disputed, and why it can't be done
+    ("" when it can).
 
     Code cuts and writes nothing: only whole sentences, only the ones named,
-    never from the title, the claim, the line to say aloud or the bet. What is
-    left must still pass every rule code checks, and the argument against the
-    idea and what isn't proven must each still say something."""
+    never from the title, the claim, the line to say aloud or the bet. A named
+    sentence in the argument against the idea or in what isn't proven stays
+    where it is, since those are the idea's own caveats, and is shown with what
+    the check disputed. What is left must still pass every rule code checks."""
     out = json.loads(json.dumps(idea))
     cuts: List[dict] = []
+    disputed: List[dict] = []
 
     def take(text: str, named: str) -> Optional[str]:
         parts, want = _idea_sentences(text), _idea_norm(named)
@@ -11012,12 +11285,15 @@ def _idea_cut(idea: dict, problems: List[dict], sources: dict, tested: Optional[
         field = (re.match(r"[a-z_]+", str(p.get("field") or "").lower()) or [""])[0]
         named = p.get("sentence") or ""
         if field in _IDEA_NEVER_CUT:
-            return None, [], f"the overstatement is in the {field.replace('_', ' ')}, which is the idea itself"
+            return None, [], [], f"the overstatement is in the {field.replace('_', ' ')}, which is the idea itself"
         if not _idea_norm(named):
-            return None, [], f"the check named no sentence to cut ({p.get('why')})"
-        if any(c["field"] == field and _idea_norm(c["sentence"]) == _idea_norm(named) for c in cuts):
+            return None, [], [], "the check named no sentence to cut"
+        if any(c["field"] == field and _idea_norm(c["sentence"]) == _idea_norm(named)
+               for c in cuts + disputed):
             continue
-        if field in ("changing", "evidence"):
+        if field in _IDEA_NEVER_HIDE:
+            left = out[field] if take(out[field], named) is not None else None
+        elif field in ("changing", "evidence"):
             for row in out[field]:
                 left = take(row["text"], named)
                 if left is not None:
@@ -11026,24 +11302,21 @@ def _idea_cut(idea: dict, problems: List[dict], sources: dict, tested: Optional[
             else:
                 left = None
             out[field] = [r for r in out[field] if r["text"].strip()]
-        elif field in ("against", "reply", "unproven", "said_already"):
+        elif field in ("reply", "said_already"):
             left = take(out[field], named)
             if left is not None:
                 out[field] = left
         else:
             left = None
         if left is None:
-            return None, [], "a sentence the check named isn't a whole sentence of the write-up"
-        cuts.append({"field": field, "sentence": _idea_plain(named, 700),
-                     "why": _idea_plain(p.get("why"), 300)})
-    for field in _IDEA_MUST_REMAIN:
-        if len(out[field].split()) < 6:
-            return None, [], ("cutting would leave nothing under "
-                              + ("the argument against it" if field == "against" else "what isn't proven"))
+            return None, [], [], "a sentence the check named isn't a whole sentence of the write-up"
+        (disputed if field in _IDEA_NEVER_HIDE else cuts).append(
+            {"field": field, "sentence": _idea_plain(named, 700),
+             "why": _idea_plain(p.get("why"), 300)})
     left = _idea_code_problems(out, sources, tested, ctx)
     if left:
-        return None, [], f"the cuts would leave too little: {left[0]['field']}: {left[0]['why']}"
-    return out, cuts, ""
+        return None, [], [], f"the cuts would leave too little: {left[0]['field']}: {left[0]['why']}"
+    return out, cuts, disputed, ""
 
 
 def _idea_clean_idea(idea: dict) -> dict:
@@ -11059,6 +11332,63 @@ def _idea_clean_idea(idea: dict) -> dict:
     return out
 
 
+def _idea_follow(run: _IdeaRun, sources: dict, asked: str, today_text: str, cutoff,
+                 chosen: List[dict], read_all, known: dict) -> dict:
+    """The second search of a run. Has the model name the one recent
+    first-hand finding most worth following and the problem it shows, searches
+    for others who met that problem, and reads a few of them into `sources`.
+    Code checks that the finding's page is first-hand and recent; if it isn't,
+    or there is no room under the limit, nothing more is read. Returns what
+    was followed, with `told`: the lines the thinking steps are given."""
+    import datetime
+    S = _idea_schemas()
+    out = {"finding": "", "problem": "", "source": 0, "added": 0, "first_hand": 0, "told": ""}
+    run.step(2, "Following the most striking finding")
+    got = run.ask(
+        "follow", "follow", system=IDEA_OPENING + IDEA_PROMPTS["follow"], schema=S.Follow,
+        optional=True,
+        user=(f"{asked}\nToday: {today_text}\n"
+              f"A recent page is one published on or after {cutoff.isoformat()}.\n\n"
+              f"Notes on the pages read:\n{_idea_data([_idea_note(s) for s in sources.values()])}"
+              f"\n\nClaims already used or rejected, so not worth following again:\n"
+              f"{_idea_data(known)}"))
+    if got is None:
+        return out
+    if got["why"]:
+        run.notes.append("The second search was skipped: its plan couldn't be read.")
+        return out
+    plan = got["answer"]
+    src = sources.get(plan["source"])
+    finding, problem = _idea_plain(plan["finding"], 400), _idea_plain(plan["problem"], 400)
+    if (not src or not finding or not problem or not src["first_hand"]
+            or (_idea_date(src["published"]) or datetime.date.min) < cutoff):
+        run.notes.append("No second search was made: no recent first-hand finding stood out "
+                         "enough to follow.")
+        return out
+    out.update(finding=finding, problem=problem, source=src["n"])
+    out["told"] = (f"One finding was followed with a second search, from source {src['n']}: "
+                   f"{finding}\nThe problem it shows: {problem}\n")
+    tried = {i["url"] for i in chosen}
+    more: List[dict] = []
+    for q in [q for q in map(_idea_query, plan["searches"]) if q][:IDEA_FOLLOW_SEARCHES]:
+        _idea_merge(more, _idea_search_web(run, q, optional=True))
+    # Only what this search found: offered the first round's unread titles
+    # too, the choice went back to the question's own field.
+    more = [i for i in more if i["url"] not in tried]
+    picks = _idea_sort(run, "sort", IDEA_PROMPTS["sort_follow"],
+                       f"The finding: {finding}\nThe problem it shows: {problem}",
+                       more, IDEA_FOLLOW_PAGES, problem=True) if more else []
+    before = set(sources)
+    read_all(picks, 2, True, f"\nA problem to take notes on too, in any field: {problem}")
+    chosen.extend(picks)
+    new = [sources[n] for n in sources if n not in before]
+    out.update(added=len(new), first_hand=sum(1 for s in new if s["first_hand"]))
+    run.notes.append(
+        f"Followed one finding with a second search: {finding} It read {len(new)} more "
+        f"page{'' if len(new) == 1 else 's'}, {out['first_hand']} of them first-hand.")
+    return out
+
+
 def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     """The run itself. Returns the idea's body, or raises _IdeaStop with why
     there is none."""
@@ -11068,6 +11398,8 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     today = _idea_date(ctx["today"])
     since = int(datetime.datetime.combine(
         today - datetime.timedelta(days=IDEA_FRESH_DAYS), datetime.time()).timestamp())
+    wide = int(datetime.datetime.combine(
+        today - datetime.timedelta(days=IDEA_HN_WIDE_DAYS), datetime.time()).timestamp())
     question = ctx["question"]
     known = {"used": ctx["used"], "rejected": ctx["rejected"]}
     lost: List[dict] = []
@@ -11077,7 +11409,12 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     plan = run.must(run.ask(
         "plan", "plan", system=IDEA_OPENING + IDEA_PROMPTS["plan"], schema=S.Plan,
         user=f"Question: {question}\nToday: {ctx['today']}\n\n"
-             f"Claims already used or rejected:\n{_idea_data(known)}"), "Planning the search")
+             f"Claims already used or rejected, on any question:\n{_idea_data(known)}"),
+        "Planning the search")
+    # What the question asks, in the planner's words, travels with it from here
+    # on, so that a later step can't drift to whatever the searches turned up.
+    about = _idea_plain(plan.get("about"), 300)
+    asked = f"Question: {question}" + (f"\nWhat it asks: {about}" if about else "")
     web = [q for q in map(_idea_query, plan["web"]) if q][:6]
     keywords = [q for q in map(_idea_query, plan["keywords"]) if q][:4]
     if not web or not keywords:
@@ -11090,7 +11427,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     hn_ok = web_ok = False
     for k in keywords:
         got = run.free("hn", {"search": k, "kind": "stories"},
-                       lambda k=k: _hn_search(k, since))
+                       lambda k=k: _hn_keyword(k, since, wide))
         hn_ok |= got is not None
         _idea_merge(found, got)
     got = run.free("hn", {"search": "", "kind": "top stories"},
@@ -11119,22 +11456,26 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
                         "so there was nothing to read. Try again later.")
     for name in sorted(down):
         run.notes.append(f"{name} didn't answer, so this run went without it.")
+    _idea_merge(found, ctx.get("seed"))   # what choosing the question already turned up
+    if ctx.get("chosen_note"):
+        run.notes.append(ctx["chosen_note"])
     if not found:
         raise _IdeaStop("nothing", "The searches found nothing to read.")
 
     # 3. Choose what to read.
     run.step(1, "Choosing what to read")
-    chosen = _idea_sort(run, "sort", IDEA_PROMPTS["sort"], f"Question: {question}", found, 10)
+    chosen = _idea_sort(run, "sort", IDEA_PROMPTS["sort"], asked, found, 10)
     if not chosen:
-        raise _IdeaStop("nothing", "Nothing the searches found looked like a first-hand report.")
+        raise _IdeaStop("nothing", "Nothing the searches found looked like a first-hand report "
+                        "on the question.")
 
     # 4. Read, one page per call.
     sources: dict = {}
 
-    def read_all(items: List[dict], step: int, optional: bool) -> None:
+    def read_all(items: List[dict], step: int, optional: bool, looking_for: str = "") -> None:
         for i, item in enumerate(items, 1):
             run.step(step, f"Reading {i} of {len(items)}")
-            src = _idea_read(run, item, question, today, optional=optional)
+            src = _idea_read(run, item, question + looking_for, today, optional=optional)
             if src is None:
                 break   # no room left for optional reading
             if not src["skipped_why"]:
@@ -11162,13 +11503,21 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             _idea_merge(more, _idea_search_web(run, _idea_query(f"{q} {today.strftime('%B %Y')}") or q))
         late += [i for i in more if i["url"] not in tried and i["url"] not in {x["url"] for x in late}]
         picks = _idea_sort(run, "sort", IDEA_PROMPTS["sort_fresh"],
-                           f"Question: {question}\nToday: {ctx['today']}", late, 4) if late else []
+                           f"{asked}\nToday: {ctx['today']}", late, 4) if late else []
         read_all(picks, 2, False)
         chosen = chosen + picks
         if not recent():
             raise _IdeaStop("nothing", (
                 f"None of the first-hand reports read was dated in the last {IDEA_FRESH_DAYS} "
                 "days, and an idea needs one that recent."))
+
+    # The second search. The first one was planned before anything was read.
+    # Now one recent finding is followed to others who met the same problem,
+    # whatever their field and however long ago. It is optional work: it is
+    # skipped when it would leave too little for writing and checking.
+    followed = _idea_follow(run, sources, asked, ctx["today"], cutoff, chosen,
+                            read_all, known)
+    run.followed = {k: v for k, v in followed.items() if k != "told"} if followed["finding"] else {}
     first = [s for s in sources.values() if s["first_hand"]]
     if len(first) < ctx["need_sources"]:
         raise _IdeaStop("nothing", (
@@ -11184,7 +11533,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
     links = []
     for l in run.must(run.ask(
             "connect", "connect", system=IDEA_OPENING + IDEA_PROMPTS["connect"], schema=S.Links,
-            user=(f"Question: {question}\nToday: {ctx['today']}\n\n"
+            user=(f"Question: {question}\nToday: {ctx['today']}\n" + followed["told"] + "\n"
                   f"Fields the reader knows:\n{_idea_data(ctx.get('fields') or [])}\n\n"
                   f"Notes on the pages read:\n{notes}\n\n"
                   f"Claims already used or rejected:\n{_idea_data(known)}")),
@@ -11201,6 +11550,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
               f"at least one of them published on or after {cutoff.isoformat()}."
               + ("\nWrite four searches for someone who has already said it, not two."
                  if ctx["more_said"] else "")
+              + ("\n" + followed["told"].rstrip() if followed["told"] else "")
               + f"\n\nNotes on the pages read:\n{notes}"
               f"\n\nRough connections to other fields:\n{_idea_data(links)}"
               f"\n\nClaims already used or rejected:\n{_idea_data(known)}"
@@ -11222,7 +11572,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             candidates.append(c)
     if not candidates:
         why = (lost[0]["why_lost"] if lost else
-               _idea_plain(ideas["none_because"], 400) or "Nothing in the notes made an idea.")
+               _idea_whole(ideas["none_because"], 700) or "Nothing in the notes made an idea.")
         stop = _IdeaStop("nothing", why, lost[0]["claim"] if lost else "")
         stop.lost = lost
         raise stop
@@ -11345,6 +11695,7 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             return ""
 
         cuts: List[dict] = []
+        disputed: List[dict] = []
         problems, verdict = check(idea)
         reason = flagged(verdict)
         if not reason and problems:
@@ -11361,12 +11712,13 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
             if not reason and problems:
                 # Nothing more is written after the last check: code cuts the
                 # sentences it named, if the idea can stand without them.
-                shorter, cuts, why_not = _idea_cut(idea, problems, sources, tested, ctx)
+                shorter, cuts, disputed, why_not = _idea_cut(idea, problems, sources, tested, ctx)
                 if shorter is None:
                     p = problems[0]
                     reason = (f"After one rewrite a claim still said more than its sources: "
-                              f"{p['why']}" + (f" (\"{p['sentence'][:140]}\")" if p["sentence"] else "")
-                              + f" It couldn't simply be cut: {why_not}.")
+                              f"{str(p['why']).rstrip('. ')}"
+                              + (f" (\"{p['sentence'][:140]}\")" if p["sentence"] else "")
+                              + f". It couldn't simply be cut: {why_not}.")
                     lost.append({"claim": c["claim"], "why_lost": reason})
                     break   # the bar isn't lowered, and a rewrite isn't tried twice
                 idea = shorter
@@ -11381,7 +11733,8 @@ def _idea_steps(run: _IdeaRun, ctx: dict, save_source) -> dict:
                         "sources": backed, "guess": not backed}
             return {"idea": idea, "tested": tested, "lost": lost, "videos": videos[:10],
                     "who_said_it": [n for n in verdict["who_said_it"] if n in sources],
-                    "link": link, "checker_note": _idea_reader_note(verdict), "cut": cuts}
+                    "link": link, "checker_note": _idea_reader_note(verdict), "cut": cuts,
+                    "disputed": disputed}
         lost.append({"claim": c["claim"], "why_lost": reason})
         if not (verdict["same_as_used"] or _idea_same_claim(verdict, sources)
                 or verdict["refuted"]):
@@ -11438,23 +11791,33 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
     rows = _idea_rows("SELECT * FROM ideas WHERE id = ?", (idea_id,))
     if not rows or rows[0]["status"] != "running":
         raise ValueError(f"Idea {idea_id} isn't waiting to be run.")
-    question = _idea_rows("SELECT * FROM idea_questions WHERE id = ?", (rows[0]["question_id"],))
+    question_id = rows[0]["question_id"]
+    question = _idea_rows("SELECT * FROM idea_questions WHERE id = ?", (question_id,))
     folder = Path(replay) if replay else idea_run_dir(idea_id)
     folder.mkdir(parents=True, exist_ok=True)
     saved = folder / "question.json"
+    ctx: dict = {}
     if saved.exists():
         ctx = json.loads(saved.read_text())
     elif question:
         ctx = _idea_context(question[0])
         _atomic_write_json(saved, ctx)
-    else:
+    elif question_id:
         raise ValueError("The idea's question is gone.")
     lost: List[dict] = []
+    run = None
     try:
         backend = None
         if not replay:
             backend = AnthropicAPIBackend(provider_key("anthropic"))
             backend.can_use(sorted({idea_model_for(r) for r in IDEA_MODELS}))
+        if not ctx:   # no question was picked by hand: the evidence picks one
+            ctx = _idea_choose_question(idea_id, folder, backend, replay=bool(replay),
+                                        by_hand=by_hand, log=log)
+            _atomic_write_json(saved, ctx)
+        if not question_id:
+            question_id = _idea_take_question(idea_id, ctx)
+            question = _idea_rows("SELECT * FROM idea_questions WHERE id = ?", (question_id,))
         run = _IdeaRun(idea_id, folder, replay=bool(replay), by_hand=by_hand,
                        backend=backend, log=log)
         got = _idea_steps(run, ctx, lambda s: _idea_save_source(idea_id, s))
@@ -11462,30 +11825,80 @@ def run_idea(idea_id: int, *, replay: str = "", by_hand: bool = False, log=print
         body = {**idea, "tested": got["tested"], "question": ctx["question"],
                 "video_titles": got["videos"], "who_said_it": got["who_said_it"],
                 "link": got["link"], "checker_note": got["checker_note"],
-                "cut": got.get("cut") or [], "notes": run.notes}
+                "cut": got.get("cut") or [], "disputed": got.get("disputed") or [],
+                "notes": run.notes, "followed": getattr(run, "followed", {})}
         with _library_connect() as conn:
             conn.execute("INSERT OR REPLACE INTO idea_bets (idea_id, text, ends_on, confidence, "
                          "result) VALUES (?, ?, ?, ?, 'open')",
                          (idea_id, idea["bet"], idea["bet_ends"], idea["bet_confidence"]))
             if not replay or question:
                 conn.execute("UPDATE idea_questions SET standing = ? WHERE id = ?",
-                             (idea["standing"], rows[0]["question_id"]))
+                             (idea["standing"], question_id))
         _idea_finish(idea_id, "ready", claim=idea["claim"], body=body, lost=got["lost"])
     except _IdeaNeedsAnswer:
         raise
     except _IdeaStop as e:
-        _idea_finish(idea_id, e.status, reason=e.reason,
-                     body={"closest": e.closest, "question": ctx["question"]},
+        body = {"closest": e.closest, "question": ctx.get("question") or ""}
+        if getattr(e, "counts", None):
+            body["counts"] = e.counts
+        # Why this question, and what was followed, even when it found nothing.
+        if run is not None and run.notes:
+            body["notes"] = list(run.notes)
+        elif ctx.get("chosen_note"):
+            body["notes"] = [ctx["chosen_note"]]
+        if getattr(run, "followed", None):
+            body["followed"] = run.followed
+        _idea_finish(idea_id, e.status, reason=e.reason, body=body,
                      lost=getattr(e, "lost", None))
     except (LLMError, RuntimeError, OSError) as e:
         _idea_finish(idea_id, "failed", reason=_first_line(e)[:400],
-                     body={"question": ctx["question"]})
+                     body={"question": ctx.get("question") or ""})
     if not replay:
         _idea_prune_runs()
     return idea_detail(idea_id)
 
 
-def _idea_new_row(question_id: int) -> int:
+def _idea_choose_question(idea_id: int, folder: Path, backend, *, replay: bool,
+                          by_hand: bool, log) -> dict:
+    """Pick the question for a run that was started without one, and return
+    what the run knows before it starts. The small searches are kept in
+    `choose/` beside the run's own files, and cost money under the same idea."""
+    import datetime
+    active = _idea_rows("SELECT * FROM idea_questions WHERE status = 'active' "
+                        "ORDER BY COALESCE(last_used_at, 0), id")
+    if not active:
+        raise _IdeaStop("failed", "The notebook has no question to work on. Add one first.")
+    read_before: dict = {}
+    for r in _idea_rows("SELECT i.question_id, s.url FROM idea_sources s "
+                        "JOIN ideas i ON i.id = s.idea_id WHERE i.question_id IS NOT NULL"):
+        read_before.setdefault(r["question_id"], set()).add(r["url"])
+    look = _IdeaRun(idea_id, folder / "choose", replay=replay, by_hand=by_hand,
+                    backend=backend, log=log)
+    got = _idea_choose(look, active, datetime.date.today(), read_before)
+    ctx = _idea_context(got["question"])
+    ctx.update(seed=got["found"], chosen_note=got["note"], counts=got["counts"])
+    return ctx
+
+
+def _idea_take_question(idea_id: int, ctx: dict) -> Optional[int]:
+    """Give a run that chose its own question that question, here and on the
+    Jobs page."""
+    import time as _t
+    rows = _idea_rows("SELECT id FROM idea_questions WHERE id = ? AND text = ?",
+                      (ctx.get("question_id"), ctx.get("question")))
+    if not rows:     # a replay of a run from another library
+        return None
+    with _library_connect() as conn:
+        conn.execute("UPDATE idea_questions SET last_used_at = ? WHERE id = ?",
+                     (_t.time(), rows[0]["id"]))
+        conn.execute("UPDATE ideas SET question_id = ? WHERE id = ?", (rows[0]["id"], idea_id))
+        job = conn.execute("SELECT job_id FROM ideas WHERE id = ?", (idea_id,)).fetchone()[0]
+        if job:
+            conn.execute("UPDATE jobs SET title = ? WHERE id = ?", (ctx["question"], job))
+    return rows[0]["id"]
+
+
+def _idea_new_row(question_id: Optional[int]) -> int:
     import time as _t
     now = _t.time()
     with _library_connect() as conn:
@@ -11499,6 +11912,19 @@ def _idea_drop_row(idea_id: int) -> None:
         for table in ("idea_sources", "idea_candidates", "idea_spend", "idea_bets"):
             conn.execute(f"DELETE FROM {table} WHERE idea_id = ?", (idea_id,))
         conn.execute("DELETE FROM ideas WHERE id = ?", (idea_id,))
+
+
+def idea_chooses() -> int:
+    """How many questions a run started without one would look at: none when
+    there is nothing to choose between."""
+    n = len(_idea_rows("SELECT id FROM idea_questions WHERE status = 'active'"))
+    return min(n, IDEA_CHOOSE_MOST) if n > 1 else 0
+
+
+def _idea_fixed_question(question_id: Optional[int]) -> Optional[dict]:
+    """The question a run starts with: the one picked by hand, the only one
+    there is, or None when the run chooses by the evidence."""
+    return None if not question_id and idea_chooses() else _idea_pick_question(question_id)
 
 
 def _idea_pick_question(question_id: Optional[int]) -> dict:
@@ -11524,10 +11950,10 @@ def start_idea(question_id: Optional[int] = None) -> dict:
     gate = idea_gate()
     if gate:
         return {"status": "blocked", **gate}
-    question = _idea_pick_question(question_id)
-    idea_id = _idea_new_row(question["id"])
+    question = _idea_fixed_question(question_id)
+    idea_id = _idea_new_row(question["id"] if question else None)
     got = spawn_job(["idea", "run", "--id", str(idea_id)], kind="idea", video_id="idea",
-                    title=question["text"])
+                    title=question["text"] if question else "Choosing a question")
     if got["status"] != "started":
         _idea_drop_row(idea_id)
         return {"status": got["status"]}
@@ -11641,7 +12067,8 @@ def ideas_page() -> dict:
     gate = idea_gate()
     if gate is None and not any(q["status"] == "active" for q in questions):
         gate = {"why": "empty", "reason": "Start with a question you keep coming back to."}
-    following = next_idea_question()
+    choosing = idea_chooses()
+    following = None if choosing else next_idea_question()
     ideas = _idea_rows(
         "SELECT i.id, i.status, i.claim, i.reason, i.started_at, i.answer, i.brought_up_at, "
         "i.body, q.text AS question, "
@@ -11690,6 +12117,12 @@ def ideas_page() -> dict:
         "price_line": f"Usually about ${IDEA_TYPICAL_USD:.2f}, and never more than ${cap:.2f}.",
         "questions": [{**q, "guess": bool(q["guess"])} for q in questions],
         "next_question": following["id"] if following else None,
+        # With more than one question, a run that isn't given one picks it.
+        "choose": bool(choosing),
+        "choose_line": (f"Ideas first takes a quick look at each of your {choosing} questions and "
+                        "researches the one with the most recent first-hand reports. That adds "
+                        f"about ${choosing * IDEA_CHOOSE_USD_EACH:.2f}, inside the same limit."
+                        if choosing else ""),
         "ask_pause": pause,
         "running": running,
         "current": idea_detail(current["id"]) if current and current["status"] != "running" else None,
@@ -11714,15 +12147,24 @@ def _ideas_rev() -> list:
 
 def idea_dry_run(question_id: Optional[int] = None) -> dict:
     """What a run would do and the most it could cost. Calls nothing."""
-    question = _idea_pick_question(question_id)
+    question = _idea_fixed_question(question_id)
     cap, month_cap = _idea_caps()
+    n = 0 if question else idea_chooses()
     return {
-        "question": question["text"],
-        "steps": ["Plan the search (1 call)",
+        "question": question["text"] if question else
+        f"the one of your {n} questions with the most recent first-hand reports",
+        "choose_usd": round(n * IDEA_CHOOSE_USD_EACH, 2),
+        "steps": ([f"Choose the question: for each of {n}, Hacker News 2, arXiv 1, web search 1 "
+                   f"and a count ({n + 1} small calls). Stop if none has "
+                   f"{IDEA_CHOOSE_ENOUGH} recent first-hand reports"] if n else []) + [
+                  "Plan the search (1 call)",
                   "Gather titles: Hacker News 5, arXiv 2, web search 6",
                   "Choose up to 10 pages to read (1 call)",
                   "Read them, one page per call",
                   "If none is recent: web search 2 more, up to 4 more pages",
+                  "Follow the most striking recent finding to others who met the same problem, "
+                  f"in any field and of any age (1 call, web search {IDEA_FOLLOW_SEARCHES}, "
+                  f"up to {IDEA_FOLLOW_PAGES} more pages; about ${IDEA_FOLLOW_USD:.2f})",
                   "List links to problems solved in other fields (1 call)",
                   "Choose the idea (1 call)",
                   "Look for who disagrees and who said it already: web 4, Hacker News 2, "
@@ -11732,7 +12174,7 @@ def idea_dry_run(question_id: Optional[int] = None) -> dict:
                   "Write it up (1 call)",
                   "Check every claim (1 call, then at most 1 rewrite and 1 recheck)"],
         "models": {r: idea_model_for(r) for r in IDEA_MODELS},
-        "typical_usd": IDEA_TYPICAL_USD, "most_usd": cap,
+        "typical_usd": round(IDEA_TYPICAL_USD + n * IDEA_CHOOSE_USD_EACH, 2), "most_usd": cap,
         "month_left_usd": round(max(0.0, month_cap - idea_month_spent()), 2),
         "blocked": (idea_gate() or {}).get("reason", ""),
     }
@@ -11777,6 +12219,10 @@ def _print_idea(d: dict) -> None:
                   "for saying more than the sources:")
             for c in cut:
                 print(f"  - \"{c['sentence']}\"\n    {c['why']}")
+        for d in b.get("disputed") or []:
+            print("\nKept, but the last check disputed this sentence under "
+                  + ("the argument against it" if d["field"] == "against" else "what isn't proven")
+                  + f":\n  \"{d['sentence']}\"\n  {d['why']}")
         note = b.get("checker_note")
         if note:
             print("\nA note from the check, for you to weigh: "
@@ -11865,6 +12311,9 @@ def _cmd_idea_run(args) -> int:
         print(f"Question: {plan['question']}\n")
         for n, step in enumerate(plan["steps"], 1):
             print(f"  {n}. {step}")
+        if plan["choose_usd"]:
+            print(f"\nChoosing the question adds about ${plan['choose_usd']:.2f}, inside the "
+                  "same limit. --question N skips it.")
         print(f"\nModels: {plan['models']['think']} and {plan['models']['sort']}")
         print(f"Usually about ${plan['typical_usd']:.2f}, and never more than "
               f"${plan['most_usd']:.2f}. Left for ideas this month: ${plan['month_left_usd']:.2f}.")
@@ -11889,7 +12338,7 @@ def _cmd_idea_run(args) -> int:
                 question_id = (rows[0]["id"] if rows else
                                save_idea_question(text=ctx["question"], status="paused")["id"])
             else:
-                question_id = _idea_pick_question(args.question)["id"]
+                question_id = (_idea_fixed_question(args.question) or {}).get("id")
         else:
             gate = idea_gate()
             if gate:
@@ -11898,10 +12347,13 @@ def _cmd_idea_run(args) -> int:
             if (not lock.acquire() or
                     _job_query("SELECT 1 FROM jobs WHERE kind = 'idea' AND phase = 'running'")):
                 sys.exit("An idea is already being worked on.")
-            question_id = _idea_pick_question(args.question)["id"]
+            question_id = (_idea_fixed_question(args.question) or {}).get("id")
         idea_id = _idea_new_row(question_id)
     try:
-        d = run_idea(idea_id, replay=args.replay or "", by_hand=args.by_hand)
+        # With --json the answer is the only thing on stdout; progress goes
+        # to stderr, so the output can be read as JSON as it is.
+        say = (lambda *a, **k: print(*a, file=sys.stderr, **k)) if args.json else print
+        d = run_idea(idea_id, replay=args.replay or "", by_hand=args.by_hand, log=say)
     except _IdeaNeedsAnswer as e:
         _idea_drop_row(idea_id)
         request = Path(str(e))
@@ -12926,7 +13378,7 @@ def _subcommand_main(argv: List[str]) -> int:
     idea_sub = idea_p.add_subparsers(dest="idea_cmd", required=True)
     ir = idea_sub.add_parser("run", help="Find an idea (paid, unless --dry-run or --replay)")
     ir.add_argument("--question", type=int, help="Question number (default: the one "
-                                                 "that has waited longest)")
+                                                 "with the most recent first-hand reports)")
     ir.add_argument("--dry-run", action="store_true",
                     help="Print the question, the steps and the most it could cost; call nothing")
     ir.add_argument("--replay", metavar="DIR",

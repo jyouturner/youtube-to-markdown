@@ -130,18 +130,25 @@ fn start_here(s: &App, k: &Kit) -> El {
 fn next_up(s: &App, k: &Kit, last: Option<&Value>) -> El {
     let i = &s.ideas;
     let p = &i.page;
-    let Some(q) = i.next_question() else { return el() };
+    let chooses = i.chooses();
+    let q = i.next_question();
+    if q.is_none() && !chooses {
+        return el();
+    }
     let label = match last {
         _ if i.starting => "Starting…",
         _ => "Find an idea",
     };
-    let mut c = card(k).child(small(k, "Next question")).child(text(st(q, "text").to_owned()).font(title_font(k, 18.0)).color(k.c.text_base).wrap());
-    if !st(q, "why").is_empty() {
-        c = c.child(note(k, st(q, "why")));
+    let title = q.map_or("Ideas will choose the question", |q| st(q, "text"));
+    let why = q.map_or(st(p, "choose_line"), |q| st(q, "why"));
+    let mut c = card(k).child(small(k, "Next question")).child(text(title.to_owned()).font(title_font(k, 18.0)).color(k.c.text_base).wrap());
+    if !why.is_empty() {
+        c = c.child(note(k, why));
     }
     let mut press = buttons().child(button(k, "idea-find", label, ButtonVariant::Contrast, |s, _| s.find_idea()));
     if i.active().len() > 1 {
-        press = press.child(button(k, "idea-other", "Another question", ButtonVariant::Ghost, |s, _| s.another_question()));
+        let other = if chooses { "Pick one myself" } else { "Another question" };
+        press = press.child(button(k, "idea-other", other, ButtonVariant::Ghost, |s, _| s.another_question()));
     }
     let month = format!("{} {} of {} used this month.", st(p, "price_line"), usd(num(p, "month_spent_usd")), usd(num(p, "month_cap_usd")));
     c.child(press).child(small(k, month).wrap())
@@ -181,6 +188,9 @@ fn no_idea(idea: &Value, k: &Kit, again: Option<&str>) -> El {
         }
         if !st(idea, "reason").is_empty() {
             c = c.child(labelled(k, "Why it fell short", st(idea, "reason")));
+        }
+        for n in strings(part(idea, "body"), "notes") {
+            c = c.child(small(k, n).wrap());
         }
         return c.child(small(k, cost));
     }
@@ -281,9 +291,9 @@ fn the_idea(s: &App, idea: &Value, k: &Kit) -> El {
         .child(section(
             k,
             "The best argument against it",
-            col().w_full().gap(10.0).child(para(k, format!("{} {}", st(b, "against"), cited(b, "against_sources")).trim().to_owned())).child(labelled(k, "The reply", st(b, "reply"))),
+            col().w_full().gap(10.0).child(para(k, format!("{} {}", st(b, "against"), cited(b, "against_sources")).trim().to_owned())).child(disputes(b, "against", k)).child(labelled(k, "The reply", st(b, "reply"))),
         ))
-        .child(section(k, "What isn't proven", para(k, st(b, "unproven"))))
+        .child(section(k, "What isn't proven", col().w_full().gap(10.0).child(para(k, st(b, "unproven"))).child(disputes(b, "unproven", k))))
         .child(section(
             k,
             "The bet",
@@ -345,6 +355,26 @@ fn borrowed(link: &Value, k: &Kit) -> El {
 
 /// What the final check thought of the idea as a matter of taste. It never
 /// stops an idea: the reader decides.
+/// Caveats the last check disputed. They stay in the text above; this says
+/// which sentence and what the check thought was wrong with it.
+fn disputes(b: &Value, field: &str, k: &Kit) -> El {
+    let mut c = col().w_full().gap(8.0);
+    if !list(b, "disputed").iter().any(|d| st(d, "field") == field) {
+        return el();
+    }
+    for d in list(b, "disputed").iter().filter(|d| st(d, "field") == field) {
+        c = c.child(
+            card(k)
+                .gap(4.0)
+                .child(text("The check disputed a sentence here").font(k.ty.small_medium).color(k.c.text_muted))
+                .child(para(k, format!("\u{201c}{}\u{201d}", st(d, "sentence"))))
+                .child(labelled(k, "What it disputed", st(d, "why")))
+                .child(small(k, "The sentence was kept, because it is one of the idea's own caveats.").wrap()),
+        );
+    }
+    c
+}
+
 fn checker_note(n: &Value, k: &Kit) -> El {
     let what = match (flag(n, "familiar"), flag(n, "not_worth_saying")) {
         (true, true) => "The check thought this may be familiar already, and may not be worth bringing up.",

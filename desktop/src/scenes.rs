@@ -96,10 +96,11 @@ pub const ALL: &[Scene] = &[
         pretend_ideas(s, "", "", "null", &idea, "[]", "[]", QUESTIONS);
     }),
     ("ideas-cut", |s| {
-        // One sentence still said too much after the rewrite, so code took it out.
+        // One sentence still said too much after the rewrite, so code took it out;
+        // a disputed caveat stays, with what the check disputed.
         let idea = an_idea("null").replace(
             r#""checker_note":null"#,
-            r#""checker_note":null,"cut":[{"field":"unproven","sentence":"Every bakery that tries a second till will keep it.","why":"No page follows a bakery for longer than one season."}]"#,
+            r#""checker_note":null,"cut":[{"field":"unproven","sentence":"Every bakery that tries a second till will keep it.","why":"No page follows a bakery for longer than one season."}],"disputed":[{"field":"unproven","sentence":"Nobody has published a before-and-after from a shop that made the change.","why":"One page that was read gives a before-and-after, though only for a single week."}]"#,
         );
         pretend_ideas(s, "", "", "null", &idea, "[]", "[]", QUESTIONS);
         s.ideas.open.extend(["cut"]);
@@ -270,8 +271,8 @@ fn pretend_ideas(s: &mut App, why: &str, reason: &str, running: &str, current: &
     start(s);
     s.route = Route::Ideas;
     let text = format!(
-        r#"{{"ready":{ready},"why":"{why}","reason":"{reason}","cap_usd":2.0,"month_cap_usd":8.0,"month_spent_usd":2.43,"typical_usd":1.35,
-        "price_line":"Usually about $1.35, and never more than $2.00.","questions":{questions},"next_question":1,"ask_pause":null,
+        r#"{{"ready":{ready},"why":"{why}","reason":"{reason}","cap_usd":2.0,"month_cap_usd":8.0,"month_spent_usd":2.43,"typical_usd":1.55,
+        "price_line":"Usually about $1.55, and never more than $2.00.","questions":{questions},"next_question":1,"ask_pause":null,
         "running":{running},"current":{current},"ideas":{ideas},"bets":{bets},
         "answers":[{{"key":"bring_up","label":"I'd bring it up"}},{{"key":"not_mine","label":"Good, not my topic"}},{{"key":"obvious","label":"Too obvious"}},{{"key":"unconvinced","label":"Not convinced"}}],
         "leaves":"What leaves this computer: your questions, the fields you know, the notes and your answers go to Anthropic. Search words go to Hacker News, arXiv and Anthropic's web search.",
