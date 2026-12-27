@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""House rules for youtube_to_markdown.py that a program can check.
+"""House rules for youtube_to_markdown.py that a program can check, and, when
+run without a file, whether desktop/FEATURES.md still matches the app.
 
 Each rule here used to be a sentence in CLAUDE.md. Free and instant: it only
 reads the source, it runs nothing.
@@ -226,6 +227,76 @@ def blind_spots(source: str):
             if after.get(rule, 0) - before.get(rule, 0) < len(snippets)]
 
 
+# ---- the app's feature map (desktop/FEATURES.md) ---------------------------------
+
+DESKTOP = SCRIPT.parent / "desktop"
+FEATURE_MAP = DESKTOP / "FEATURES.md"
+# Names the Rune kit gives its own parts; they are not written in desktop/src.
+KIT_NAMES = re.compile(r"^(segment\d+|close|input)$")
+_HOLE = re.compile(r"\{[^}]*\}|<[^>]*>")
+
+
+def _same_name(asked: str, written: str) -> bool:
+    """`digest-<id>` in the map and `digest-{}` in the source are the same name."""
+    a, b = _HOLE.sub("\0", asked), _HOLE.sub("\0", written)
+    if "\0" not in a and "\0" not in b:
+        return a == b
+    as_pattern = lambda t: re.compile(
+        "".join(".+" if part == "\0" else re.escape(part)
+                for part in re.split("(\0)", t)) + r"\Z")
+    fill = lambda t: t.replace("\0", "x")
+    return bool(as_pattern(b).match(fill(a)) or as_pattern(a).match(fill(b)))
+
+
+def check_feature_map(map_text: str, scenes_rs: str, state_rs: str, all_rs: str):
+    """The map can't name a scene, an element or a screen the app no longer has,
+    and can't leave a screen out."""
+    found = []
+    scenes = set(re.findall(r'^\s*\("([a-z0-9-]+)",', scenes_rs, re.M))
+    names = set(re.findall(r'"([A-Za-z0-9_{}:.-]+)"', all_rs))
+    for number, line in enumerate(map_text.splitlines(), 1):
+        cells = [c.strip() for c in line.split("|")]
+        if not line.startswith("|") or len(cells) < 5 or set(cells[1]) <= set("-") \
+                or cells[2] == "Scene":
+            continue
+        for scene in re.findall(r"`([^`]+)`", cells[2]):
+            if scene not in scenes:
+                found.append((number, "feature-map", f"no scene called {scene!r} in "
+                              "desktop/src/scenes.rs; fix the row or drop it"))
+        for name in re.findall(r"(?:click|tap):([^\s`,|]+)", cells[3]):
+            if KIT_NAMES.match(name):
+                continue
+            if not any(_same_name(name, n) for n in names
+                       if n[:1] == name[:1]):
+                found.append((number, "feature-map", f"nothing in desktop/src is named "
+                              f"{name!r}; the element was renamed or removed, so fix the row"))
+    body = re.search(r"pub enum Route \{(.*?)\}", state_rs, re.S)
+    for screen in re.findall(r"\b([A-Z]\w+)\b", body.group(1) if body else ""):
+        if f"Route::{screen}" not in map_text:
+            found.append((1, "feature-map", f"the screen Route::{screen} is not in "
+                          "desktop/FEATURES.md; add its rows, or list it under 'Not mapped yet'"))
+    return found
+
+
+def feature_map_findings():
+    if not FEATURE_MAP.exists():
+        return []
+    read = lambda p: p.read_text(encoding="utf-8")
+    src = sorted((DESKTOP / "src").rglob("*.rs"))
+    args = (read(DESKTOP / "src" / "scenes.rs"), read(DESKTOP / "src" / "state.rs"),
+            "\n".join(read(p) for p in src))
+    found = check_feature_map(read(FEATURE_MAP), *args)
+    # A map that is wrong in three ways, to prove this still catches each.
+    planted = ("| What | Scene | Steps | Works when |\n|---|---|---|---|\n"
+               "| x | `no-such-scene` | `click:no-such-button` | y |\n")
+    caught = " ".join(m for _, _, m in check_feature_map(planted, *args))
+    for want in ("no-such-scene", "no-such-button", "Route::Library"):
+        if want not in caught:
+            found.append((1, "feature-map", "the checker no longer catches its own planted "
+                          f"example ({want}); fix tests/check_rules.py"))
+    return found
+
+
 def main(argv):
     path = Path(argv[1]) if len(argv) > 1 else SCRIPT
     try:
@@ -239,6 +310,10 @@ def main(argv):
         return 1
     for line, rule, message in found:
         print(f"{path.name}:{line}: [{rule}] {message}", file=sys.stderr)
+    on_map = feature_map_findings() if len(argv) == 1 else []
+    for line, rule, message in on_map:
+        print(f"desktop/FEATURES.md:{line}: [{rule}] {message}", file=sys.stderr)
+    found = found + on_map
     if found:
         print(f"{len(found)} rule(s) broken. See tests/check_rules.py.", file=sys.stderr)
         return 1

@@ -54,6 +54,15 @@ target/debug/yt2md-desktop --snap reader.png --scene reader --settle --size 1120
 The engine check uses a throwaway library and stand-ins for the AI providers, so it is
 free. Scenes read whatever library `YT2MD_DATA` points at.
 
+To press things and read what the screen then shows, without a window:
+
+```bash
+python3 ../tests/try_app.py reader click:save --expect "Unsave"
+```
+
+`FEATURES.md` lists what is on the library, reader and Ideas screens and the steps that
+check each. `python3 ../tests/check_rules.py` fails when that list and the app disagree.
+
 ## Package it
 
 ```bash

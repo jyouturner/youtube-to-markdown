@@ -14,6 +14,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **Rule check**: `python3 tests/check_rules.py` — instant, free, reads the source only. It holds the house rules a program can check (how tools are found, links to videos, names of made files, background processes, `cache=True`, the two places a subcommand is wired, a progress row per stage). The engine check runs it too.
 
+- **Try the app**: after changing `desktop/src` or a route the app calls, open the screen and press the thing: `python3 tests/try_app.py <scene> [steps] --expect TEXT` (free, no window; rows to run are in `desktop/FEATURES.md`, how to in the `try-app` skill). Show what it printed before saying a change works.
+
 There is no unit-test suite for the Python file. The PostToolUse hook in `.claude/settings.json` blocks (exit 2) an edit that leaves a `.py` unparseable or makes `youtube_to_markdown.py` break a rule in `tests/check_rules.py`; its message says which line and what to use instead. A rule that can be checked goes there, not here.
 
 ## Architecture
