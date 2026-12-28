@@ -117,6 +117,9 @@ gh run list --workflow windows.yml
 2. Build and check the Mac app, push, and wait for the Windows workflow to pass.
 3. Put `yt2md.dmg` and the workflow's `yt2md-windows-x64.zip` on a GitHub release,
    with their SHA-256 checksums and a link to `packaging/THIRD-PARTY.md`.
+4. Keep those two file names, and don't mark the release as a pre-release. The
+   download links in `../README.md` point at `releases/latest/download/<name>`,
+   which GitHub answers only from the newest full release.
 
 ## Move to a newer Rune
 

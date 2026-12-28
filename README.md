@@ -4,6 +4,10 @@ Follow the channels you care about and read their new videos in minutes.
 Everything you read stays in a library on your computer that you can
 search, question and reuse.
 
+**Download the app:** [Mac (Apple silicon)](https://github.com/jyouturner/youtube-to-markdown/releases/latest/download/yt2md.dmg) ·
+[Windows (64-bit)](https://github.com/jyouturner/youtube-to-markdown/releases/latest/download/yt2md-windows-x64.zip) ·
+[first steps](#the-desktop-app)
+
 yt2md is a desktop app and a command-line tool. YouTube can already summarize
 the video you have open. yt2md is for the videos you'd rather not open at all:
 
@@ -47,7 +51,13 @@ the menu bar (Mac) or notification area (Windows). It needs an Apple silicon Mac
 with macOS 14 or later, or 64-bit Windows 10 or 11 on Intel or AMD. It carries
 everything it needs, so you can skip the command-line install below.
 
-**[Download it from the Releases page](https://github.com/jyouturner/youtube-to-markdown/releases)**
+| | Download | |
+|---|---|---|
+| **Mac** | **[yt2md.dmg](https://github.com/jyouturner/youtube-to-markdown/releases/latest/download/yt2md.dmg)** | Apple silicon, macOS 14 or later |
+| **Windows** | **[yt2md-windows-x64.zip](https://github.com/jyouturner/youtube-to-markdown/releases/latest/download/yt2md-windows-x64.zip)** | 64-bit Windows 10 or 11 |
+
+These links always fetch the newest version. What changed in it, and older versions,
+are on the [Releases page](https://github.com/jyouturner/youtube-to-markdown/releases).
 
 - **Mac**: open `yt2md.dmg` and drag yt2md to Applications. The first time you open
   it, macOS blocks it, because it isn't signed with an Apple developer account.
@@ -56,7 +66,7 @@ everything it needs, so you can skip the command-line install below.
   `yt2md.exe` in the folder. If Windows says it protected your PC, choose
   **More info**, then **Run anyway**.
 
-Only do that for a copy from the page above. These are test versions; the Windows
+Only do that for a copy from the links above. These are test versions; the Windows
 one has only been checked on GitHub's build machines. To build the app yourself, see
 [desktop/README.md](desktop/README.md).
 
