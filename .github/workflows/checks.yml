@@ -1,0 +1,77 @@
+# The quick checks, on every pull request into main, so a change shows a result before it
+# is merged. On a Mac, because that is the main path. Stand-ins for the AI providers: no
+# secrets, nothing spent. The slower Windows build still runs after the merge (windows.yml).
+#
+# No `paths:` filter on purpose: if this is ever made a required check, a pull request it
+# skipped would wait for ever.
+name: Checks
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  checks:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+
+      - name: House rules and the feature map
+        run: python3 tests/check_rules.py
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { enable-cache: false }
+      - name: ffmpeg
+        run: command -v ffmpeg || brew install --quiet ffmpeg
+        env: { HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1" }
+
+      # Also leaves the sample library where tests/try_app.py looks for it, and the
+      # .venv the development build starts its engine from.
+      - name: Engine check
+        run: uv run --frozen --python 3.12 python tests/check_engine.py
+        env: { YT2MD_KEEP_LIBRARY: "${{ github.workspace }}/desktop/target/try-app/library" }
+
+      - run: rustup toolchain install
+        working-directory: desktop
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: desktop, cache-on-failure: true }
+      - name: App tests
+        run: cargo test --locked
+        working-directory: desktop
+      - name: Build the app
+        run: cargo build --locked
+        working-directory: desktop
+
+      # A few rows of desktop/FEATURES.md: open the screen, press the thing, read it.
+      - name: Try the app
+        run: |
+          try() { echo "::group::$*"; python3 tests/try_app.py --no-build "$@" > out.txt 2>&1 && r=0 || r=$?; head -60 out.txt; echo "::endgroup::"; return $r; }
+          try library --expect "clip one"
+          try library click:nav-unread --expect "Unread"
+          try reader click:segment3 --expect "Transcript"
+          try reader click:save --expect "Unsave"
+          try reader click:mark-read --expect "Mark unread"
+          try reader click:delete --expect "Delete this digest?"
+          try ideas-idea click:fold-sources --expect "What the author sells"
+          try ideas-ready click:idea-find --expect "Ideas needs an Anthropic key"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: screens
+          path: desktop/target/try-app/*.png
+          if-no-files-found: ignore
+          retention-days: 3

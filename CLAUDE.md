@@ -10,6 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **Engine check**: `uv run python tests/check_engine.py` — about a minute, free (throwaway library, stand-ins for all three AI providers, no `.env`). Run after touching `cmd_engine`, jobs, locks, `find_tool`, playable copies, or the price readers. Pass `desktop/dist/yt2md.app` to check the packaged engine instead.
 - **Windows**: `.github/workflows/windows.yml` builds the zip, runs `cargo test` and the engine check (packaged and source), and opens the app, on GitHub's Windows machines. No secrets. It is the only place Windows code gets run, so push to `feat/windows` or `main` to test it.
+- **Pull requests**: `.github/workflows/checks.yml` runs the rule check, the engine check, `cargo test` and a few `try_app.py` rows on a Mac for every pull request into `main`. No secrets. A new check that should run before a merge goes there.
 - **Desktop app**: see `desktop/README.md`. Always set `YT2MD_DATA` to a copy when running a development build.
 
 - **Rule check**: `python3 tests/check_rules.py` — instant, free, reads the source only. It holds the house rules a program can check (how tools are found, links to videos, names of made files, background processes, `cache=True`, the two places a subcommand is wired, a progress row per stage). The engine check runs it too.
