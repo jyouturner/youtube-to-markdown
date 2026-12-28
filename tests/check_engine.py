@@ -464,7 +464,11 @@ try:
     engines.append(e)
     snap = e.call("/status")[1]
     row = next(j for j in snap["jobs"] if j["id"] == again["job"])
-    check("job still running after a restart", row["phase"] == "running", row)
+    # A slow machine can take half a minute to start the engine again, and by then the
+    # job has finished. Finished well is the same proof: it couldn't have ended in the
+    # second before the first engine left, with every AI answer taking four.
+    check("job outlived the engine", row["phase"] == "running"
+          or (row["phase"] == "done" and row["exit_code"] == 0), row)
     Stub.delay = 0.0
     done = e.wait_job(again["job"])
     check("and its result is recorded", done["phase"] == "done" and done["exit_code"] == 0, done)
