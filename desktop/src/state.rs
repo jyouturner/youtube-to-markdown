@@ -333,6 +333,7 @@ pub struct App {
     /// What one more video usually costs, and from what price the engine asks.
     pub usual: Value,
     pub deleting: bool,
+    pub about: bool,
 
     pub subs: Value,
     pub channel: TextEdit,
@@ -394,6 +395,7 @@ impl App {
             add: Add::default(),
             usual: Value::Null,
             deleting: false,
+            about: false,
             subs: Value::Null,
             channel: TextEdit::new(""),
             adding_channel: false,

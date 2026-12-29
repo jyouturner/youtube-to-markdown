@@ -1,5 +1,6 @@
 //! The window: sidebar, page, dialogs and messages.
 
+mod about;
 mod activity;
 mod add;
 mod ask;
@@ -73,6 +74,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .reduced_motion(cx.is_reduced_motion())
         .build(&k);
     add::dialog(s, &k, &mut layer);
+    about::dialog(s, &k, &mut layer);
     if s.drop_hover {
         layer.push(drop_sheet(&k));
     }

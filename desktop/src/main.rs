@@ -58,7 +58,7 @@ fn main() {
         scenes: scenes::ALL,
         ..AppSpec::new("yt2md", (1120.0, 780.0), App::new, views::view)
     };
-    let app = rune::App::new(spec)
+    let mut app = rune::App::new(spec)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true, ..Chrome::default() })
         .keep_running()
         .media_keys()
@@ -74,6 +74,14 @@ fn main() {
         })
         .menu_item(MenuItem::new("Add…", |s: &mut App, _| s.open_add(Vec::new())).menu("File").key_equivalent("cmd+n".parse().expect("a valid shortcut")))
         .menu_item(MenuItem::new("Check Subscriptions Now", |s: &mut App, _| s.check_now()).menu("File"));
+    if cfg!(windows) {
+        // macOS adds these by itself, in the menu named after the app.
+        app = app
+            .menu_item(MenuItem::separator().menu("File"))
+            .menu_item(MenuItem::new("Settings", |s: &mut App, _| s.go(Route::Settings)).menu("File").key_equivalent("cmd+,".parse().expect("a valid shortcut")))
+            .menu_item(MenuItem::new("Quit yt2md", |_: &mut App, tx| tx.quit()).menu("File"))
+            .menu_item(MenuItem::new("About yt2md", |s: &mut App, _| s.about = true).menu("Help"));
+    }
     let handle = app.handle();
     *clicked.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
     let tray: Arc<Mutex<Option<Tray>>> = Arc::default();
@@ -192,6 +200,7 @@ fn tray_menu(s: &App) -> Vec<TrayItem> {
         TrayItem::action("check", "Check Subscriptions Now"),
         TrayItem::action("subscriptions", "Subscriptions…"),
         TrayItem::Separator,
+        TrayItem::action("about", "About yt2md"),
         TrayItem::action("quit", "Quit yt2md"),
     ]
 }
@@ -222,6 +231,10 @@ fn menu_bar(handle: AppHandle<App>) -> Result<Tray, String> {
             "subscriptions" => {
                 handle.open();
                 handle.update(|s, _| s.go(Route::Subscriptions));
+            }
+            "about" => {
+                handle.open();
+                handle.update(|s, _| s.about = true);
             }
             "check" => handle.update(|s, _| s.check_now()),
             "quit" => handle.quit(),

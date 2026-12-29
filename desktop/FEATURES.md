@@ -69,9 +69,15 @@ idea 4". Presses that only change the page work.
 | The notebook | `ideas-ready` | | `question-add`, and for each question `question-<id>-edit`, `question-<id>-pause` or `question-<id>-resume`, `question-<id>-remove` |
 | Fields you know | `ideas-ready` | | a box "A field you know well" and `field-add` |
 
+## Settings (`Route::Settings`)
+
+| What | Scene | Steps | Works when |
+|---|---|---|---|
+| See which version this is | `settings` | `click:about` | a dialog "About yt2md" with "Version" and its number, `about-releases` and `about-close` |
+
 ## Not mapped yet
 
 `Route::Discover`, `Route::Ask`, `Route::Jobs`, `Route::Subscriptions`, `Route::Backfill`,
-`Route::Activity`, `Route::Settings`, `Route::Setup`. Each has a scene
+`Route::Activity`, `Route::Setup`. Each has a scene
 (`python3 tests/try_app.py --list`), so they can be opened and read; nobody has written down
 what should be there.
