@@ -72,6 +72,14 @@ pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             }))
             .child(button(k, "to-setup", "Check setup", ButtonVariant::Neutral, |s, _| s.go(Route::Setup))),
     );
+    app = app.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .items_center()
+            .child(stretch(small(k, format!("Version {}", about::VERSION))))
+            .child(button(k, "about", "About yt2md", ButtonVariant::Neutral, |s, _| s.about = true)),
+    );
     scrolling("settings", page("settings").gap(32.0).child(provider).child(videos).child(speech).child(app))
 }
 
