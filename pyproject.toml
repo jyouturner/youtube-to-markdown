@@ -1,6 +1,6 @@
 [project]
 name = "youtube-to-markdown"
-version = "2.2.0"
+version = "2.2.1"
 description = "Read YouTube instead of watching it: digests of videos and subscriptions, kept in a library you can search and ask."
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
